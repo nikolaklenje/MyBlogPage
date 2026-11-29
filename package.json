@@ -13,6 +13,7 @@
     "check-format": "prettier --check .",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:live": "vitest run --config vitest.live.config.mts",
     "prepare": "husky"
   },
   "dependencies": {
@@ -24,6 +25,8 @@
     "@types/node": "25.2.3",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
+    "@upstash/ratelimit": "^2.2.3",
+    "@upstash/redis": "^1.41.1",
     "ai": "^7.0.181",
     "animate.css": "^4.1.1",
     "autoprefixer": "^10.4.24",

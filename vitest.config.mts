@@ -10,7 +10,8 @@ export default defineConfig({
     environment: 'node',
     // Tests must never live under src/pages: every file there becomes a Next.js route.
     include: ['src/**/*.test.{ts,tsx}'],
-    exclude: ['src/pages/**', 'node_modules/**'],
+    // Live tests hit real services and run only via `yarn test:live`.
+    exclude: ['src/pages/**', 'node_modules/**', 'src/**/*.live.test.ts'],
     restoreMocks: true,
     unstubEnvs: true,
   },
