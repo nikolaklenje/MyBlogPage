@@ -68,13 +68,17 @@ export async function startChatBackend(handler: NextApiHandler) {
   const server: TestApiServer = await startApiServer(handler);
   const realFetch = globalThis.fetch;
   const requests: string[] = [];
+  /** The Authorization header of each request (null when absent), in order. */
+  const authorizations: (string | null)[] = [];
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' && input.startsWith('/') ? server.baseUrl + input : input;
     requests.push(String(url));
+    authorizations.push(new Headers(init?.headers).get('authorization'));
     return realFetch(url, init);
   });
   return {
     requests,
+    authorizations,
     close: async () => {
       vi.unstubAllGlobals();
       await server.close();
@@ -87,3 +91,64 @@ export const silenceServerLogs = () => {
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
 };
+
+// --- Browser Supabase session (replaces @/library/supabaseApi in UI tests) --------------------
+
+type FakeSession = { access_token: string } | null;
+type FakeAuthResult = { data: { session: FakeSession }; error: unknown };
+
+/** Mutable browser-session state; reset with `resetBrowserAuth()` in beforeEach. */
+export const browserAuth = {
+  session: null as FakeSession,
+  /** When set, getSession() fails with this error (e.g. a failed refresh). */
+  getSessionError: undefined as unknown,
+  /** What refreshSession() does; defaults to "refresh rejected, session removed". */
+  refresh: async (): Promise<FakeAuthResult> => {
+    browserAuth.session = null;
+    return { data: { session: null }, error: { name: 'AuthApiError', status: 400 } };
+  },
+  getSessionCalls: 0,
+  refreshCalls: 0,
+};
+
+export function resetBrowserAuth() {
+  browserAuth.session = null;
+  browserAuth.getSessionError = undefined;
+  browserAuth.refresh = async () => {
+    browserAuth.session = null;
+    return { data: { session: null }, error: { name: 'AuthApiError', status: 400 } };
+  };
+  browserAuth.getSessionCalls = 0;
+  browserAuth.refreshCalls = 0;
+}
+
+export const fakeBrowserSupabase = {
+  auth: {
+    getSession: async (): Promise<FakeAuthResult> => {
+      browserAuth.getSessionCalls += 1;
+      if (browserAuth.getSessionError) {
+        return { data: { session: null }, error: browserAuth.getSessionError };
+      }
+      return { data: { session: browserAuth.session }, error: null };
+    },
+    refreshSession: async (): Promise<FakeAuthResult> => {
+      browserAuth.refreshCalls += 1;
+      return browserAuth.refresh();
+    },
+  },
+};
+
+/**
+ * Stand-in for server-side `verifyIdentity` in UI tests (the real one is covered against a
+ * fake Supabase Auth server in auth.route.test.ts): `Bearer user:<id>` is valid, `Bearer
+ * revoked:…` is rejected, anything else is invalid.
+ */
+export async function fakeVerifyIdentity(headers: { authorization?: string }) {
+  const header = headers.authorization;
+  if (!header) return { outcome: 'anonymous' as const };
+  const token = header.replace(/^Bearer /, '');
+  if (token.startsWith('user:')) {
+    return { outcome: 'authenticated' as const, userId: token.slice(5), durationMs: 1 };
+  }
+  return { outcome: 'invalid' as const, reason: 'bad_jwt' as const, durationMs: 1 };
+}

@@ -5,6 +5,7 @@ import { classifyRedisError } from '@/library/redis/errors';
 import type { RedisErrorKind } from '@/library/redis/errors';
 import { isTrustedVercelDeployment } from '@/library/rateLimit/clientIp';
 import { CHAT_RATE_LIMIT_POLICY } from '@/library/rateLimit/policy';
+import { withDeadline } from '@/library/async/deadline';
 
 /**
  * Server-only: the distributed rate limit for /api/chat (sliding window in Upstash Redis).
@@ -147,27 +148,10 @@ export async function checkChatRateLimit(subject: string): Promise<RateLimitDeci
   }
 }
 
-/**
- * Bounds the complete operation: the SDK may issue EVALSHA and then EVAL (NOSCRIPT), each with
- * its own per-command HTTP timeout, so the per-command bound alone does not cap the total.
- * Rejects with a `TimeoutError`. The losing promise keeps running (fetch can't be cancelled
- * from here) and may still consume a token — over-counting, never under-counting.
- */
-async function withDeadline<T>(operation: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new DOMException('Rate-limit check timed out', 'TimeoutError')),
-      timeoutMs,
-    );
-  });
-  operation.catch(() => {}); // a late failure after the deadline must not be unhandled
-  try {
-    return await Promise.race([operation, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
+// The whole limiter operation is bounded by `withDeadline`: the SDK may issue EVALSHA and then
+// EVAL (NOSCRIPT), each with its own per-command HTTP timeout, so the per-command bound alone
+// does not cap the total. The losing promise keeps running and may still consume a token —
+// over-counting, never under-counting.
 
 type LimitResult = Awaited<ReturnType<Ratelimit['limit']>>;
 

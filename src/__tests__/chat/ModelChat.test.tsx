@@ -3,6 +3,7 @@
  * The chat UI (real component + hook) against the real /api/chat handler with a mock model.
  * Verifies user-visible feedback for the edge cases, through buttons and keyboard only.
  */
+import { AuthRetryableFetchError } from '@supabase/supabase-js';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { NextApiHandler } from 'next';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,6 +17,8 @@ import {
   silenceServerLogs,
   stalling,
   startChatBackend,
+  browserAuth,
+  resetBrowserAuth,
   textReply,
 } from '@/__tests__/chat/testUtils';
 
@@ -40,6 +43,14 @@ const UNAVAILABLE: RateLimitDecision = {
   durationMs: 1000,
 };
 
+// Browser session and server identity are replaced by controllable fakes (see testUtils).
+vi.mock('@/library/supabaseApi', async () => ({
+  supabase: (await import('@/__tests__/chat/testUtils')).fakeBrowserSupabase,
+}));
+vi.mock('@/library/auth/verifyIdentity', async () => ({
+  verifyIdentity: (await import('@/__tests__/chat/testUtils')).fakeVerifyIdentity,
+}));
+
 vi.mock('@/library/ai/model', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/ai/model')>();
   return { ...actual, getChatModel: vi.fn() };
@@ -55,6 +66,7 @@ beforeAll(() => {
 beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'development');
   rateLimit.decision = ALLOWED;
+  resetBrowserAuth();
   silenceServerLogs();
 });
 
@@ -169,4 +181,36 @@ describe('ModelChat', () => {
       expect(getChatModel).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('ModelChat authentication errors', () => {
+  it('on 401 shows the banner and keeps the message in the composer', async () => {
+    browserAuth.session = { access_token: 'revoked:alice' };
+    backend = await startChatBackend(handler);
+    render(<ModelChat />);
+
+    type('Please answer this');
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+    expect((await screen.findByRole('alert')).textContent).toMatch(
+      /session has ended|verify your sign-in/,
+    );
+    await waitFor(() => expect(textbox().value).toBe('Please answer this'));
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(getChatModel).not.toHaveBeenCalled();
+  });
+
+  it('when the session cannot be read, sends nothing and keeps the message', async () => {
+    browserAuth.session = { access_token: 'user:alice' };
+    browserAuth.getSessionError = new AuthRetryableFetchError('Failed to fetch', 0);
+    backend = await startChatBackend(handler);
+    render(<ModelChat />);
+
+    type('Please answer this');
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+    expect((await screen.findByRole('alert')).textContent).toMatch(/connection problem/);
+    await waitFor(() => expect(textbox().value).toBe('Please answer this'));
+    expect(backend.requests).toHaveLength(0);
+  });
 });

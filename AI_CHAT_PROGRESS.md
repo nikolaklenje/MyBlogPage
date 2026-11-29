@@ -7,9 +7,111 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** Task 3.1.1, the Redis client (Session 7, PR #62 approved).
-- **Done:** Task 3.1.2, distributed per-IP rate limiting for `POST /api/chat` (Session 8). Architecture approved; review follow-ups done in Session 9, pending final review before merging.
-- **Next:** the user reviews Task 3.1.2. `/api/chat` stays **development only** until Phase 3 is complete. Not started: authentication, daily quotas, token budgets, deployment.
+- **Done:** 3.1.1 Redis client (Session 7), 3.1.2 distributed IP rate limiting (Sessions 8–9; reviewed, merged as PR #63, browser-tested).
+- **Done (pending review):** Task 3.2, authentication and identity verification (Session 10). **Live verification is blocked:** the Supabase project host doesn't resolve (see Session 10).
+- **Next:** fix the Supabase URL/DNS, run `yarn test:live` for real auth latency, then review. `/api/chat` stays **development only**. Not started: daily quotas, per-user limits, persistence, token budgets, deployment.
+
+---
+
+## 2026-11-28 — Session 10 (Phase 3, Task 3.2: authentication and identity)
+
+### Blocker: the Supabase project is still unreachable
+
+- `NEXT_PUBLIC_SUPABASE_URL` (in `.env`; `.env.local` has no Supabase entries) points at a host that returns **NXDOMAIN** on 1.1.1.1 and 8.8.8.8. `supabase.co` itself resolves, and so does Upstash.
+- Likely cause: the restored project has a **new project ref**, or the restore hasn't finished. Copy the URL and anon key again from **Project Settings → API**.
+- **Not done until then:** the JWKS/signing-key check (informational, because `getUser()` was chosen and doesn't depend on it), real auth latency (cold/warm), and the live forged-token and test-account checks. `yarn test:live` now fails clearly with this DNS message instead of skipping silently.
+
+### Design (as approved)
+
+- **Server:** `src/library/auth/verifyIdentity.ts` (server-only) → `anonymous | authenticated { userId } | invalid { reason } | unavailable { errorKind }`.
+  - Its own stateless Supabase client: public URL + anon key, `persistSession`/`autoRefreshToken`/`detectSessionInUrl` off. **No service-role key.**
+  - **`getUser(jwt)`**, not `getClaims()`, because:
+    - it rejects revoked sessions immediately;
+    - `getClaims` checks only the signature and `exp` (not `iss`/`aud`/`role`), falls back to `getUser` on HS256 anyway, and throws plain `Error`s for expired or malformed tokens.
+  - **Local checks before any network call:** exactly one `Bearer <3-part base64url>` up to 8 KB, and an unverified `exp` that is present and in the future. Rejecting on an unverified claim is safe, because it can never grant access.
+  - **Supabase response checks:** a UUID `id`, `aud === 'authenticated'`, not banned. `is_anonymous` → treated as anonymous.
+- **Route order in `chat.ts`:** dev gate → method → disconnect listener → IP rate limit → Zod validation → **identity** → disconnect guard → model.
+  - Rate limiting and validation come first, so neither a flood nor a malformed body costs an Auth round trip. Tested.
+  - Invalid → **401** with `WWW-Authenticate: Bearer error="invalid_token"`. Auth outage, timeout or Supabase 429 → **503**. Missing configuration → 500. Generation never starts in any of these cases.
+- **Logging:** `[chat] auth rejected { reason, durationMs }` and `[chat] auth unavailable { errorKind, durationMs }`.
+  - `reason` comes from an **explicit allowlist** (`bad_jwt`, `no_authorization`, `session_not_found`, `session_expired`, `user_not_found`, `user_banned`, `over_request_rate_limit`, plus our local reasons). Any other code is logged as `other`.
+  - The completion log adds `identity: anonymous | authenticated`, never the ID.
+
+### SDK facts verified in `@supabase/supabase-js`/`auth-js` 2.95.3
+
+| Fact                                                                                                                                                                                                                          | Consequence                                                                                                                                                                                                                                         |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getUser(jwt)` makes **exactly one** `fetch`: there's no retry in `_request`, and the auth client gets `global.fetch` directly                                                                                                | A per-request `AbortSignal.timeout(1600)` in our fetch actually cancels the call. The **1500 ms `withDeadline`** caps the total and labels it a timeout, even if a future SDK adds retries. Tested: 503 at ~1.5 s, then the HTTP request is aborted |
+| Errors: network → `AuthRetryableFetchError` (status 0); 502–504 → same, with status; other 4xx/5xx → `AuthApiError` (with `code` when `X-Supabase-Api-Version ≥ 2024-01-01`); `session_not_found` → `AuthSessionMissingError` | 4xx except 429 → 401. 429, 5xx and network → 503                                                                                                                                                                                                    |
+| `_getUser` **removes the client's current session on `session_not_found`, even when given an explicit JWT**                                                                                                                   | Harmless on the session-less server client. In the browser, recovery therefore must **not** use `getUser()`, since that could wipe a newer session                                                                                                  |
+| Browser `getSession()`: `{session: null, error: null}` only when genuinely signed out. If an expired session's refresh fails, it returns an error; a retryable failure **keeps** the session, a definitive one removes it     | The client never treats an error as "anonymous"                                                                                                                                                                                                     |
+| `DefaultChatTransport` calls `await resolve(this.headers)` on every `sendMessages`                                                                                                                                            | Token resolved per request; no transport re-creation needed                                                                                                                                                                                         |
+| `createClient('')` throws                                                                                                                                                                                                     | UI tests mock `@/library/supabaseApi`                                                                                                                                                                                                               |
+
+### Client (`src/library/chat/chatAuth.ts`, `messages.ts`, `useChatSession.ts`)
+
+- **Sending:** `getHeaders()` is passed as the transport's `headers`, so it runs on every request.
+  - No session → no header (anonymous).
+  - A session → `Authorization: Bearer <token>`.
+  - A `getSession()` error or throw → `ChatAuthSessionError` (`unavailable` for a retryable failure, `expired` for a definitive one). It is thrown **before any request is sent**, so nothing goes out as anonymous. The message returns to the composer with a banner.
+- **401 recovery** (per adjustment 4):
+  - At most **one attempt per rejected request**, bounded at **5 s**, and it **never resends**.
+  - It refreshes only if the rejected token is **still the current one**. A newer session is never touched.
+  - `refreshSession()` runs without arguments, so it acts on whatever session is current inside auth-js's lock. A sign-in landing mid-recovery is refreshed, not removed.
+  - The banner depends on the result: renewed → "send it again"; signed out → "sign in again, or send to continue as a guest"; failed or skipped → "couldn't verify your sign-in". The message is back in the composer in every case.
+- 401 and `ChatAuthSessionError` join the "not processed" set (message to composer, no Retry). No visual changes.
+- Shared helper: `src/library/async/deadline.ts` (`withDeadline`), moved out of the rate limiter and now used by the limiter, server auth and client recovery.
+
+### Tests (291 total, up from 236)
+
+- `verifyIdentity.test.ts` (24, real supabase-js against the fake GoTrue in `__tests__/helpers/fakeSupabaseAuth.ts`):
+  - anonymous; valid user (anon key only)
+  - 6 malformed headers and 2 malformed tokens, plus an expired token, all rejected **with 0 Auth calls**
+  - a forged payload swap → `bad_jwt`; logout → `session_not_found`; bad `id`/`aud`; banned; anonymous sign-in
+  - code allowlist → `other`
+  - network, 500, 503 and 429 → unavailable with **1 call (no retry)**; missing configuration
+  - **timeout at 1500 ms with the HTTP request aborted**
+  - **30 concurrent users with scrambled response order, each getting its own ID**
+- `auth.route.test.ts` (13):
+  - anonymous and valid requests (identity in the completion log)
+  - 401 for invalid and expired tokens, with no generation
+  - **identity fields in the body are ignored**
+  - 503 on network failure, 500 and 429; 503 within 1.5 s when Auth hangs
+  - rate limit and validation run before Auth
+  - **a disconnect while Auth is pending stops generation**
+  - **8 concurrent users** are all served as authenticated, with each token verified once
+  - logs never contain tokens, IDs, emails, keys or Supabase messages
+- `chatAuth.test.ts` (12):
+  - absent session vs retryable, definitive and thrown failures
+  - the token is read at request time
+  - recovery: refreshed / once-only / newer session untouched / signed-out / failed keeps the session / bounded / skipped without a token
+- Hook (4) and component (2):
+  - sign-in, refresh and sign-out apply to the next send (`backend.authorizations`)
+  - a temporary session failure sends **nothing** and restores the draft
+  - 401 → message restored, **one** refresh, **no resend**, then an explicit guest send
+  - 401 with a successful refresh → "renewed", and the user resends with the new token
+- Live (`auth.live.test.ts`, written but blocked by DNS):
+  - JWKS signing mode (informational)
+  - forged tokens → 401 with cold vs warm latency
+  - optional: `SUPABASE_TEST_EMAIL`/`SUPABASE_TEST_PASSWORD` (**dedicated test account only**; it never creates users) → valid → authenticated, then the same token is rejected after sign-out (the revocation `getClaims` would miss)
+- `live/loadEnv.ts` now also loads `.env` (after `.env.local`, matching Next's precedence), because the Supabase variables live there.
+
+### Results
+
+| Check                                    | Result                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `yarn test`                              | **291/291**, 3 consecutive runs                                                                                                                                                                                                                                                                                                                                                                             |
+| Mutation checks (15)                     | All caught: identity skipped (11 failures), invalid → anonymous (6), outage fails open (4), auth before rate limit/validation (2), disconnect guard (2), local expiry check (2), outer deadline (1), request abort (1), raw codes logged (1), anonymous sign-in counted as authenticated (1), `aud` unchecked (1), session error → anonymous (4), recovery: newer session (1), once-only (1), unbounded (1) |
+| `tsc --noEmit` / deprecations / Prettier | Pass / 0 / pass (only the untouched `scripts/jobscout/seen.json` is flagged)                                                                                                                                                                                                                                                                                                                                |
+| `next build`                             | Pass                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Client bundle scan                       | 0 hits for server auth code, log labels, timeouts, `service_role`, Redis/HMAC secrets. The UI auth text and `Bearer` header code are present (positive control)                                                                                                                                                                                                                                             |
+| `yarn test:live`                         | Redis/rate-limit 6/6 pass. **Auth suite fails at the DNS pre-check** (expected until the URL is fixed)                                                                                                                                                                                                                                                                                                      |
+
+### Expected latency (to be measured)
+
+- Anonymous: +0 ms.
+- Malformed or expired token: ~0 ms (rejected locally).
+- Valid or forged token: +1 Auth round trip. The cold call also pays DNS + TLS. Bounded at 1.5 s.
 
 ---
 
@@ -554,9 +656,9 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Task 3.1.2 (rate limiting, Sessions 8–9), then merges. Optional: check the Upstash console's command counter against the cost table after one `yarn test:live`.
-2. Manual browser check on `yarn dev`: send 11 messages within a minute. The 11th shows the 429 banner with seconds and the text is back in the composer. Then wait and resend.
-3. The next Phase 3 task is chosen by the user (candidates: Supabase identity → per-tier limits, daily quotas, token budgets/spend cap). **Not started.**
+1. Fix the Supabase URL/anon key (the host is NXDOMAIN), then run `yarn test:live`. Record the JWKS mode and cold/warm `getUser` latency in Session 10. Optionally add a dedicated test account (`SUPABASE_TEST_EMAIL`/`_PASSWORD` in `.env.local`) for the valid-token and sign-out checks.
+2. Manual browser check: sign in → chat (authenticated), sign out → chat (anonymous), revoke the session from another browser → 401 banner, message back in the composer, then resend.
+3. User reviews Task 3.2. The next Phase 3 task (per-tier limits, daily quotas) is **not started**.
 
 ### Open items / decisions deferred
 
@@ -573,6 +675,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 - Supabase server-side verification (Bearer token planned), rate limiting, spend cap, correlation IDs in logs.
 - ~~**Redis failure policy**~~: **resolved in Session 8.** Fail closed (503) with a 1 s operation budget. Keys use HMAC-SHA256 pseudonyms.
 - **Upstash Free tier** has a monthly command quota. The rate limit costs ~4 billable commands per allowed request (Session 8 table), plus future spend tracking. Check usage against the quota before launch.
+- **Revisit `getClaims()`** only if Auth latency matters and asymmetric signing keys are enabled. Accepting up to `exp` (default 1 h) of revocation lag would then be a deliberate trade, and `iss`/`aud`/`role` checks must be added.
+- **Per-user limits (next Phase 3 tasks):** the identity is resolved after the IP limiter. Tiered limits will add a per-user check after identity.
 - **Deployment:** set `RATE_LIMIT_IP_HMAC_SECRET` per Vercel environment (Sensitive). Confirm "Enable access to System Environment Variables" is on, because `VERCEL`/`VERCEL_ENV` gate the trusted-header path.
 
 **Phase 4**

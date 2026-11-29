@@ -6,14 +6,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport } from 'ai';
+import { supabase } from '@/library/supabaseApi';
+import { createChatAuth } from '@/library/chat/chatAuth';
+import type { SessionRecovery } from '@/library/chat/chatAuth';
 import type { ChatStatus, UIMessage } from 'ai';
 import {
   checkCanSend,
   classifyReplyEnding,
+  describeAuthRejection,
   describeChatError,
   getEndingTargetId,
   getMessageText,
   isRejectedRequest,
+  isUnauthorized,
   mergeRejectedIntoDraft,
 } from '@/library/chat/messages';
 import type { ReplyEnding, SendCheck } from '@/library/chat/messages';
@@ -52,8 +57,15 @@ const RETRYABLE_ENDINGS: ReadonlySet<ReplyEnding> = new Set([
 export function useChatSession(): ChatSession {
   const [draft, setDraft] = useState('');
   const [endings, setEndings] = useState<Record<string, ReplyEnding>>({});
-  // Stateless and safe to share for the component's lifetime.
-  const [transport] = useState(() => new DefaultChatTransport<UIMessage>({ api: CHAT_API_PATH }));
+  // The access token is resolved per request (the transport calls `headers` on every send),
+  // so sign-in, sign-out and token refresh apply to the very next request.
+  const [auth] = useState(() => createChatAuth(supabase));
+  const [transport] = useState(
+    () =>
+      new DefaultChatTransport<UIMessage>({ api: CHAT_API_PATH, headers: () => auth.getHeaders() }),
+  );
+  // Outcome of the single session-recovery attempt for a given 401 error object.
+  const [authRecovery, setAuthRecovery] = useState<{ error: Error; result?: SessionRecovery }>();
 
   // Synchronous duplicate-submission guard. React state (`status`) only changes after a
   // re-render, and the SDK sets `submitted` after an internal await, so two calls from the
@@ -97,7 +109,18 @@ export function useChatSession(): ChatSession {
     if (last?.role !== 'user') return;
     setMessages(messages.slice(0, -1));
     setDraft((current) => mergeRejectedIntoDraft(getMessageText(last), current));
-  }, [error, messages, setMessages]);
+    // 401: one bounded recovery attempt (refresh only if the rejected token is still current).
+    // It never resends; the user decides whether to send again.
+    if (isUnauthorized(error)) {
+      const rejected = error;
+      setAuthRecovery({ error: rejected });
+      void auth.recoverAfterRejection().then((result) => {
+        setAuthRecovery((current) =>
+          current?.error === rejected ? { error: rejected, result } : current,
+        );
+      });
+    }
+  }, [auth, error, messages, setMessages]);
 
   const sendCheck = useMemo(() => checkCanSend(messages, draft), [messages, draft]);
 
@@ -147,7 +170,11 @@ export function useChatSession(): ChatSession {
     messages,
     status,
     isBusy,
-    errorMessage: error ? describeChatError(error) : undefined,
+    errorMessage: !error
+      ? undefined
+      : isUnauthorized(error)
+        ? describeAuthRejection(authRecovery?.error === error ? authRecovery.result : undefined)
+        : describeChatError(error),
     draft,
     setDraft,
     sendCheck,
