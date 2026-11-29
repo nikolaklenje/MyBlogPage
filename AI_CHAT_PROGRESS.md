@@ -7,9 +7,153 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63).
-- **Done (pending review):** Task 3.2, authentication and identity (Session 10), review fixes and live verification (Session 11), and removal of 401 session recovery (Session 12).
-- **Next:** the user reviews Session 12 and does the manual browser auth check. `/api/chat` stays **development only**. **Daily quotas are not started.**
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending).
+- **Done (pending review):** Task 3.3.1, the atomic tier quota store (Session 13). It is **not wired into `/api/chat` or the UI yet**.
+- **Next:** review of 3.3.1, then 3.3.2 (route integration). `/api/chat` stays **development only**.
+
+---
+
+## 2026-11-29 — Session 13 (Task 3.3.1: atomic tier quotas — store only)
+
+### Scope (as approved)
+
+- Tier policy, pseudonymization, the atomic reservation script, unit tests and live tests.
+- **Not done in this task:** route or UI integration, releases or refunds, token budgets.
+- The per-IP limiter's behaviour is unchanged.
+
+### Policy (`rateLimit/policy.ts` → `CHAT_QUOTA_POLICY`)
+
+| Tier          | Per minute (exact sliding log) | Per UTC day |
+| ------------- | -----------------------------: | ----------: |
+| Anonymous     |                              2 |           5 |
+| Authenticated |                              5 |          30 |
+
+- A 1 s operation budget applies, as for the IP limiter.
+- **Daily quota = admitted generation attempts.** A successful reservation is never refunded: not for cancellation, provider failures, timeouts or Stop, because no visible text doesn't mean nothing was billed. A retry or regenerate is a new attempt.
+- Because there are no refunds, model configuration and client cancellation must be checked **before** reserving. That happens in 3.3.2.
+
+### Files
+
+- **New: `rateLimit/keys.ts`.** The secret, the pseudonyms and the key namespace, moved out of `chatRateLimit.ts`. It also adds `pseudonymizeUserId`.
+- **Changed: `chatRateLimit.ts`.** It now imports these and re-exports the old names. Behaviour is identical: the existing 87 limiter tests are unchanged and pass.
+- **New: `rateLimit/chatQuota.ts`.** The Lua script, `reserveChatQuota` and `toQuotaDecision`.
+- **New tests:**
+  - `keys.test.ts` (12)
+  - `chatQuota.test.ts` (55; real SDK, fake Upstash)
+  - `__tests__/live/chatQuota.live.test.ts` (18; the **real script on real Upstash**)
+
+### Identity and keys
+
+- **Anonymous:** `nicode:{env}:quota:chat:anon:{HMAC(ip subject)}`. This is the same pseudonym as the IP limiter.
+- **Authenticated:** `nicode:{env}:quota:chat:user:{HMAC("user:" + lowercased UUID)}`.
+  - The subject type for this tier has **no IP field**, so changing IP can't reset the quota.
+  - Non-UUID IDs and empty IP subjects → `invalid-subject`, with no Redis call.
+- **Key suffixes:** `:min` (a sorted set) and `:day:YYYY-MM-DD` (a counter).
+- **What this means:**
+  - Anonymous and user counters are separate namespaces.
+  - Signing in starts the user's own count.
+  - Signing out returns to that IP's anonymous count. This is tested live.
+
+### Script design (verified live on Upstash before writing it)
+
+- **Atomicity:** one script checks both limits and reserves only if both allow. Redis doesn't interleave other commands with a script, so concurrent requests can't jointly exceed a limit, and a request rejected by one limit consumes neither.
+- **Order:** daily is checked first, so an exhausted day is reported as such, not as "wait N seconds".
+- **No rollback on a runtime error (confirmed live).** A `SET` followed by a failing `INCR` kept the `SET`. So:
+  - All reads and validation come first: arguments, a stored counter that isn't an integer (→ `invalid-state`), and WRONGTYPE errors raised by `GET`/`ZRANGEBYSCORE`.
+  - The first write is the day counter: `SET … EXAT` sets the value and its midnight expiry in one command. Any later failure can only over-count, never under-count.
+- **Reservation IDs:** a `randomUUID()` per call, generated in `reserveChatQuota`. Callers can't supply one. `ZADD NX` turns a duplicate into a fail-closed `duplicate-reservation`.
+- **Clock: Redis `TIME` is the single authority** (it works inside Upstash scripts):
+  - **Why not the app clock:** a skewed app clock could prune the minute log early (letting extra requests through) or count against the wrong day.
+  - **Redis needs keys declared up front,** so the app passes the day keys for its day −1, its day and its day +1, and the script picks the one for Redis's day.
+  - **More than a day of skew → `clock-skew`,** and nothing is written.
+  - **`Retry-After` is computed on the Redis clock,** and each decision reports `clockSkewMs` (approximate) for monitoring.
+  - Measured: Redis was about 21 ms ahead of this machine, and that figure includes network latency.
+- **Test-only `scriptTimeMs`:** lets live tests cross minute windows and midnight without waiting. It's rejected as a configuration error outside `NODE_ENV=test`, and the route will never pass it.
+- **Returns integers only,** so the SDK's automatic deserialization can't change a reply. `toQuotaDecision` validates codes, lengths, safe integers, ranges and the day.
+- **Fail closed:**
+  - network, response and timeout errors (1 s for the whole EVALSHA→EVAL)
+  - invalid replies
+  - script error codes
+  - missing secret or Redis configuration → `configuration`
+- **Retry-After:** the minute value is exact (oldest entry + 60 s − now, exclusive). The daily value counts down to 00:00 UTC.
+
+### Tests
+
+- **Unit (67 new):**
+  - keys, arguments and tier limits
+  - no raw IP or user ID in any command
+  - UUID uniqueness (50 calls)
+  - day-key choice at 23:59:59.999 and 00:00 UTC
+  - NOSCRIPT fallback, deadline (including 600 + 600 ms), network/WRONGTYPE/auth errors, configuration
+  - override guard
+  - exact Retry-After values around midnight and at the window edges
+  - 14 malformed replies
+- **Live (18), against real Redis:**
+  - **Concurrency:** 20 concurrent anonymous requests → exactly 2 admitted, and the counter is 2. 20 concurrent authenticated → exactly 5.
+  - **Both limits at once:** with 4 of 5 used, 20 concurrent → exactly 1. With 28 of 30 used → exactly 2.
+  - **Exact rolling window:** 59.999 s → limited, 60.000 s → admitted.
+  - **Rejected requests consume nothing:** after the day is used up, the day counter and the minute log are unchanged.
+  - **UTC midnight:** reset onto a new key, with Retry-After 1 s at 23:59:59.999.
+  - **Clock skew:**
+    - an app clock off by ±3 h still uses Redis's day
+    - two instances on either side of midnight → one count
+    - more than 1 day off → fail closed with nothing written
+  - **Expiry:** the day TTL equals the time to midnight (±2 s), the minute log's PTTL is ≤ 60 s, and a day key whose midnight has passed disappears immediately.
+  - **Corrupt or wrong-type keys:** they fail closed **with nothing written**. A counter above the limit is treated as exhausted.
+  - **Isolation:** identity isolation and sign-in transitions.
+- **Mutation checks (12), all caught:**
+
+  | Mutation                                 | Failures |
+  | ---------------------------------------- | -------: |
+  | Lua: daily check removed                 |        6 |
+  | Lua: day counted before the minute check |        4 |
+  | Lua: inclusive window start              |        3 |
+  | Lua: Redis day ignored                   |        3 |
+  | Lua: no day key expiry                   |        2 |
+  | Lua: corrupt counter treated as 0        |        1 |
+  | Lua: skew check removed                  |        1 |
+  | TS: override allowed in any environment  |        1 |
+  | TS: constant reservation ID              |        1 |
+  | TS: reserved count not range-checked     |        3 |
+  | TS: day sanity check removed             |        1 |
+  | TS: Retry-After uses floor               |        3 |
+
+  The Lua mutations ran against the live suite.
+
+### Measurements (live, local machine → us-east-1, 5 runs, 9 calls per phase)
+
+| Outcome                                      | Median latency | HTTP requests | Billable commands (from the script, not measured)                          |
+| -------------------------------------------- | -------------: | ------------: | -------------------------------------------------------------------------- |
+| Reserved, warm                               |   36.0–44.2 ms |             1 | 8: EVALSHA, TIME, GET, ZRANGEBYSCORE, SET, ZADD, ZREMRANGEBYSCORE, PEXPIRE |
+| Minute-limited                               |   40.1–44.6 ms |             1 | 4: EVALSHA, TIME, GET, ZRANGEBYSCORE                                       |
+| Daily-limited                                |   39.8–43.9 ms |             1 | 3: EVALSHA, TIME, GET                                                      |
+| 20 concurrent                                | max 227–328 ms |            20 | —                                                                          |
+| First run of the script on the DB (NOSCRIPT) |              — |             2 | +1 failed EVALSHA, once per DB/script                                      |
+
+- **Commands aren't measured.** `INFO commandstats` returns an empty string on Upstash, and the INFO counters were already found unreliable (Session 8). Compare the Upstash console's counter before and after a `yarn test:live` run.
+- **Projected cost per admitted message:**
+  - **Redis time:** about +40 ms (1 more round trip).
+  - **Commands:** 4 (IP limiter) + 8 (quota) = **~12**, up from 4.
+  - **A full day per visitor:** anonymous ≈ 60 commands, authenticated ≈ 360.
+  - **Repeated sends after the day is used up:** 3 commands each, capped by the IP limiter at 10/min.
+
+### Results
+
+| Check                                    | Result                                                               |
+| ---------------------------------------- | -------------------------------------------------------------------- |
+| `yarn test`                              | **366/366** (299 → 366)                                              |
+| `yarn test:live`                         | 26 passed, 1 skipped (3 consecutive runs)                            |
+| `tsc --noEmit` / Prettier / `next build` | Pass / pass (only the untouched `scripts/jobscout/seen.json`) / pass |
+| `/api/chat`, UI                          | Untouched                                                            |
+
+### Known limitations (accepted for now)
+
+- **A late success after the 1 s deadline still counts as a reservation:** it over-counts, never under-counts. The same applies to the very unlikely duplicate-ID case: the day counter is written before `ZADD NX` detects the duplicate.
+- **The duplicate-ID path is unit-tested only.** The live tests can't inject an ID.
+- **Anonymous quotas are shared behind one NAT** (an office, or a carrier NAT, or one IPv6 /64). Signing in is the way out.
+- **Rotating `RATE_LIMIT_IP_HMAC_SECRET` resets all quotas.**
+- **If the per-minute limit is lowered while entries are still in the log,** Retry-After may be underestimated once. The result is a cheap extra 429.
+- **A live test that runs exactly across a real UTC midnight could flake.** It reads Redis's day in a separate call.
 
 ---
 
@@ -782,13 +926,16 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Session 12.
-2. Manual browser check:
-   - sign in → chat (a Bearer token in the Network tab); sign out → anonymous
-   - revoke the session from another browser → the "sign in again" banner, message in the composer, and no further requests
-   - DevTools offline → send → "connection problem", message kept, nothing sent
-3. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL`/`_PASSWORD` in `.env.local`) for the live valid-token + sign-out test.
-4. The next Phase 3 task (per-tier limits / daily quotas) is **not started**.
+1. User reviews Session 13 (Task 3.3.1).
+2. **Task 3.3.2, route integration:**
+   - The order is: IP limiter → validation → verifyIdentity → `getChatModel()` and the disconnect check → `reserveChatQuota` → streamText.
+   - A 429 body has `code: 'rate_limited' | 'daily_quota_exceeded'` and `retryAfterSeconds`, and the IP limiter gets `code` too.
+   - Quota failures → 503 or 500.
+   - Logs carry `tier`, `limit` and `clockSkewMs`, never identifiers.
+   - Route tests need a TS model of the script in `fakeUpstash`. The script itself stays covered by the live suite.
+3. **Task 3.3.3, frontend:** copy for each code, an allowlisted `code` from the untrusted body, `retryAfterSeconds` capped at 86,400 for daily, and the composer restored.
+4. **Task 3.3.4:** live end-to-end measurement through the route.
+5. Still pending from 3.2: the manual browser auth smoke tests.
 
 ### Open items / decisions deferred
 

@@ -1,9 +1,13 @@
-import { createHmac } from 'node:crypto';
 import { Ratelimit } from '@upstash/ratelimit';
 import { getRedisClient } from '@/library/redis/client';
 import { classifyRedisError } from '@/library/redis/errors';
 import type { RedisErrorKind } from '@/library/redis/errors';
-import { isTrustedVercelDeployment } from '@/library/rateLimit/clientIp';
+import {
+  RateLimitConfigurationError,
+  getKeyNamespace,
+  pseudonymizeSubject,
+  readPseudonymSecret,
+} from '@/library/rateLimit/keys';
 import { CHAT_RATE_LIMIT_POLICY } from '@/library/rateLimit/policy';
 import { withDeadline } from '@/library/async/deadline';
 
@@ -17,17 +21,12 @@ import { withDeadline } from '@/library/async/deadline';
  * - The result is validated, and any `reason` other than our cache block is rejected.
  */
 
-/** Base64 (standard alphabet) of at least 32 random bytes, e.g. `openssl rand -base64 32`. */
-export const RATE_LIMIT_SECRET_ENV_VAR = 'RATE_LIMIT_IP_HMAC_SECRET';
-const MIN_SECRET_BYTES = 32;
-const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
-
-export class RateLimitConfigurationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'RateLimitConfigurationError';
-  }
-}
+// Moved to `keys.ts` (shared with the quota store); re-exported for existing importers.
+export {
+  RATE_LIMIT_SECRET_ENV_VAR,
+  RateLimitConfigurationError,
+  pseudonymizeSubject,
+} from '@/library/rateLimit/keys';
 
 export type RateLimitErrorKind = RedisErrorKind | 'invalid-result';
 
@@ -75,30 +74,7 @@ export class BoundedBlockCache extends Map<string, number> {
 export function getChatRateLimitPrefix(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string {
-  const environment = isTrustedVercelDeployment(env) ? env.VERCEL_ENV : env.NODE_ENV;
-  const safe = environment && /^[a-z]+$/.test(environment) ? environment : 'unknown';
-  return `nicode:${safe}:rl:chat:ip`;
-}
-
-/**
- * HMAC-SHA256 pseudonym of the canonical IP subject. A plain hash of an IPv4 address is
- * reversible by brute force (2^32 candidates); a keyed HMAC is not without the secret.
- */
-export function pseudonymizeSubject(subject: string, secret: Buffer): string {
-  return createHmac('sha256', secret).update(subject).digest('base64url');
-}
-
-function readSecret(): Buffer {
-  const value = process.env[RATE_LIMIT_SECRET_ENV_VAR]?.trim();
-  if (!value)
-    throw new RateLimitConfigurationError(`${RATE_LIMIT_SECRET_ENV_VAR} is not configured`);
-  const bytes = BASE64_PATTERN.test(value) ? Buffer.from(value, 'base64') : Buffer.alloc(0);
-  if (bytes.length < MIN_SECRET_BYTES) {
-    throw new RateLimitConfigurationError(
-      `${RATE_LIMIT_SECRET_ENV_VAR} must be base64 of at least ${MIN_SECRET_BYTES} bytes`,
-    );
-  }
-  return bytes;
+  return `${getKeyNamespace(env)}:rl:chat:ip`;
 }
 
 type Limiter = { ratelimit: Ratelimit; secret: Buffer };
@@ -109,7 +85,7 @@ let limiter: Limiter | undefined;
 
 function getLimiter(): Limiter {
   limiter ??= {
-    secret: readSecret(),
+    secret: readPseudonymSecret(),
     ratelimit: new Ratelimit({
       redis: getRedisClient(),
       limiter: Ratelimit.slidingWindow(
