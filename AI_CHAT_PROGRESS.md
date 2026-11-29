@@ -6,10 +6,63 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 ## Current status
 
-- **Phase:** 2 — Streaming Chat (in progress). Phase 1 was reviewed and approved.
-- **Done:** Task 2.1, the backend streaming endpoint `/api/chat` (development only), verified on its own. Reviewed in PR #60, plus follow-up fixes for outcome logging and timeout tests (Session 4).
-- **Done:** Task 2.2, frontend integration with `useChat` (Session 5). Review approved; the edge-case follow-ups are done (Session 6) and pending review before merging into `dev`.
-- **Next:** the user reviews Task 2.2 and checks it manually in the browser, then Phase 2 is closed out. **Do not start Phase 3 without an explicit go-ahead.**
+- **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
+- **Done:** Task 3.1.1, the Redis client and connectivity check (Session 7). Not yet used by `/api/chat`.
+- **Next:** the user reviews Task 3.1.1, then the next Phase 3 task (rate limiter on top of this client). `/api/chat` stays **development only** until Phase 3 is complete.
+
+---
+
+## 2026-11-28 — Session 7 (Phase 3, Task 3.1.1: Redis client + connectivity)
+
+### Setup (by the user)
+
+Upstash database `nicode-ai-chat` (us-east-1, Free, eviction disabled). `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` in `.env.local`. Installed `@upstash/redis@1.41.1` and `@upstash/ratelimit@2.2.3` (its peer range is `^1.41.1`, so the two versions match).
+
+### Completed
+
+- `src/library/redis/client.ts`: `getRedisClient()` is a lazy, module-level singleton (one client per warm runtime instance), plus `RedisConfigurationError`. It reads the env vars on first call, trims them, requires both, and requires an `https:` URL. Errors name the variable, never the value. A failed attempt isn't cached.
+- `src/library/redis/errors.ts`: `classifyRedisError` (`configuration | timeout | response | network | unexpected`), `toSafeRedisErrorLog` (kind + name only), `logRedisError`. Same pattern as `ai/errors.ts`.
+- Live suite, opt-in: `yarn test:live` (`vitest.live.config.mts`, `*.live.test.ts`, excluded from `yarn test`). Loads `.env.local` with Node's built-in `process.loadEnvFile` (no dotenv). No HTTP endpoint was added.
+- `.env.local` is ignored (`.gitignore:28`, `.env*.local`) and has never been committed. The only env file in history (`.env`, 2024) held the three public `NEXT_PUBLIC_EMAILJS_*` IDs.
+
+### SDK facts verified in installed `node_modules` (v1.41.1), and the decisions they drove
+
+| Fact                                                                                                                                                                    | Decision                                                                                                    |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `Redis.fromEnv()` only `console.warn`s on missing variables, then fails on the first command. It also silently falls back to `KV_REST_API_*`                            | Explicit `new Redis({ url, token })` with our own validation that throws                                    |
+| **No timeout by default.** `signal` can be an `AbortSignal` or a factory. With a **static** signal, an aborted command **resolves to `null`** instead of throwing       | `signal: () => AbortSignal.timeout(3000)`: a fresh signal per command, which throws `TimeoutError` on abort |
+| Default retry: 5 retries, `e^n·50` ms backoff (~11.7 s of sleeping). Only `fetch` failures are retried, never HTTP error responses                                      | `retries: 2`, 50/100 ms backoff. The 3 s timeout covers all attempts                                        |
+| **Auto-pipelining is on by default.** Commands in the same tick, even from different concurrent requests, are batched into one `/pipeline` call with one shared failure | `enableAutoPipelining: false`: one command per HTTP call, failing independently                             |
+| `UpstashError.message` appends `command was: [...]` (keys = future user IDs/IPs). `UrlError` echoes the URL. JSON-parse errors embed the body                           | Log only `{ kind, name }`, never `message` or `cause`                                                       |
+| Telemetry headers (SDK/runtime/platform) are on by default                                                                                                              | `enableTelemetry: false` (not needed)                                                                       |
+
+### Tests
+
+- `client.test.ts` (14, SDK constructor mocked): lazy creation, singleton reuse, trimmed credentials and settings, backoff bound, signal factory gives distinct fresh signals, missing/blank variables, non-https URL rejected without echoing it, failed attempt not cached.
+- `client.sdk.test.ts` (4, **real SDK**, `fetch` stubbed): PING request shape (URL, body, bearer, no telemetry headers); network failure → 3 attempts → `network`; 401 → 1 attempt → `UpstashError`/`response`; timeout → throws (not `null`), no retry → `timeout`. These pin the SDK behaviour above against future upgrades. The first run caught the auto-pipelining default: PING went to `/pipeline`.
+- `errors.test.ts` (12): classification, and keys, URLs and hostnames never reach log entries.
+- `redis.live.test.ts` (2, live): 6 sequential PINGs → `PONG`. A deliberately invalid token → `response`.
+
+### Live PING latency (local dev machine → us-east-1, 6 sequential PINGs per run, 5 runs)
+
+| Run | First (ms) | Subsequent min / median / max (ms) |
+| --: | ---------: | ---------------------------------: |
+|   1 |        167 |                 30.1 / 35.9 / 43.2 |
+|   2 |        153 |                 31.3 / 36.2 / 36.6 |
+|   3 |        158 |                 33.6 / 36.1 / 36.7 |
+|   4 |        152 |                 32.5 / 36.1 / 41.9 |
+|   5 |        289 |                 34.2 / 37.0 / 38.3 |
+
+The first command pays for DNS + TCP + TLS before the request itself, about 4–5× a warm request. Later commands reuse undici's pooled keep-alive connection, so each costs about one round trip (~35 ms from here). In production, a warm Vercel instance near us-east-1 should see single-digit ms. Each cold start pays the handshake once. This is why the client is a module-level singleton, and why the rate-limit check should be one command per chat request. These numbers are from a local machine; production latency is not measured yet.
+
+### Results
+
+| Check                                               | Result                                                                                                                   |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `yarn test`                                         | **122/122 pass** (92 → 122), 3 consecutive runs, no network                                                              |
+| `yarn test:live`                                    | 2/2 pass, 6 runs                                                                                                         |
+| `tsc --noEmit` / deprecation diagnostics / Prettier | Pass / 0 / pass for all changed files (`check-format` flags only the existing `scripts/jobscout/seen.json`, not touched) |
+| `/api/chat`                                         | Unchanged, still development only, no rate limiting yet                                                                  |
 
 ---
 
@@ -342,9 +395,9 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews the Session 6 follow-ups, then merges `feature/ai-chat-frontend` into `dev`.
-2. Manual browser check of `/chat` on `yarn dev`: send, multi-turn, Markdown/code, Stop (also before the first token), Retry, Clear mid-reply, a long paste, and the error banner.
-3. Close out Phase 2. Phase 3 (security, rate limiting, cost control) starts **only with an explicit go-ahead**.
+1. User reviews Task 3.1.1 (Redis client, Session 7).
+2. Next Phase 3 task: a rate limiter on `@upstash/ratelimit` using `getRedisClient()`. Decide the algorithm (sliding vs fixed window) and the key design (user ID vs IP, hashing), and **fail-open vs fail-closed** when Redis times out.
+3. Phase 2's manual browser check of `/chat` is still open if it hasn't been done.
 
 ### Open items / decisions deferred
 
@@ -359,6 +412,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 - **Token-based context budgets:** replace character limits (24k chars ≈ 6k tokens) with token budgets per tier, and decide between trimming history and rejecting. Account for the system prompt overhead (~120 input tokens per turn).
 - **Cost accounting for aborted and timed-out generations:** no usage is reported (the provider never sends a final `finish`), yet generated tokens are billed. Estimate them, e.g. from streamed text length plus input size, and flag the entries as estimates.
 - Supabase server-side verification (Bearer token planned), rate limiting, spend cap, correlation IDs in logs.
+- **Redis failure policy:** decide what `/api/chat` does when the limiter's Redis call fails or times out (3 s budget). Fail-closed protects spend; fail-open protects availability. Redis keys must not contain raw IPs/emails (hash them) even though error logs already exclude commands.
+- **Upstash Free tier** has a monthly command quota. Each chat request will cost a few commands (the limiter's script plus spend tracking), so check usage against it before launch.
 
 **Phase 4**
 
