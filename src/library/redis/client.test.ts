@@ -62,20 +62,7 @@ describe('getRedisClient', () => {
       enableAutoPipelining: false,
       enableTelemetry: false,
     });
-    expect(config.retry).toMatchObject({ retries: 2 });
-  });
-
-  it('bounds retry backoff well below the SDK default', async () => {
-    const { getRedisClient } = await loadClientModule();
-    getRedisClient();
-
-    const { retry } = constructorCalls[0];
-    if (!retry || !retry.backoff || retry.retries === undefined) {
-      throw new Error('expected an explicit retry config');
-    }
-    let totalBackoffMs = 0;
-    for (let i = 0; i < retry.retries; i++) totalBackoffMs += retry.backoff(i);
-    expect(totalBackoffMs).toBeLessThanOrEqual(500);
+    expect(config.retry).toBe(false);
   });
 
   it('uses a signal factory so every command gets its own fresh timeout', async () => {

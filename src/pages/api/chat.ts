@@ -1,9 +1,9 @@
 /**
  * Streaming chat endpoint (Phase 2).
  *
- * DEVELOPMENT ONLY until Phase 3 adds rate limiting, auth-based quotas, and cost controls.
+ * DEVELOPMENT ONLY until Phase 3 adds auth-based quotas and cost controls.
  *
- * Flow: validate → resolve model → streamText (server-controlled settings) → UI message stream
+ * Flow: rate limit (per IP, fail closed) → validate → resolve model → streamText (server-controlled settings) → UI message stream
  * piped to the Node response as SSE (the format `useChat` consumes).
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
@@ -25,6 +25,10 @@ import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
 import { parseChatRequest } from '@/library/ai/validation';
 import { classifyAiError, logAiError } from '@/library/ai/errors';
 import { CHAT_STREAM_ERROR_MESSAGE, CHAT_TIMEOUT_MESSAGE } from '@/library/ai/chatContract';
+import type { ChatErrorResponse } from '@/library/ai/chatContract';
+import { resolveRateLimitSubject } from '@/library/rateLimit/clientIp';
+import { checkChatRateLimit } from '@/library/rateLimit/chatRateLimit';
+import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
 
 export const config = {
   api: {
@@ -36,7 +40,7 @@ export const config = {
 // Re-exported so existing tests keep importing it from the route.
 export { CHAT_STREAM_ERROR_MESSAGE };
 
-type ErrorResponse = { error: string };
+type ErrorResponse = ChatErrorResponse;
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse<ErrorResponse>) {
   if (process.env.NODE_ENV !== 'development') {
@@ -47,6 +51,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     res.setHeader('Allow', 'POST');
     return res.status(405).json({ error: 'Method not allowed' });
   }
+
+  // Before validation and before anything billable: every POST consumes a token.
+  if (!(await enforceRateLimit(req, res))) return;
 
   const parsed = parseChatRequest(req.body);
   if (!parsed.success) {
@@ -121,6 +128,44 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     }
     return sendErrorResponse(res, error);
   }
+}
+
+/** Returns true if the request may proceed; otherwise the response has been sent. */
+async function enforceRateLimit(
+  req: NextApiRequest,
+  res: NextApiResponse<ErrorResponse>,
+): Promise<boolean> {
+  const subject = resolveRateLimitSubject(req);
+  const decision: RateLimitDecision = subject
+    ? await checkChatRateLimit(subject)
+    : { outcome: 'unavailable', errorKind: 'unexpected', durationMs: 0 };
+
+  if (decision.outcome === 'allowed') return true;
+
+  // Never logs the IP, its HMAC, the Redis key, or error messages.
+  if (decision.outcome === 'limited') {
+    console.info('[chat] rate limited', {
+      source: decision.source,
+      durationMs: decision.durationMs,
+    });
+    res.setHeader('Retry-After', String(decision.retryAfterSeconds));
+    res
+      .status(429)
+      .json({ error: 'Too many requests', retryAfterSeconds: decision.retryAfterSeconds });
+    return false;
+  }
+
+  console.error('[chat] rate limit unavailable', {
+    errorKind: decision.errorKind,
+    ...(!subject && { reason: 'no-client-ip' }),
+    durationMs: decision.durationMs,
+  });
+  if (decision.errorKind === 'configuration') {
+    res.status(500).json({ error: 'Server configuration error' });
+  } else {
+    res.status(503).json({ error: 'Service unavailable' });
+  }
+  return false;
 }
 
 function sendErrorResponse(res: NextApiResponse<ErrorResponse>, error: unknown) {

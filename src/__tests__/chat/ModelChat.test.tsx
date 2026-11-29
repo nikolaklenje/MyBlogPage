@@ -7,6 +7,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import type { NextApiHandler } from 'next';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import handler from '@/pages/api/chat';
+import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
 import { getChatModel } from '@/library/ai/model';
 import ModelChat from '@/components/layout/modelChat';
 import {
@@ -17,6 +18,27 @@ import {
   startChatBackend,
   textReply,
 } from '@/__tests__/chat/testUtils';
+
+// The limiter itself is covered by rateLimit.route.test.ts. Here its decision is set per test
+// (allowed by default) so the real route produces genuine 429/503 responses for the UI.
+const rateLimit = vi.hoisted(() => ({
+  decision: { outcome: 'allowed', durationMs: 0 } as RateLimitDecision,
+}));
+vi.mock('@/library/rateLimit/chatRateLimit', () => ({
+  checkChatRateLimit: async () => rateLimit.decision,
+}));
+const ALLOWED: RateLimitDecision = { outcome: 'allowed', durationMs: 0 };
+const LIMITED: RateLimitDecision = {
+  outcome: 'limited',
+  source: 'redis',
+  retryAfterSeconds: 42,
+  durationMs: 1,
+};
+const UNAVAILABLE: RateLimitDecision = {
+  outcome: 'unavailable',
+  errorKind: 'timeout',
+  durationMs: 1000,
+};
 
 vi.mock('@/library/ai/model', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/ai/model')>();
@@ -32,6 +54,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'development');
+  rateLimit.decision = ALLOWED;
   silenceServerLogs();
 });
 
@@ -127,4 +150,23 @@ describe('ModelChat', () => {
     expect(screen.getByText('What can I help you with?')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
   });
+  it.each([
+    ['429', LIMITED, /too quickly.*42 seconds/],
+    ['503', UNAVAILABLE, /temporarily unavailable/],
+  ])(
+    'on %s shows the banner, puts the message back in the composer, and offers no Retry',
+    async (_label, decision, expected) => {
+      rateLimit.decision = decision;
+      backend = await startChatBackend(handler);
+      render(<ModelChat />);
+
+      type('Please answer this');
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+      expect((await screen.findByRole('alert')).textContent).toMatch(expected);
+      await waitFor(() => expect(textbox().value).toBe('Please answer this'));
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      expect(getChatModel).not.toHaveBeenCalled();
+    },
+  );
 });

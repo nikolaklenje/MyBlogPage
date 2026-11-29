@@ -85,9 +85,10 @@ export function useChatSession(): ChatSession {
     await promise;
   }, []);
 
-  // A 400/413 means the server rejected the request (too long). Every later request would
-  // resend the same oversized message and fail again, so take it out of the history and put
-  // it back in the composer for editing. Each error object is handled once.
+  // A 400/413/429/503 means the server did not process the turn. For 400/413 (too long) every
+  // later request would resend the same message and fail again; for 429/503 the user must
+  // wait. Either way, take it out of the history and put it back in the composer (merged with
+  // any newer draft) so nothing is lost. Each error object is handled once.
   const handledErrorRef = useRef<Error | undefined>(undefined);
   useEffect(() => {
     if (!error || handledErrorRef.current === error || !isRejectedRequest(error)) return;

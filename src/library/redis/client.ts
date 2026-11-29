@@ -11,18 +11,21 @@ const URL_ENV_VAR = 'UPSTASH_REDIS_REST_URL';
 const TOKEN_ENV_VAR = 'UPSTASH_REDIS_REST_TOKEN';
 
 /**
- * Budget for one command, covering every retry. Without it a stalled request has no upper
- * bound, and in the rate-limit path that would hold the chat request open indefinitely.
+ * Budget for one command (one HTTP request). Without it a stalled request has no upper bound.
+ * Callers that issue several commands per operation (e.g. the rate limiter's EVALSHA → EVAL
+ * fallback) enforce their own, tighter operation deadline on top.
  */
 export const REDIS_COMMAND_TIMEOUT_MS = 3_000;
 
 /**
- * Retries apply to network failures only (the SDK never retries an HTTP error response).
- * The SDK default is 5 retries with `e^n * 50` ms backoff (~11.7 s of sleeping), far beyond
- * what a per-request rate-limit check can afford. Two quick retries absorb a dropped
- * keep-alive connection without stalling the request.
+ * No automatic retries. Every operation we run is a counter (rate-limit scripts use INCRBY;
+ * spend tracking will too), and retries are not safe for non-idempotent commands: the SDK
+ * retries whenever `fetch` rejects, including when Upstash already executed the command but
+ * the response was lost — the retry would count the same request twice. A failed command
+ * fails the request (fail closed); the visitor retries explicitly. (The SDK never retries
+ * HTTP error responses, and its default — 5 retries, ~11.7 s of backoff — was too slow anyway.)
  */
-const REDIS_RETRY = { retries: 2, backoff: (retryCount: number) => 50 * (retryCount + 1) };
+const REDIS_RETRY = false;
 
 /** Thrown when the Redis connection settings are missing or invalid. Never carries values. */
 export class RedisConfigurationError extends Error {

@@ -24,6 +24,11 @@ import type { TestApiServer } from '@/__tests__/helpers/apiServer';
 
 const testTimeout = vi.hoisted(() => ({ totalMs: 60_000, firstChunkMs: 15_000, chunkMs: 15_000 }));
 
+// Rate limiting has its own tests (rateLimit.route.test.ts); here every request is allowed.
+vi.mock('@/library/rateLimit/chatRateLimit', () => ({
+  checkChatRateLimit: async () => ({ outcome: 'allowed', durationMs: 0 }),
+}));
+
 vi.mock('@/library/ai/model', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/ai/model')>();
   return { ...actual, CHAT_TIMEOUT: testTimeout, getChatModel: vi.fn() };

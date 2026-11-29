@@ -7,6 +7,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import type { NextApiHandler } from 'next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import handler from '@/pages/api/chat';
+import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
 import { getChatModel } from '@/library/ai/model';
 import { getMessageText } from '@/library/chat/messages';
 import { useChatSession } from '@/library/chat/useChatSession';
@@ -18,6 +19,27 @@ import {
   startChatBackend,
   textReply,
 } from '@/__tests__/chat/testUtils';
+
+// The limiter itself is covered by rateLimit.route.test.ts. Here its decision is set per test
+// (allowed by default) so the real route produces genuine 429/503 responses for the UI.
+const rateLimit = vi.hoisted(() => ({
+  decision: { outcome: 'allowed', durationMs: 0 } as RateLimitDecision,
+}));
+vi.mock('@/library/rateLimit/chatRateLimit', () => ({
+  checkChatRateLimit: async () => rateLimit.decision,
+}));
+const ALLOWED: RateLimitDecision = { outcome: 'allowed', durationMs: 0 };
+const LIMITED: RateLimitDecision = {
+  outcome: 'limited',
+  source: 'redis',
+  retryAfterSeconds: 42,
+  durationMs: 1,
+};
+const UNAVAILABLE: RateLimitDecision = {
+  outcome: 'unavailable',
+  errorKind: 'timeout',
+  durationMs: 1000,
+};
 
 vi.mock('@/library/ai/model', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/ai/model')>();
@@ -32,6 +54,7 @@ async function start(customHandler: NextApiHandler = handler) {
 
 beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'development');
+  rateLimit.decision = ALLOWED;
   silenceServerLogs();
 });
 
@@ -198,4 +221,50 @@ describe('useChatSession', () => {
     expect(result.current.errorMessage).toBeUndefined();
     expect(result.current.isBusy).toBe(false);
   });
+  it.each([
+    ['429 rate limited', LIMITED, /too quickly.*in 42 seconds/],
+    ['503 unavailable', UNAVAILABLE, /temporarily unavailable/],
+  ])(
+    'on %s from the real route, keeps earlier turns and restores the message with a newer draft',
+    async (_label, decision, expectedError) => {
+      vi.mocked(getChatModel).mockReturnValue(
+        scriptedModel([fixed(textReply('First answer.')), fixed(textReply('Second answer.'))]),
+      );
+      await start();
+      const { result } = renderHook(() => useChatSession());
+      act(() => result.current.setDraft('First question'));
+      await act(() => result.current.send());
+
+      rateLimit.decision = decision;
+      act(() => result.current.setDraft('Second question'));
+      let pending!: Promise<void>;
+      act(() => {
+        pending = result.current.send();
+      });
+      act(() => result.current.setDraft('Typed meanwhile'));
+      await act(() => pending);
+
+      await waitFor(() =>
+        expect(texts(result.current.messages)).toEqual([
+          'user:First question',
+          'assistant:First answer.',
+        ]),
+      );
+      expect(result.current.draft).toBe('Second question\n\nTyped meanwhile');
+      expect(result.current.errorMessage).toMatch(expectedError);
+      expect(result.current.canRetry).toBe(false);
+      expect(getChatModel).toHaveBeenCalledTimes(1); // no billable call for the rejected turn
+
+      // Once allowed again, sending the restored text continues the conversation normally.
+      rateLimit.decision = ALLOWED;
+      await act(() => result.current.send());
+      expect(texts(result.current.messages)).toEqual([
+        'user:First question',
+        'assistant:First answer.',
+        'user:Second question\n\nTyped meanwhile',
+        'assistant:Second answer.',
+      ]);
+      expect(result.current.errorMessage).toBeUndefined();
+    },
+  );
 });
