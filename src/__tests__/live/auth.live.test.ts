@@ -46,20 +46,8 @@ beforeAll(async () => {
 });
 
 describe('identity verification (live Supabase)', () => {
-  it('reports the JWT signing configuration (informational)', async () => {
-    const res = await fetch(`${url()}/auth/v1/.well-known/jwks.json`, {
-      headers: { apikey: anonKey() },
-    });
-    const body = (await res.json()) as { keys?: { kty?: string; alg?: string }[] };
-    const keys = (body.keys ?? []).map((k) => `${k.kty}/${k.alg}`);
-    console.info('[auth live] JWKS', {
-      status: res.status,
-      asymmetricKeys: keys,
-      mode: keys.length > 0 ? 'asymmetric (getClaims could verify locally)' : 'legacy HS256 only',
-    });
-    expect(res.status).toBe(200);
-  });
-
+  // Runs first: the process has no connection to the Supabase host yet, so the first call
+  // really pays DNS + TCP + TLS (later tests reuse undici's pooled connection).
   it('rejects forged tokens via the Auth server and measures cold vs warm latency', async () => {
     const { verifyIdentity } = await loadVerifier();
     const timings: number[] = [];
@@ -75,6 +63,20 @@ describe('identity verification (live Supabase)', () => {
       warm: { min: round(Math.min(...warm)), max: round(Math.max(...warm)) },
       all: timings.map(Math.round),
     });
+  });
+
+  it('reports the JWT signing configuration (informational)', async () => {
+    const res = await fetch(`${url()}/auth/v1/.well-known/jwks.json`, {
+      headers: { apikey: anonKey() },
+    });
+    const body = (await res.json()) as { keys?: { kty?: string; alg?: string }[] };
+    const keys = (body.keys ?? []).map((k) => `${k.kty}/${k.alg}`);
+    console.info('[auth live] JWKS', {
+      status: res.status,
+      asymmetricKeys: keys,
+      mode: keys.length > 0 ? 'asymmetric (getClaims could verify locally)' : 'legacy HS256 only',
+    });
+    expect(res.status).toBe(200);
   });
 
   describe.skipIf(!hasTestAccount())('with the dedicated test account', () => {

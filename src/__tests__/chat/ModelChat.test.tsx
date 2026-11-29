@@ -18,6 +18,7 @@ import {
   stalling,
   startChatBackend,
   browserAuth,
+  fakeToken,
   resetBrowserAuth,
   textReply,
 } from '@/__tests__/chat/testUtils';
@@ -185,23 +186,21 @@ describe('ModelChat', () => {
 
 describe('ModelChat authentication errors', () => {
   it('on 401 shows the banner and keeps the message in the composer', async () => {
-    browserAuth.session = { access_token: 'revoked:alice' };
+    browserAuth.session = { access_token: fakeToken('revoked', 'alice') };
     backend = await startChatBackend(handler);
     render(<ModelChat />);
 
     type('Please answer this');
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
 
-    expect((await screen.findByRole('alert')).textContent).toMatch(
-      /session has ended|verify your sign-in/,
-    );
+    expect((await screen.findByRole('alert')).textContent).toMatch(/couldn't verify your sign-in/);
     await waitFor(() => expect(textbox().value).toBe('Please answer this'));
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
     expect(getChatModel).not.toHaveBeenCalled();
   });
 
   it('when the session cannot be read, sends nothing and keeps the message', async () => {
-    browserAuth.session = { access_token: 'user:alice' };
+    browserAuth.session = { access_token: fakeToken('user', 'alice') };
     browserAuth.getSessionError = new AuthRetryableFetchError('Failed to fetch', 0);
     backend = await startChatBackend(handler);
     render(<ModelChat />);

@@ -12,6 +12,7 @@ import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
 import { getChatModel } from '@/library/ai/model';
 import { getMessageText } from '@/library/chat/messages';
 import { useChatSession } from '@/library/chat/useChatSession';
+import { SESSION_TIMEOUT_MS } from '@/library/chat/chatAuth';
 import {
   fixed,
   scriptedModel,
@@ -19,6 +20,7 @@ import {
   stalling,
   startChatBackend,
   browserAuth,
+  fakeToken,
   resetBrowserAuth,
   textReply,
 } from '@/__tests__/chat/testUtils';
@@ -290,33 +292,52 @@ describe('useChatSession authentication', () => {
     await act(() => result.current.send());
   }
 
+  /** Holds every getSession() until `release()`: a slow lookup (e.g. a refresh in flight). */
+  function holdSessionLookup() {
+    let release!: () => void;
+    browserAuth.gate = new Promise<void>((resolve) => (release = resolve));
+    return () => {
+      browserAuth.gate = undefined;
+      release();
+    };
+  }
+
   it('reads the token at request time: sign-in, refresh and sign-out apply to the next send', async () => {
     replies('One.', 'Two.', 'Three.', 'Four.');
     await start();
     const { result } = renderHook(() => useChatSession());
 
     await sendText(result, 'as a guest');
-    browserAuth.session = { access_token: 'user:alice' }; // signed in after the hook mounted
+    browserAuth.session = { access_token: fakeToken('user', 'alice') }; // signed in after mount
     await sendText(result, 'signed in');
-    browserAuth.session = { access_token: 'user:alice-refreshed' }; // token refreshed
+    browserAuth.session = { access_token: fakeToken('user', 'alice2') }; // token refreshed
     await sendText(result, 'after refresh');
     browserAuth.session = null; // signed out
     await sendText(result, 'signed out');
 
     expect(backend.authorizations).toEqual([
       null,
-      'Bearer user:alice',
-      'Bearer user:alice-refreshed',
+      `Bearer ${fakeToken('user', 'alice')}`,
+      `Bearer ${fakeToken('user', 'alice2')}`,
       null,
     ]);
     expect(result.current.errorMessage).toBeUndefined();
   });
 
-  it('does not downgrade to anonymous when the session cannot be refreshed temporarily', async () => {
+  it.each([
+    [
+      'a temporary refresh failure',
+      () => new AuthRetryableFetchError('Failed to fetch', 0),
+      /connection problem/,
+    ],
+    ['a malformed stored session', undefined, /no longer valid/],
+  ])('never sends anonymously on %s; the draft is kept', async (_label, makeError, expected) => {
     replies('unused');
     await start();
-    browserAuth.session = { access_token: 'user:alice' };
-    browserAuth.getSessionError = new AuthRetryableFetchError('Failed to fetch', 0);
+    browserAuth.session = makeError
+      ? { access_token: fakeToken('user', 'alice') }
+      : ({ access_token: '' } as unknown as { access_token: string });
+    if (makeError) browserAuth.getSessionError = makeError();
     const { result } = renderHook(() => useChatSession());
     act(() => result.current.setDraft('Important question'));
 
@@ -330,51 +351,122 @@ describe('useChatSession authentication', () => {
     expect(backend.requests).toHaveLength(0); // nothing was sent, as anonymous or otherwise
     await waitFor(() => expect(result.current.messages).toEqual([]));
     expect(result.current.draft).toBe('Important question\n\nmore');
-    expect(result.current.errorMessage).toMatch(/connection problem/);
-    expect(browserAuth.session).toEqual({ access_token: 'user:alice' }); // session kept
+    expect(result.current.errorMessage).toMatch(expected);
   });
 
-  it('on 401 restores the message, recovers once, and never resends', async () => {
-    replies('Guest answer.');
-    await start();
-    browserAuth.session = { access_token: 'revoked:alice' };
-    const { result } = renderHook(() => useChatSession());
-
-    await sendText(result, 'Question');
-
-    await waitFor(() => expect(result.current.errorMessage).toMatch(/session has ended/));
-    await waitFor(() => expect(result.current.messages).toEqual([]));
-    await act(() => sleep(100)); // and it stays removed
-    expect(result.current.messages).toEqual([]);
-    expect(result.current.draft).toBe('Question');
-    expect(result.current.canRetry).toBe(false);
-    expect(browserAuth.refreshCalls).toBe(1);
-    expect(backend.requests).toHaveLength(1); // no automatic resend
-    expect(getChatModel).not.toHaveBeenCalled();
-
-    // The session is gone, so sending again is an explicit choice to continue as a guest.
-    await act(() => result.current.send());
-    expect(backend.authorizations).toEqual(['Bearer revoked:alice', null]);
-    expect(texts(result.current.messages)).toEqual(['user:Question', 'assistant:Guest answer.']);
-    expect(browserAuth.refreshCalls).toBe(1);
-  });
-
-  it('on 401 with a successful refresh says so, and the user resends with the new token', async () => {
+  it('on 401 restores the message, refreshes once in the background, and never resends', async () => {
     replies('Welcome back.');
     await start();
-    browserAuth.session = { access_token: 'stale:alice' };
+    browserAuth.session = { access_token: fakeToken('stale', 'alice') };
     browserAuth.refresh = async () => {
-      browserAuth.session = { access_token: 'user:alice' };
+      browserAuth.session = { access_token: fakeToken('user', 'alice') };
       return { data: { session: browserAuth.session }, error: null };
     };
     const { result } = renderHook(() => useChatSession());
 
     await sendText(result, 'Question');
-    await waitFor(() => expect(result.current.errorMessage).toMatch(/sign-in was renewed/));
-    expect(backend.requests).toHaveLength(1);
 
+    await waitFor(() => expect(result.current.messages).toEqual([]));
+    expect(result.current.draft).toBe('Question');
+    expect(result.current.errorMessage).toMatch(/couldn't verify your sign-in/);
+    expect(result.current.canRetry).toBe(false);
+    await waitFor(() => expect(browserAuth.refreshCalls).toBe(1));
+    await act(() => sleep(100));
+    expect(backend.received.count).toBe(1); // no automatic resend
+    expect(browserAuth.refreshCalls).toBe(1); // once only
+    expect(getChatModel).not.toHaveBeenCalled();
+
+    // The user resends explicitly, with the refreshed token.
     await act(() => result.current.send());
-    expect(backend.authorizations).toEqual(['Bearer stale:alice', 'Bearer user:alice']);
+    expect(backend.authorizations).toEqual([
+      `Bearer ${fakeToken('stale', 'alice')}`,
+      `Bearer ${fakeToken('user', 'alice')}`,
+    ]);
     expect(texts(result.current.messages)).toEqual(['user:Question', 'assistant:Welcome back.']);
+  });
+
+  it('Stop during a slow session lookup sends nothing, even when the session arrives later', async () => {
+    replies('unused');
+    await start();
+    browserAuth.session = { access_token: fakeToken('user', 'alice') };
+    const release = holdSessionLookup();
+    const { result } = renderHook(() => useChatSession());
+    act(() => result.current.setDraft('Question'));
+
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.send();
+    });
+    await waitFor(() => expect(browserAuth.getSessionCalls).toBe(1)); // lookup in flight
+    // useChat's stop() waits for the in-flight send job, which is waiting on the lookup — so
+    // Stop completes when the (bounded) lookup does. Start it, then deliver the late session.
+    let stopping!: Promise<void>;
+    act(() => {
+      stopping = result.current.stop();
+    });
+    release(); // the session result arrives after the user pressed Stop
+    await act(() => stopping);
+    await act(() => pending);
+    await act(() => sleep(100));
+
+    expect(backend.received.count).toBe(0);
+    expect(getChatModel).not.toHaveBeenCalled();
+  });
+
+  it('Clear during a slow session lookup stays cleared, and the late session sends nothing', async () => {
+    replies('Fresh reply.');
+    await start();
+    browserAuth.session = { access_token: fakeToken('user', 'alice') };
+    const release = holdSessionLookup();
+    const { result } = renderHook(() => useChatSession());
+    act(() => result.current.setDraft('Old conversation'));
+
+    act(() => {
+      void result.current.send();
+    });
+    await waitFor(() => expect(browserAuth.getSessionCalls).toBe(1));
+    let clearing!: Promise<void>;
+    act(() => {
+      clearing = result.current.clear();
+    });
+    release(); // the session result arrives after the user pressed Clear
+    await act(() => clearing);
+    await act(() => sleep(100));
+
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.errorMessage).toBeUndefined();
+    expect(backend.received.count).toBe(0);
+
+    // A new conversation afterwards works normally.
+    await sendText(result, 'New');
+    expect(texts(result.current.messages)).toEqual(['user:New', 'assistant:Fresh reply.']);
+  });
+
+  it('a lookup that exceeds the bound fails the send; the late session result sends nothing', async () => {
+    replies('unused');
+    await start();
+    browserAuth.session = { access_token: fakeToken('user', 'alice') };
+    const release = holdSessionLookup();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { result } = renderHook(() => useChatSession());
+    act(() => result.current.setDraft('Question'));
+
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.send();
+    });
+    await act(() => vi.advanceTimersByTimeAsync(SESSION_TIMEOUT_MS));
+    await act(() => pending);
+    // Flush timers queued on the fake clock meanwhile (useChat's 50 ms state throttle).
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    vi.useRealTimers();
+
+    await waitFor(() => expect(result.current.errorMessage).toMatch(/connection problem/));
+    await waitFor(() => expect(result.current.draft).toBe('Question'));
+    release(); // the session finally arrives
+    await act(() => sleep(100));
+
+    expect(backend.received.count).toBe(0);
+    expect(result.current.messages).toEqual([]);
   });
 });

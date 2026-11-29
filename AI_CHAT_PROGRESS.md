@@ -7,15 +7,94 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client (Session 7), 3.1.2 distributed IP rate limiting (Sessions 8–9; reviewed, merged as PR #63, browser-tested).
-- **Done (pending review):** Task 3.2, authentication and identity verification (Session 10). **Live verification is blocked:** the Supabase project host doesn't resolve (see Session 10).
-- **Next:** fix the Supabase URL/DNS, run `yarn test:live` for real auth latency, then review. `/api/chat` stays **development only**. Not started: daily quotas, per-user limits, persistence, token budgets, deployment.
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63).
+- **Done (pending review):** Task 3.2, authentication and identity (Session 10, committed as `add auth`), plus the review fixes and live verification (Session 11).
+- **Next:** the user reviews Session 11 and does the manual browser auth check. `/api/chat` stays **development only**. **Daily quotas are not started.**
+
+---
+
+## 2026-11-28 — Session 11 (Task 3.2 review fixes + live verification)
+
+### Live verification (Supabase restored; no env changes were needed)
+
+- The earlier NXDOMAIN cleared once the restore finished.
+- **JWT signing: asymmetric EC / ES256** (the JWKS has one key). `getClaims()` _could_ verify locally, but **`getUser()` stays** the strategy (decision: immediate revocation outweighs ~80 ms).
+- `yarn test:live`: **8 passed, 0 failed, 1 skipped**. The skipped test is the optional test-account check; no dedicated test account is configured.
+- **Auth latency** (`getUser` with a forged, well-formed token = one full Auth round trip from the local machine):
+
+| Run |               User's run | Claude: cold, first call in the process | Claude: warm (5 calls each) |
+| --- | -----------------------: | --------------------------------------: | --------------------------- |
+| 1   |           117.6 ms first |                                     322 | 190, 82, 89, 75, 128        |
+| 2   | warm 58–142.8, median 89 |                                     148 | 87, 70, 72, 63, 67          |
+| 3   |                          |                                     273 | 81, 76, 84, 85, 83          |
+| 4   |                          |                                     137 | 66, 59, 63, 58, 58          |
+| 5   |                          |                                     247 | 305, 114, 108, 139, 127     |
+
+- **Cold (new connection: DNS + TCP + TLS): 137–322 ms, median 247.**
+- **Warm: 58–305 ms, median 82** (25 samples; one 305 ms outlier, otherwise ≤ 190). Agrees with the user's warm median of 89 ms.
+- Measurement fix: the latency test now runs **before** the JWKS check. Before, the JWKS request warmed the pooled connection to the same host (undici pools per process), so "first" wasn't cold: one run measured cold 74 ms against warm 56–67 ms. The user's 117.6 ms "first" came from that ordering.
+- Impact: anonymous +0 ms, signed-in +~80 ms warm (well under the 1.5 s bound). In production, Vercel and Supabase in the same region should be far lower; not measured yet.
+
+### Review fixes
+
+1. **Bounded browser session lookup.** `getSession()` in the header resolver could wait indefinitely, on auth-js's storage lock or on a token refresh that has no timeout of its own. It now has a `withDeadline` of **5 s (`SESSION_TIMEOUT_MS`)** → `ChatAuthSessionError('unavailable')`, and no request is sent.
+   - Found while testing: `useChat`'s `stop()`/`clear()` **wait for the in-flight send job**, so pressing Stop during a slow lookup completes only when the lookup does. The bound also caps that wait.
+2. **Simplified 401 recovery.**
+   - `recoverAfterRejection()` is now fire-and-forget, returns `void` and never rejects. It does one bounded refresh, only if the rejected token is still current, and **never resends**.
+   - Removed: the hook's `authRecovery` state (keyed by error object), the `SessionRecovery` outcomes and the four outcome-specific banners. There is **one 401 text** now.
+   - Trade-off: if the refresh is definitively rejected, auth-js removes the session, so the user's next send is anonymous. The banner says "otherwise sign in first", and the site header shows the signed-out state.
+3. **Malformed sessions can't become anonymous requests.**
+   - Bug fixed: `data.session?.access_token` falsy → no header → the request went out anonymous.
+   - Now **only `{ session: null, error: null }` is anonymous.** A session object without a JWT-shaped string token, `session: undefined`, a missing `data` or a non-object result → `ChatAuthSessionError` ('invalid' or 'unavailable').
+   - The token pattern (`a.b.c` base64url) also stops header injection (`\r\n`).
+   - Renamed error kind: `expired` → `invalid`. It covers a definitive refresh rejection and a malformed session ("Your sign-in is no longer valid… please sign in again").
+4. **Late results.**
+   - Bug fixed: if recovery's deadline fired while its own `getSession()` was pending, the abandoned `recover()` could still call `refreshSession()` later. Each step now checks an `abandoned` flag that is set in `finally`.
+   - `lastSentToken` is assigned only after a lookup completes in time, so a late lookup result can never become "the token a 401 refers to".
+   - A refresh that had already started before the deadline can't be cancelled from here. It is auth-js's own lock-protected operation.
+
+### Regression tests (303 total, up from 291)
+
+- `chatAuth.test.ts` (21):
+  - 5 malformed sessions → `invalid`; 3 malformed results → not "signed out"
+  - temporary, definitive and thrown failures
+  - **the lookup times out at 5 s**
+  - **a late lookup result can't make a later recovery act**
+  - recovery: refresh once / once-only / newer session untouched / no token → no-op / never rejects / **bounded, and a late recovery lookup starts no refresh**
+- Hook (7 auth tests):
+  - the token is read per request
+  - temporary failure **and** malformed session → nothing sent, draft kept
+  - 401 → one background refresh, **no resend (server-side count = 1)**, explicit resend with the new token
+  - **Stop during a slow lookup → 0 requests reach the server**, even when the session arrives later
+  - **Clear during a slow lookup** → stays cleared, nothing sent, and the next conversation works
+  - **a lookup over the 5 s bound** → error + draft restored, and the late session result sends nothing
+- The UI tests' backend now counts requests that **reached the server** (`received`), separately from fetch attempts. Fake tokens are JWT-shaped (`<kind>.<name>.sig`), because the old `user:alice` format is now correctly rejected.
+- Mutation checks (10), all caught:
+  - lookup unbounded (3 failures)
+  - malformed token sent anonymously (7)
+  - token shape unchecked (4)
+  - `undefined` session treated as signed out (1)
+  - malformed result treated as signed out (2)
+  - late recovery lookup refreshes (1)
+  - recovery deadline removed (1)
+  - not once-only (1)
+  - newer session refreshed (1)
+  - no recovery on 401 (1)
+
+### Results
+
+| Check                                    | Result                                                                                              |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `yarn test`                              | **303/303**, 3 consecutive runs                                                                     |
+| `yarn test:live`                         | **8 passed, 1 skipped**, 5 runs (Claude) plus the user's run                                        |
+| `tsc --noEmit` / deprecations / Prettier | Pass / 0 / pass (only the untouched `scripts/jobscout/seen.json` is flagged)                        |
+| `next build` + client bundle scan        | Pass. No server auth code, `service_role` or secrets. The UI 401 text is present (positive control) |
 
 ---
 
 ## 2026-11-28 — Session 10 (Phase 3, Task 3.2: authentication and identity)
 
-### Blocker: the Supabase project is still unreachable
+### Blocker: the Supabase project is still unreachable (resolved in Session 11)
 
 - `NEXT_PUBLIC_SUPABASE_URL` (in `.env`; `.env.local` has no Supabase entries) points at a host that returns **NXDOMAIN** on 1.1.1.1 and 8.8.8.8. `supabase.co` itself resolves, and so does Upstash.
 - Likely cause: the restored project has a **new project ref**, or the restore hasn't finished. Copy the URL and anon key again from **Project Settings → API**.
@@ -656,9 +735,13 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Fix the Supabase URL/anon key (the host is NXDOMAIN), then run `yarn test:live`. Record the JWKS mode and cold/warm `getUser` latency in Session 10. Optionally add a dedicated test account (`SUPABASE_TEST_EMAIL`/`_PASSWORD` in `.env.local`) for the valid-token and sign-out checks.
-2. Manual browser check: sign in → chat (authenticated), sign out → chat (anonymous), revoke the session from another browser → 401 banner, message back in the composer, then resend.
-3. User reviews Task 3.2. The next Phase 3 task (per-tier limits, daily quotas) is **not started**.
+1. User reviews Session 11 (auth review fixes).
+2. Manual browser check:
+   - sign in → chat → the request carries a Bearer token (Network tab); sign out → anonymous
+   - revoke the session from another browser → the 401 banner, message in the composer, then resend
+   - DevTools offline → send → "connection problem" banner, message kept, nothing sent
+3. Optional: a dedicated Supabase test account in `.env.local` (`SUPABASE_TEST_EMAIL`/`_PASSWORD`) enables the live valid-token + sign-out revocation test.
+4. The next Phase 3 task (per-tier limits / daily quotas) is **not started**.
 
 ### Open items / decisions deferred
 
@@ -675,7 +758,7 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 - Supabase server-side verification (Bearer token planned), rate limiting, spend cap, correlation IDs in logs.
 - ~~**Redis failure policy**~~: **resolved in Session 8.** Fail closed (503) with a 1 s operation budget. Keys use HMAC-SHA256 pseudonyms.
 - **Upstash Free tier** has a monthly command quota. The rate limit costs ~4 billable commands per allowed request (Session 8 table), plus future spend tracking. Check usage against the quota before launch.
-- **Revisit `getClaims()`** only if Auth latency matters and asymmetric signing keys are enabled. Accepting up to `exp` (default 1 h) of revocation lag would then be a deliberate trade, and `iss`/`aud`/`role` checks must be added.
+- **Revisit `getClaims()`** only if Auth latency matters. Asymmetric ES256 keys **are** enabled (Session 11), so local verification would cut ~80 ms per signed-in request. Accepting up to `exp` (default 1 h) of revocation lag would then be a deliberate trade, and `iss`/`aud`/`role` checks must be added.
 - **Per-user limits (next Phase 3 tasks):** the identity is resolved after the IP limiter. Tiered limits will add a per-user check after identity.
 - **Deployment:** set `RATE_LIMIT_IP_HMAC_SECRET` per Vercel environment (Sensitive). Confirm "Enable access to System Environment Variables" is on, because `VERCEL`/`VERCEL_ENV` gate the trusted-header path.
 

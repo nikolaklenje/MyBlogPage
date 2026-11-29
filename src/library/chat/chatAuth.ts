@@ -1,61 +1,52 @@
 /**
- * Browser-side: attaches the visitor's Supabase access token to chat requests and recovers
- * from a rejected token. Uses the existing browser Supabase client (session in localStorage,
- * auto-refresh). Never logs or stores tokens beyond the one in-memory reference below.
+ * Browser-side: attaches the visitor's Supabase access token to chat requests and makes one
+ * bounded recovery attempt after a 401. Uses the existing browser Supabase client (session in
+ * localStorage, auto-refresh). Never logs or stores tokens beyond the one in-memory reference.
  */
 import { isAuthRetryableFetchError } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { withDeadline } from '@/library/async/deadline';
 
-/** Upper bound for the one session-recovery attempt after a 401. */
-export const SESSION_RECOVERY_TIMEOUT_MS = 5_000;
+/**
+ * Bound for each session operation (lookup before a send; the recovery after a 401). auth-js
+ * can wait on its storage lock and on a token refresh that has no timeout of its own.
+ */
+export const SESSION_TIMEOUT_MS = 5_000;
+
+const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 /**
- * Thrown from the transport's header resolver, so no request is sent:
- * - `unavailable`: the session could not be read or refreshed for a temporary reason
- *   (network). The session is kept; the request must not silently go out as anonymous.
- * - `expired`: the refresh was rejected (the auth-js client has already removed the session).
+ * Thrown from the transport's header resolver, so NO request is sent (never as anonymous):
+ * - `unavailable`: the session could not be read in time, or a refresh failed temporarily
+ *   (auth-js keeps the session; trying again may work);
+ * - `invalid`: the refresh was definitively rejected (auth-js has removed the session), or the
+ *   stored session has no well-formed access token.
  */
 export class ChatAuthSessionError extends Error {
-  constructor(readonly kind: 'unavailable' | 'expired') {
-    super(kind === 'unavailable' ? 'Session check unavailable' : 'Session expired');
+  constructor(readonly kind: 'unavailable' | 'invalid') {
+    super(kind === 'unavailable' ? 'Session check unavailable' : 'Session invalid');
     this.name = 'ChatAuthSessionError';
   }
 }
 
-export type SessionRecovery = 'refreshed' | 'signed-out' | 'failed' | 'skipped';
-
 export type ChatAuth = {
   /** Resolved per request by the chat transport, so login/logout/refresh apply immediately. */
   getHeaders: () => Promise<Record<string, string>>;
-  /** Call at most once per 401. Never resends anything. */
-  recoverAfterRejection: () => Promise<SessionRecovery>;
+  /** After a 401: fire-and-forget, bounded, at most once per rejected request, never resends. */
+  recoverAfterRejection: () => Promise<void>;
 };
 
 type AuthClient = Pick<SupabaseClient, 'auth'>;
 
 export function createChatAuth(client: AuthClient): ChatAuth {
-  // The token sent with the most recent request (requests are one at a time).
+  // The token sent with the most recent request (requests are one at a time). Only set once a
+  // lookup completed in time, so a late result can never become "the token we sent".
   let lastSentToken: string | undefined;
 
   return {
     async getHeaders() {
       lastSentToken = undefined;
-      let result: Awaited<ReturnType<AuthClient['auth']['getSession']>>;
-      try {
-        // Refreshes an expiring token itself. `{ session: null, error: null }` is the only
-        // "signed out" answer; anything with an error is a failure, not "anonymous".
-        result = await client.auth.getSession();
-      } catch {
-        throw new ChatAuthSessionError('unavailable');
-      }
-      const { data, error } = result;
-      if (error) {
-        throw new ChatAuthSessionError(
-          isAuthRetryableFetchError(error) ? 'unavailable' : 'expired',
-        );
-      }
-      const token = data.session?.access_token;
+      const token = await lookUpToken(client);
       lastSentToken = token;
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
@@ -65,27 +56,58 @@ export function createChatAuth(client: AuthClient): ChatAuth {
     async recoverAfterRejection() {
       const rejected = lastSentToken;
       lastSentToken = undefined; // at most one attempt per rejected request
-      if (!rejected) return 'skipped';
+      if (!rejected) return;
+      const attempt = { abandoned: false };
       try {
-        return await withDeadline(recover(client, rejected), SESSION_RECOVERY_TIMEOUT_MS);
+        await withDeadline(refreshIfStillCurrent(client, rejected, attempt), SESSION_TIMEOUT_MS);
       } catch {
-        return 'failed';
+        // Timed out or failed: nothing to do. The user sees the 401 message either way.
+      } finally {
+        attempt.abandoned = true; // a late lookup must not start a refresh after we gave up
       }
     },
   };
 }
 
+/** Returns the access token, `undefined` only for a genuinely absent session, or throws. */
+async function lookUpToken(client: AuthClient): Promise<string | undefined> {
+  let result: Awaited<ReturnType<AuthClient['auth']['getSession']>>;
+  try {
+    // Refreshes an expiring token itself (and may wait on auth-js's lock), hence the bound.
+    result = await withDeadline(client.auth.getSession(), SESSION_TIMEOUT_MS);
+  } catch {
+    throw new ChatAuthSessionError('unavailable'); // timed out or threw
+  }
+  if (typeof result !== 'object' || result === null || typeof result.data !== 'object') {
+    throw new ChatAuthSessionError('unavailable');
+  }
+  const { data, error } = result;
+  if (error) {
+    throw new ChatAuthSessionError(isAuthRetryableFetchError(error) ? 'unavailable' : 'invalid');
+  }
+  // The ONLY anonymous answer: no session and no error.
+  if (data.session === null) return undefined;
+  const token: unknown = data.session?.access_token;
+  if (typeof token !== 'string' || !JWT_SHAPE.test(token)) {
+    throw new ChatAuthSessionError('invalid'); // a session object without a usable token
+  }
+  return token;
+}
+
 /**
- * One refresh, only if the rejected token is still the current one. A newer session (signed in
- * again, or already refreshed in another tab) is never touched. `refreshSession()` without
- * arguments acts on whatever session is current inside auth-js's lock, so even a login that
- * lands between the check and the refresh is refreshed, not removed. auth-js removes the
- * session only when the refresh is definitively rejected (a revoked/expired refresh token).
+ * Refreshes once, only if the rejected token is still the current one: a newer session
+ * (signed in again, or refreshed in another tab) is left alone. `refreshSession()` without
+ * arguments acts on whatever session is current inside auth-js's lock, so a sign-in that
+ * lands in between is refreshed, not removed. auth-js removes the session only when the
+ * refresh is definitively rejected. Every step checks `abandoned`, so nothing happens after
+ * the deadline.
  */
-async function recover(client: AuthClient, rejected: string): Promise<SessionRecovery> {
+async function refreshIfStillCurrent(
+  client: AuthClient,
+  rejected: string,
+  attempt: { abandoned: boolean },
+): Promise<void> {
   const { data } = await client.auth.getSession();
-  if (data.session?.access_token !== rejected) return 'skipped';
-  const { error } = await client.auth.refreshSession();
-  if (!error) return 'refreshed';
-  return isAuthRetryableFetchError(error) ? 'failed' : 'signed-out';
+  if (attempt.abandoned || data.session?.access_token !== rejected) return;
+  await client.auth.refreshSession();
 }

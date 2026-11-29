@@ -12,7 +12,6 @@ import {
   CHAT_TIMEOUT_MESSAGE,
 } from '@/library/ai/chatContract';
 import { ChatAuthSessionError } from '@/library/chat/chatAuth';
-import type { SessionRecovery } from '@/library/chat/chatAuth';
 
 export function getMessageText(message: UIMessage): string {
   return message.parts.map((part) => (part.type === 'text' ? part.text : '')).join('');
@@ -128,16 +127,6 @@ export function isUnauthorized(error: Error): boolean {
   return APICallError.isInstance(error) && error.statusCode === 401;
 }
 
-/** Text for a 401, depending on what the one recovery attempt found (undefined = running). */
-export function describeAuthRejection(recovery: SessionRecovery | undefined): string {
-  const back = 'Your message is back in the box';
-  if (recovery === 'refreshed') return `Your sign-in was renewed. ${back} — please send it again.`;
-  if (recovery === 'signed-out') {
-    return `Your session has ended. ${back} — sign in again, or send it to continue as a guest.`;
-  }
-  return `We couldn't verify your sign-in. ${back} — please sign in again and retry.`;
-}
-
 const MAX_RETRY_AFTER_SECONDS = 3_600;
 
 /**
@@ -176,7 +165,10 @@ function describeRateLimit(error: APICallError): string {
  */
 export function describeChatError(error: Error): string {
   if (APICallError.isInstance(error)) {
-    if (error.statusCode === 401) return describeAuthRejection(undefined);
+    if (error.statusCode === 401) {
+      // One text for every outcome of the background recovery (renewed, signed out, failed).
+      return "We couldn't verify your sign-in. Your message is back in the box — if you're still signed in, send it again; otherwise sign in first.";
+    }
     if (error.statusCode === 429) return describeRateLimit(error);
     if (error.statusCode === 503) {
       return 'The chat is temporarily unavailable. Your message is back in the box — please try again shortly.';
@@ -190,7 +182,7 @@ export function describeChatError(error: Error): string {
   if (error instanceof ChatAuthSessionError) {
     return error.kind === 'unavailable'
       ? "We couldn't confirm your sign-in because of a connection problem. Your message is back in the box — please try again."
-      : 'Your session has expired. Your message is back in the box — sign in again, or send it to continue as a guest.';
+      : 'Your sign-in is no longer valid. Your message is back in the box — please sign in again.';
   }
   if (error.message === CHAT_TIMEOUT_MESSAGE) {
     return 'The assistant took too long to respond. You can retry.';
