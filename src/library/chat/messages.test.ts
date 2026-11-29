@@ -14,6 +14,7 @@ import {
   getEndingTargetId,
   getMessageText,
   isRejectedRequest,
+  readRetryAfterSeconds,
   mergeRejectedIntoDraft,
 } from '@/library/chat/messages';
 
@@ -98,6 +99,33 @@ describe('describeChatError', () => {
       expect(isRejectedRequest(error)).toBe(true);
       expect(describeChatError(error)).toMatch(/too long/);
     }
+  });
+
+  it('treats 429 and 503 as rejected (message returns to the composer, no Retry)', () => {
+    expect(isRejectedRequest(httpError(429))).toBe(true);
+    expect(isRejectedRequest(httpError(503))).toBe(true);
+  });
+
+  it('shows the server-provided wait for 429, and a generic wait if the body is unusable', () => {
+    const body = (retryAfterSeconds: unknown) =>
+      JSON.stringify({ error: 'Too many requests', retryAfterSeconds });
+    expect(describeChatError(httpError(429, body(42)))).toMatch(/too quickly.*in about 42 seconds/);
+    expect(describeChatError(httpError(429, body(1)))).toMatch(/in about 1 second\./);
+    expect(describeChatError(httpError(429, 'not json'))).toMatch(/in a moment/);
+    expect(describeChatError(httpError(503))).toMatch(/temporarily unavailable/);
+  });
+
+  it.each([
+    [undefined, undefined],
+    ['', undefined],
+    ['null', undefined],
+    ['{"retryAfterSeconds":"42"}', undefined],
+    ['{"retryAfterSeconds":0}', undefined],
+    ['{"retryAfterSeconds":1.5}', undefined],
+    ['{"retryAfterSeconds":3601}', undefined],
+    ['{"retryAfterSeconds":60}', 60],
+  ])('readRetryAfterSeconds(%j) → %j', (input, expected) => {
+    expect(readRetryAfterSeconds(input)).toBe(expected);
   });
 
   it('maps server-sent stream errors to their user-facing text', () => {

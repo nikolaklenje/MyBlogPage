@@ -46,7 +46,7 @@ describe('Redis client against the real SDK (fetch stubbed)', () => {
     expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
-  it('retries network failures twice, then throws a network error', async () => {
+  it('does not retry a network failure (counters are not idempotent) and throws a network error', async () => {
     const fetchMock = vi.fn(async () => {
       throw new TypeError('fetch failed');
     });
@@ -55,7 +55,7 @@ describe('Redis client against the real SDK (fetch stubbed)', () => {
 
     const error = await redis.ping().catch((e: unknown) => e);
 
-    expect(fetchMock).toHaveBeenCalledTimes(3); // 1 attempt + 2 retries
+    expect(fetchMock).toHaveBeenCalledTimes(1); // retry: false
     expect(classifyRedisError(error)).toBe('network');
   });
 

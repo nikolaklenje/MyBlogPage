@@ -105,9 +105,51 @@ export function mergeRejectedIntoDraft(rejected: string, currentDraft: string): 
   return `${rejected}\n\n${currentDraft}`;
 }
 
-/** Errors for which the rejected user message should be returned to the composer for editing. */
+/**
+ * HTTP errors for which the server did not process the turn, so the user message is returned
+ * to the composer (and removed from history) instead of offering Retry:
+ * 400/413 too long (edit it), 429 rate limited and 503 unavailable (send it again later).
+ */
+const REJECTED_STATUS_CODES: ReadonlySet<number> = new Set([400, 413, 429, 503]);
+
 export function isRejectedRequest(error: Error): boolean {
-  return APICallError.isInstance(error) && (error.statusCode === 400 || error.statusCode === 413);
+  return (
+    APICallError.isInstance(error) &&
+    error.statusCode !== undefined &&
+    REJECTED_STATUS_CODES.has(error.statusCode)
+  );
+}
+
+const MAX_RETRY_AFTER_SECONDS = 3_600;
+
+/**
+ * Reads `retryAfterSeconds` from a 429 body. The body is untrusted text: anything other than
+ * a JSON object with an integer in (0, 1 h] is ignored.
+ */
+export function readRetryAfterSeconds(responseBody: string | undefined): number | undefined {
+  if (!responseBody) return undefined;
+  try {
+    const body: unknown = JSON.parse(responseBody);
+    if (typeof body !== 'object' || body === null || !('retryAfterSeconds' in body))
+      return undefined;
+    const { retryAfterSeconds } = body;
+    return typeof retryAfterSeconds === 'number' &&
+      Number.isInteger(retryAfterSeconds) &&
+      retryAfterSeconds > 0 &&
+      retryAfterSeconds <= MAX_RETRY_AFTER_SECONDS
+      ? retryAfterSeconds
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function describeRateLimit(error: APICallError): string {
+  const seconds = readRetryAfterSeconds(error.responseBody);
+  const wait =
+    // An estimate from the server: the sliding window can still reject a retry sent right then.
+    seconds === undefined ? 'in a moment' : `in about ${seconds} second${seconds === 1 ? '' : 's'}`;
+  return `You're sending messages too quickly. Your message is back in the box — try again ${wait}.`;
 }
 
 /**
@@ -116,6 +158,10 @@ export function isRejectedRequest(error: Error): boolean {
  */
 export function describeChatError(error: Error): string {
   if (APICallError.isInstance(error)) {
+    if (error.statusCode === 429) return describeRateLimit(error);
+    if (error.statusCode === 503) {
+      return 'The chat is temporarily unavailable. Your message is back in the box — please try again shortly.';
+    }
     if (isRejectedRequest(error)) {
       return 'Your message could not be sent because it or the conversation is too long. Shorten it or clear the chat.';
     }

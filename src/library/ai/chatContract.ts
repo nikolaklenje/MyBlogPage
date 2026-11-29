@@ -24,3 +24,11 @@ export const CHAT_STREAM_ERROR_MESSAGE = 'The assistant could not complete the r
 
 /** Sent in an `error` chunk (instead of the SDK's `abort` chunk) when a timeout fires. */
 export const CHAT_TIMEOUT_MESSAGE = 'The assistant took too long to respond.';
+
+/**
+ * JSON body of every non-streaming error response. `retryAfterSeconds` accompanies 429 (it
+ * mirrors the `Retry-After` header, which the AI SDK's chat transport does not expose). It is
+ * an ESTIMATE — the end of the limiter's current fixed window — not a guarantee: the sliding
+ * window's weighting can still reject a request sent at that time.
+ */
+export type ChatErrorResponse = { error: string; retryAfterSeconds?: number };

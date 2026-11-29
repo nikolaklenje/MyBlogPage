@@ -7,8 +7,167 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** Task 3.1.1, the Redis client and connectivity check (Session 7). Not yet used by `/api/chat`.
-- **Next:** the user reviews Task 3.1.1, then the next Phase 3 task (rate limiter on top of this client). `/api/chat` stays **development only** until Phase 3 is complete.
+- **Done:** Task 3.1.1, the Redis client (Session 7, PR #62 approved).
+- **Done:** Task 3.1.2, distributed per-IP rate limiting for `POST /api/chat` (Session 8). Architecture approved; review follow-ups done in Session 9, pending final review before merging.
+- **Next:** the user reviews Task 3.1.2. `/api/chat` stays **development only** until Phase 3 is complete. Not started: authentication, daily quotas, token budgets, deployment.
+
+---
+
+## 2026-11-28 — Session 9 (Task 3.1.2 review follow-ups)
+
+### 1. Client-disconnect race in `/api/chat`: confirmed and fixed
+
+- **Bug:** `res.on('close')` was registered after `await enforceRateLimit(...)`. `close` fires once, so a client that disconnected while Redis was answering went unnoticed. The request then went on to `getChatModel()` + `streamText`, a billable generation for nobody.
+- **Reproduced first:** the new regression test failed on the old code (`getChatModel` called once).
+- **Fix:** the abort listener is registered before the first `await`. A guard right before model resolution returns early (`[chat] client disconnected before generation`, info) if the signal has already aborted. The rate-limit token is spent, which is intended. Any disconnect after that point goes through the existing `abortSignal` into `streamText`.
+- **Test:** `rateLimit.route.test.ts`, "does not start generation if the client disconnects while the limiter is pending".
+  - The fake Upstash holds the EVALSHA response.
+  - The client aborts, and the test waits until the server has observed `close`.
+  - Only then does Redis answer "allowed".
+  - The test asserts that the model is never resolved and that no completion log is written.
+  - Deterministic (no sleeps): 10/10 runs.
+
+### 2. `toDecision`: validated against the SDK's actual result contract
+
+Contract of ratelimit@2.2.3's single-region sliding window, read from the source:
+
+| Field       | Allowed                                                                                  | Limited (Redis or cache)                       |
+| ----------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `limit`     | configured limit (dynamic limits off)                                                    | same                                           |
+| `remaining` | `limit − (current + weighted previous)` after the increment → integer **[0, limit − 1]** | **exactly 0** (the SDK clamps the script's −1) |
+| `reset`     | `(currentWindow + 1) × windowMs`: an integer multiple of the window, ≤ one window ahead  | same                                           |
+| `reason`    | undefined                                                                                | undefined or `cacheBlock`                      |
+
+- **Now rejected (503):** negative remaining, remaining ≥ limit, fractional remaining, non-zero remaining on a limited result, a NaN/∞/fractional reset, a reset that isn't on a window boundary, a reset more than one window ahead or behind, a zero reset, `cacheBlock` on an allowed result, plus the existing timeout/deny-list/limit/shape checks.
+- **Still valid:** a reset up to one window behind `now`. It covers a window that rolls over while the call is in flight. Without it, a valid answer near a boundary would become a false 503. Tested.
+- `policy.ts` now stores `windowSeconds: 60`, and the limiter's duration string is derived from it, so the window length has one source.
+
+### 3. Retry-After is an estimate
+
+- `Retry-After` is documented as an estimate in the route, `ChatErrorResponse`, `RateLimitDecision` and `toDecision`. It is the end of the current fixed window, and the previous window's weight can still reject a request sent at that moment.
+- The UI text now says "try again in **about** N seconds".
+
+### 4. Sliding-window wording corrected
+
+- `policy.ts` previously said "at most `requests` POSTs … per `window`". That is wrong for a rolling interval.
+- I simulated the script's admission rule (`floor(prev × (1 − p)) + cur < 10`) to check:
+  - Steady traffic: ≤ 10 per rolling 60 s.
+  - A burst at the very end of one window followed by steady traffic: **20 within one rolling 60 s interval**.
+- Guaranteed: never more than 10 per **fixed** window (atomic script), so the long-run average is ≤ 10/min.
+- Comments, the two concurrency test titles ("within one fixed window") and the Session 8 notes were updated to match.
+
+### Results
+
+| Check                                    | Result                                                                                                                                                                                                                               |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `yarn test`                              | **236/236** (214 → 236), 3 consecutive runs                                                                                                                                                                                          |
+| `yarn test:live`                         | 6/6                                                                                                                                                                                                                                  |
+| Mutation checks (8 new)                  | All caught: disconnect guard removed (1 failure), listener back after the `await` (1), `remaining < limit` (2), `remaining ≥ 0` (1), limited `remaining === 0` (2), window-boundary reset (1), reset range (3), integer → finite (1) |
+| `tsc --noEmit` / deprecations / Prettier | Pass / 0 / pass (`check-format` flags only the untouched `scripts/jobscout/seen.json`)                                                                                                                                               |
+| `next build`                             | Pass                                                                                                                                                                                                                                 |
+
+---
+
+## 2026-11-28 — Session 8 (Phase 3, Task 3.1.2: distributed rate limiting)
+
+### Policy
+
+`src/library/rateLimit/policy.ts` is the single source: **10 requests per 60 s window per IP, sliding-window approximation** (not a hard cap per rolling 60 s; see Session 9), a 1 s operation budget, and at most 1,000 block-cache entries. Tiers (anonymous/authenticated) come later.
+
+Route order: dev-only gate → method → **rate limit** → Zod validation → model → `streamText`. Every POST consumes a token, including invalid ones, so the check always runs before anything billable.
+
+| Outcome                                                  | Response                                                                    |
+| -------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Allowed                                                  | Continues                                                                   |
+| Limited (Redis or block cache)                           | **429**, `Retry-After: <s>`, body `{ error, retryAfterSeconds }`            |
+| Redis network/response error, timeout, or invalid result | **503** `{ error: 'Service unavailable' }`                                  |
+| No valid client IP                                       | **503**                                                                     |
+| Missing/invalid HMAC secret or Redis env vars            | **500** `Server configuration error` (the existing pattern). Never a bypass |
+
+### Files
+
+- New: `rateLimit/policy.ts`, `rateLimit/clientIp.ts`, `rateLimit/chatRateLimit.ts`.
+- Changed: `pages/api/chat.ts` (`enforceRateLimit`), `redis/client.ts` (`retry: false`), `ai/chatContract.ts` (`ChatErrorResponse`), `chat/messages.ts`, `useChatSession.ts` (comment only).
+- Tests: `__tests__/helpers/fakeUpstash.ts` (a fake Upstash at the `fetch` boundary, used under the **real** ratelimit and redis SDKs), `rateLimit/*.test.ts`, `__tests__/api/rateLimit.route.test.ts`, `__tests__/live/rateLimit.live.test.ts`. The four existing route/UI test files stub the limiter to "allowed", or to a per-test decision in the UI tests.
+
+### SDK behaviour verified in `@upstash/ratelimit@2.2.3` source, and the decisions it drove
+
+| Finding                                                                                                                                                                                              | Decision                                                                                                                                                                                                                                |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`timeout` option (default 5000 ms) fails open:** `applyTimeout` races Redis and _resolves_ `{ success: true, reason: 'timeout' }`                                                                  | `timeout: 0` (disables the race). Our own deadline _rejects_. `toDecision` also rejects any `reason` other than `cacheBlock`, and any result whose shape or `limit` is unexpected                                                       |
+| One `limit()` can be **two HTTP commands**: EVALSHA, then EVAL after `NOSCRIPT`. Each gets its own 3 s per-command signal, so the per-command bound alone allows ~6 s                                | `withDeadline` puts a **1 s budget on the whole operation**. Tested: 600 ms EVALSHA→NOSCRIPT + 600 ms EVAL → 503 at 1.0 s. The late "allowed" result is ignored. Seen live: the first script call on this DB really did NOSCRIPT → EVAL |
+| The single-region sliding window script is `GET`, `GET`, then `INCRBY` + `PEXPIRE` (first write) only when allowed. A rejected request does not increment                                            | Key expiry is automatic: `PEXPIRE window×2 + 1 s`. Live TTL: **120,964 ms**                                                                                                                                                             |
+| **Retries double-count:** `INCRBY` isn't idempotent, and `@upstash/redis` retries on any `fetch` rejection, including when the script already ran but the response was lost                          | **`retry: false`** on the shared client (approved). A transient failure → 503, and the visitor retries explicitly                                                                                                                       |
+| Residual: a request that times out after Upstash executed it still used a token                                                                                                                      | Accepted. It over-counts, never under-counts                                                                                                                                                                                            |
+| `ephemeralCache` (default on): blocked identifiers are rejected from memory with 0 commands. **Expired entries are only deleted when the same identifier returns**, so growth is unbounded otherwise | `BoundedBlockCache` (a `Map` subclass, max 1,000). On insert at capacity it prunes expired entries, then drops the oldest. Eviction is safe: that identifier is just checked against Redis again                                        |
+| `analytics` and `enableProtection` cost extra commands                                                                                                                                               | Both `false`                                                                                                                                                                                                                            |
+| `@ai-sdk`'s chat transport builds `APICallError` from status + body only; **response headers are dropped**                                                                                           | `retryAfterSeconds` goes in the JSON body as well as `Retry-After`. The client accepts only an integer in (0, 3600]                                                                                                                     |
+
+### Client IP (anti-spoofing)
+
+- Vercel documents that it **overwrites** `X-Forwarded-For` ("do not forward external IPs… to prevent IP spoofing"), and that `x-real-ip` is identical to it.
+- **Trusted only on a real Vercel deployment:** `VERCEL === '1'` **and** `VERCEL_ENV ∈ {production, preview}`. The second check is there because `vercel env pull` writes `VERCEL=1` into local env files.
+- There it reads `x-real-ip` (single value, `net.isIP`-checked). A list, a repeated header or an invalid value → `undefined` → 503.
+- **Everywhere else**, every forwarding header is ignored and the TCP peer (`req.socket.remoteAddress`) is used. Only this path runs today, because the route is dev-only.
+- **Canonicalization (`toRateLimitSubject`):**
+  - IPv4 is kept as-is. Node accepts only canonical dotted decimal (`01.2.3.4` is rejected).
+  - IPv4-mapped IPv6 in any notation → the IPv4.
+  - Other IPv6 → the **/64** prefix as four unpadded lowercase hextets + `::/64`, after expanding `::`, embedded IPv4 and case, and stripping zone IDs.
+  - Tested: 8 spellings of `2001:db8::/64` → one subject, and 5 spellings of `1.2.3.4` → one subject.
+
+### Keys and secret
+
+- Key: `nicode:{env}:rl:chat:ip:{HMAC-SHA256(secret, subject) base64url}:{window}`. `{env}` is the trusted `VERCEL_ENV`, else `NODE_ENV` (`[a-z]+` only, otherwise `unknown`). Live tests use `nicode:test:`.
+- **`RATE_LIMIT_IP_HMAC_SECRET`:** **standard base64 of ≥ 32 random bytes**. It is validated, and decoded bytes are used as the HMAC key. Generate with `openssl rand -base64 32`. Generated into `.env.local` this session (never printed, never committed; the file is ignored). Needs a separate value per Vercel environment at deploy time. Rotating it resets all counters, which is harmless.
+- Why HMAC rather than a hash: the IPv4 space is 2³², so a plain SHA-256 of an IP is reversible by brute force.
+
+### Logging
+
+- `[chat] rate limited { source, durationMs }` (info).
+- `[chat] rate limit unavailable { errorKind, reason?, durationMs }` (error).
+- Never logged: IP, HMAC, key, credentials, error messages. A route test asserts this over every log call.
+
+### Frontend
+
+429 and 503 join 400/413 as "not processed". The message is removed from history and put back into the composer ahead of any newer draft, with no Retry button. Banner texts:
+
+- 429: "You're sending messages too quickly… try again in N seconds."
+- 503: "temporarily unavailable…"
+
+No visual changes.
+
+### Measurements (live, local machine → us-east-1, 5 runs)
+
+| Outcome                              | Median latency                                                    | HTTP requests | Billable Redis commands (SDK `docs/costs.mdx`) |
+| ------------------------------------ | ----------------------------------------------------------------- | ------------: | ---------------------------------------------- |
+| First call, new connection           | 155–178 ms (TLS setup)                                            |             1 | 5 (EVALSHA, GET, GET, INCRBY, PEXPIRE)         |
+| First call ever on the DB (NOSCRIPT) | 80 ms on a warm connection, seen once                             |             2 | + 1 failed EVALSHA                             |
+| Allowed, warm                        | 35.5–39.8 ms (max 45.9)                                           |             1 | 4 (EVALSHA, GET, GET, INCRBY)                  |
+| Rejected by Redis                    | 35.4–36.2 ms                                                      |             1 | 3 (EVALSHA, GET, GET)                          |
+| Rejected by block cache              | 0.0–0.1 ms                                                        |         **0** | **0**                                          |
+| 15 concurrent, same IP               | max 75–84 ms; **exactly 10 allowed** in every run (atomic script) |            15 | —                                              |
+
+- **HTTP requests ≠ billable commands.** We measured HTTP requests exactly, by counting at `fetch`. Upstash bills the Redis commands a script executes, so one allowed request costs **1 HTTP request but ~4 commands**.
+- The billable column comes from the SDK's cost table. It is not measured: Upstash's `INFO total_commands_processed` was tried and **rejected as a measure**. Consecutive reads gave inconsistent deltas, including negative ones (replica/aggregation effects).
+- To confirm, compare the Upstash console's command counter before and after a `yarn test:live` run.
+- Budget (by the table): a visitor at the full limit costs ~40 commands per window (long-run ≤ 10 allowed per minute). Spam beyond the limit costs 3 commands once per window, then 0 while the instance is warm.
+
+### Results
+
+| Check                                    | Result                                                                                                                                                                                                                                                                                                               |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `yarn test`                              | **214/214** (122 → 214), 3 consecutive runs, no network                                                                                                                                                                                                                                                              |
+| `yarn test:live`                         | 6/6, 5 consecutive runs (PING, cost/latency, 15-way concurrency, TTL, reset after window + key expiry on a 2 s window)                                                                                                                                                                                               |
+| Mutation checks (12)                     | All caught: SDK timeout re-enabled (1 failure), deadline removed (4), timeout reason accepted (1), retries on (3), trust XFF locally (3), per-address IPv6 (10), raw IP key (2), limit after validation (1), 503 fails open (8), 429/503 not restored (5), cache never evicts (1), default unbounded cache wired (1) |
+| `tsc --noEmit` / deprecations / Prettier | Pass / 0 / pass (`check-format` flags only the untouched `scripts/jobscout/seen.json`)                                                                                                                                                                                                                               |
+| `next build` + client bundle scan        | Pass. 0 hits for secret/env names, the Upstash host, `@upstash/ratelimit`, limiter code or log labels. `x-real-ip` appears only in `@ai-sdk/provider-utils`'s own header denylist (pre-existing, not our code). Positive control found                                                                               |
+
+### Known limitations (accepted for now)
+
+- `Retry-After` is the end of the current fixed sub-window. With a sliding window, the previous window's weight can still reject a retry made right after it, which gives another 429 that is cheap (served from the cache or 3 commands).
+- A malformed Redis reply that makes the SDK throw a `TypeError` (e.g. `result: null`) is logged as `network`. It still fails closed with 503.
+- The block cache is per instance. Other instances still ask Redis, which remains the source of truth.
+- Behind a non-Vercel proxy or CDN in front of Vercel, all traffic would share the proxy's IP. Revisit before adding one.
 
 ---
 
@@ -395,9 +554,9 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Task 3.1.1 (Redis client, Session 7).
-2. Next Phase 3 task: a rate limiter on `@upstash/ratelimit` using `getRedisClient()`. Decide the algorithm (sliding vs fixed window) and the key design (user ID vs IP, hashing), and **fail-open vs fail-closed** when Redis times out.
-3. Phase 2's manual browser check of `/chat` is still open if it hasn't been done.
+1. User reviews Task 3.1.2 (rate limiting, Sessions 8–9), then merges. Optional: check the Upstash console's command counter against the cost table after one `yarn test:live`.
+2. Manual browser check on `yarn dev`: send 11 messages within a minute. The 11th shows the 429 banner with seconds and the text is back in the composer. Then wait and resend.
+3. The next Phase 3 task is chosen by the user (candidates: Supabase identity → per-tier limits, daily quotas, token budgets/spend cap). **Not started.**
 
 ### Open items / decisions deferred
 
@@ -412,8 +571,9 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 - **Token-based context budgets:** replace character limits (24k chars ≈ 6k tokens) with token budgets per tier, and decide between trimming history and rejecting. Account for the system prompt overhead (~120 input tokens per turn).
 - **Cost accounting for aborted and timed-out generations:** no usage is reported (the provider never sends a final `finish`), yet generated tokens are billed. Estimate them, e.g. from streamed text length plus input size, and flag the entries as estimates.
 - Supabase server-side verification (Bearer token planned), rate limiting, spend cap, correlation IDs in logs.
-- **Redis failure policy:** decide what `/api/chat` does when the limiter's Redis call fails or times out (3 s budget). Fail-closed protects spend; fail-open protects availability. Redis keys must not contain raw IPs/emails (hash them) even though error logs already exclude commands.
-- **Upstash Free tier** has a monthly command quota. Each chat request will cost a few commands (the limiter's script plus spend tracking), so check usage against it before launch.
+- ~~**Redis failure policy**~~: **resolved in Session 8.** Fail closed (503) with a 1 s operation budget. Keys use HMAC-SHA256 pseudonyms.
+- **Upstash Free tier** has a monthly command quota. The rate limit costs ~4 billable commands per allowed request (Session 8 table), plus future spend tracking. Check usage against the quota before launch.
+- **Deployment:** set `RATE_LIMIT_IP_HMAC_SECRET` per Vercel environment (Sensitive). Confirm "Enable access to System Environment Variables" is on, because `VERCEL`/`VERCEL_ENV` gate the trusted-header path.
 
 **Phase 4**
 
