@@ -8,8 +8,55 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
 - **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63).
-- **Done (pending review):** Task 3.2, authentication and identity (Session 10, committed as `add auth`), plus the review fixes and live verification (Session 11).
-- **Next:** the user reviews Session 11 and does the manual browser auth check. `/api/chat` stays **development only**. **Daily quotas are not started.**
+- **Done (pending review):** Task 3.2, authentication and identity (Session 10), review fixes and live verification (Session 11), and removal of 401 session recovery (Session 12).
+- **Next:** the user reviews Session 12 and does the manual browser auth check. `/api/chat` stays **development only**. **Daily quotas are not started.**
+
+---
+
+## 2026-11-28 — Session 12 (Task 3.2: remove 401 session recovery)
+
+### Decision (review): no automatic session recovery after a 401
+
+- `getSession()` → `refreshSession()` could still race with a newer session, and a refresh that had already started can't be cancelled by a deadline. The application doesn't need it.
+- On a 401 the message goes back into the composer and the user is told: "Your sign-in is no longer valid… please sign in again". The same text is used for an unusable stored session. There's no Retry and no resend.
+- **Supabase's normal automatic token refresh is unchanged.** auth-js keeps refreshing in the background, and `getSession()` refreshes an expiring token at send time.
+
+### Removed
+
+- From `chatAuth.ts`: `recoverAfterRejection`, `refreshIfStillCurrent`, the `abandoned` flag and the **`lastSentToken` tracking**.
+- The `createChatAuth` factory. With no per-hook state left, it became a single stateless function, `getChatAuthHeaders(client)`. The hook passes `headers: () => getChatAuthHeaders(supabase)` and no longer keeps any `useState`.
+- `isUnauthorized`, the 401 trigger in `useChatSession`, and the fake `refreshSession`/`refreshCalls` in the UI test utilities. With no fake `refreshSession` at all, any accidental call would now throw and fail the tests.
+- The recovery tests: 7 unit tests, the late-lookup → recovery test and the 401-refresh hook test.
+- Net change: **−183 lines** across 7 files.
+
+### Kept (unchanged)
+
+- The 5 s bound on the session lookup.
+- Only `{ session: null, error: null }` is anonymous.
+- Malformed sessions → `invalid`; temporary failures → `unavailable`. Nothing is ever sent as anonymous.
+- Stop/Clear during a slow lookup and the over-bound lookup regressions.
+- All server-side safeguards: `getUser()`, local pre-checks, the 1.5 s deadline, the error-code allowlist, rate limit → validation → auth ordering, and the disconnect guard.
+
+### Fixed: `data: null` crashed the lookup
+
+- `typeof null === 'object'` let `{ data: null }` past the shape check, so `data.session` threw an uncaught `TypeError`.
+- It now uses an `isRecord` check, and `{ data: null }`, a missing `data`, a `null` result, a non-object result and a non-object session all become a controlled `ChatAuthSessionError`.
+- Verified: putting the exact previous guard back makes the new `data: null` test fail with `TypeError: Cannot read properties of null`.
+
+### Tests
+
+- `chatAuth.test.ts` (17): no session → `{}`; the token is read per request; 7 malformed sessions → `invalid`; 4 malformed results (incl. `data: null`) → `unavailable`; temporary, definitive and thrown failures; the bounded lookup.
+- Hook: "on 401 restores the message, asks to sign in again, and does nothing else". It checks that the server received 1 request, getSession was called once, the session object is untouched and the model was never called.
+- Mutation checks (5), all caught: `data: null` guard removed (3 failures), lookup unbounded (2), malformed token sent anonymously (8), `undefined` session treated as signed out (1), session error treated as anonymous (4).
+
+### Results
+
+| Check                                    | Result                                                                                                         |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `yarn test`                              | **299/299** (303 − 7 recovery tests − 1 replaced hook test + 4 new malformed-result cases), 3 consecutive runs |
+| `yarn test:live`                         | 8 passed, 1 skipped                                                                                            |
+| `tsc --noEmit` / deprecations / Prettier | Pass / 0 / pass (only the untouched `scripts/jobscout/seen.json` is flagged)                                   |
+| `next build`                             | Pass                                                                                                           |
 
 ---
 
@@ -39,7 +86,7 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 1. **Bounded browser session lookup.** `getSession()` in the header resolver could wait indefinitely, on auth-js's storage lock or on a token refresh that has no timeout of its own. It now has a `withDeadline` of **5 s (`SESSION_TIMEOUT_MS`)** → `ChatAuthSessionError('unavailable')`, and no request is sent.
    - Found while testing: `useChat`'s `stop()`/`clear()` **wait for the in-flight send job**, so pressing Stop during a slow lookup completes only when the lookup does. The bound also caps that wait.
-2. **Simplified 401 recovery.**
+2. **Simplified 401 recovery.** _(Superseded: removed entirely in Session 12.)_
    - `recoverAfterRejection()` is now fire-and-forget, returns `void` and never rejects. It does one bounded refresh, only if the rejected token is still current, and **never resends**.
    - Removed: the hook's `authRecovery` state (keyed by error object), the `SessionRecovery` outcomes and the four outcome-specific banners. There is **one 401 text** now.
    - Trade-off: if the refresh is definitively rejected, auth-js removes the session, so the user's next send is anonymous. The banner says "otherwise sign in first", and the site header shows the signed-out state.
@@ -735,12 +782,12 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Session 11 (auth review fixes).
+1. User reviews Session 12.
 2. Manual browser check:
-   - sign in → chat → the request carries a Bearer token (Network tab); sign out → anonymous
-   - revoke the session from another browser → the 401 banner, message in the composer, then resend
-   - DevTools offline → send → "connection problem" banner, message kept, nothing sent
-3. Optional: a dedicated Supabase test account in `.env.local` (`SUPABASE_TEST_EMAIL`/`_PASSWORD`) enables the live valid-token + sign-out revocation test.
+   - sign in → chat (a Bearer token in the Network tab); sign out → anonymous
+   - revoke the session from another browser → the "sign in again" banner, message in the composer, and no further requests
+   - DevTools offline → send → "connection problem", message kept, nothing sent
+3. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL`/`_PASSWORD` in `.env.local`) for the live valid-token + sign-out test.
 4. The next Phase 3 task (per-tier limits / daily quotas) is **not started**.
 
 ### Open items / decisions deferred

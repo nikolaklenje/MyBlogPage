@@ -123,9 +123,9 @@ export function isRejectedRequest(error: Error): boolean {
   );
 }
 
-export function isUnauthorized(error: Error): boolean {
-  return APICallError.isInstance(error) && error.statusCode === 401;
-}
+/** For a 401 and for an unusable stored session: no automatic recovery, the user signs in. */
+const SIGN_IN_AGAIN_MESSAGE =
+  'Your sign-in is no longer valid. Your message is back in the box — please sign in again.';
 
 const MAX_RETRY_AFTER_SECONDS = 3_600;
 
@@ -165,10 +165,7 @@ function describeRateLimit(error: APICallError): string {
  */
 export function describeChatError(error: Error): string {
   if (APICallError.isInstance(error)) {
-    if (error.statusCode === 401) {
-      // One text for every outcome of the background recovery (renewed, signed out, failed).
-      return "We couldn't verify your sign-in. Your message is back in the box — if you're still signed in, send it again; otherwise sign in first.";
-    }
+    if (error.statusCode === 401) return SIGN_IN_AGAIN_MESSAGE;
     if (error.statusCode === 429) return describeRateLimit(error);
     if (error.statusCode === 503) {
       return 'The chat is temporarily unavailable. Your message is back in the box — please try again shortly.';
@@ -182,7 +179,7 @@ export function describeChatError(error: Error): string {
   if (error instanceof ChatAuthSessionError) {
     return error.kind === 'unavailable'
       ? "We couldn't confirm your sign-in because of a connection problem. Your message is back in the box — please try again."
-      : 'Your sign-in is no longer valid. Your message is back in the box — please sign in again.';
+      : SIGN_IN_AGAIN_MESSAGE;
   }
   if (error.message === CHAT_TIMEOUT_MESSAGE) {
     return 'The assistant took too long to respond. You can retry.';

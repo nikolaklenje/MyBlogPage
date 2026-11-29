@@ -193,7 +193,9 @@ describe('ModelChat authentication errors', () => {
     type('Please answer this');
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
 
-    expect((await screen.findByRole('alert')).textContent).toMatch(/couldn't verify your sign-in/);
+    expect((await screen.findByRole('alert')).textContent).toMatch(
+      /no longer valid.*sign in again/,
+    );
     await waitFor(() => expect(textbox().value).toBe('Please answer this'));
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
     expect(getChatModel).not.toHaveBeenCalled();

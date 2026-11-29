@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport } from 'ai';
 import { supabase } from '@/library/supabaseApi';
-import { createChatAuth } from '@/library/chat/chatAuth';
+import { getChatAuthHeaders } from '@/library/chat/chatAuth';
 import type { ChatStatus, UIMessage } from 'ai';
 import {
   checkCanSend,
@@ -16,7 +16,6 @@ import {
   getEndingTargetId,
   getMessageText,
   isRejectedRequest,
-  isUnauthorized,
   mergeRejectedIntoDraft,
 } from '@/library/chat/messages';
 import type { ReplyEnding, SendCheck } from '@/library/chat/messages';
@@ -57,10 +56,12 @@ export function useChatSession(): ChatSession {
   const [endings, setEndings] = useState<Record<string, ReplyEnding>>({});
   // The access token is resolved per request (the transport calls `headers` on every send),
   // so sign-in, sign-out and token refresh apply to the very next request.
-  const [auth] = useState(() => createChatAuth(supabase));
   const [transport] = useState(
     () =>
-      new DefaultChatTransport<UIMessage>({ api: CHAT_API_PATH, headers: () => auth.getHeaders() }),
+      new DefaultChatTransport<UIMessage>({
+        api: CHAT_API_PATH,
+        headers: () => getChatAuthHeaders(supabase),
+      }),
   );
 
   // Synchronous duplicate-submission guard. React state (`status`) only changes after a
@@ -93,7 +94,8 @@ export function useChatSession(): ChatSession {
     await promise;
   }, []);
 
-  // A 400/413/429/503 means the server did not process the turn. For 400/413 (too long) every
+  // A 400/401/413/429/503 means the server did not process the turn (401: the user is asked
+  // to sign in again — there is no automatic session recovery). For 400/413 (too long) every
   // later request would resend the same message and fail again; for 429/503 the user must
   // wait. Either way, take it out of the history and put it back in the composer (merged with
   // any newer draft) so nothing is lost. Each error object is handled once.
@@ -101,14 +103,11 @@ export function useChatSession(): ChatSession {
   useEffect(() => {
     if (!error || handledErrorRef.current === error || !isRejectedRequest(error)) return;
     handledErrorRef.current = error;
-    // 401: one bounded background refresh, only if the rejected token is still current. It
-    // never resends; the user decides whether to send again. Runs once per error object.
-    if (isUnauthorized(error)) void auth.recoverAfterRejection();
     const last = messages.at(-1);
     if (last?.role !== 'user') return;
     setMessages(messages.slice(0, -1));
     setDraft((current) => mergeRejectedIntoDraft(getMessageText(last), current));
-  }, [auth, error, messages, setMessages]);
+  }, [error, messages, setMessages]);
 
   const sendCheck = useMemo(() => checkCanSend(messages, draft), [messages, draft]);
 

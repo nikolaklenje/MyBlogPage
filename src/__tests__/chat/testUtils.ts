@@ -108,27 +108,16 @@ export const browserAuth = {
   session: null as FakeSession,
   /** When set, getSession() fails with this error (e.g. a failed refresh). */
   getSessionError: undefined as unknown,
-  /** What refreshSession() does; defaults to "refresh rejected, session removed". */
-  refresh: async (): Promise<FakeAuthResult> => {
-    browserAuth.session = null;
-    return { data: { session: null }, error: { name: 'AuthApiError', status: 400 } };
-  },
   /** When set, getSession() waits for it first (a slow lookup, e.g. a refresh in flight). */
   gate: undefined as Promise<void> | undefined,
   getSessionCalls: 0,
-  refreshCalls: 0,
 };
 
 export function resetBrowserAuth() {
   browserAuth.session = null;
   browserAuth.getSessionError = undefined;
-  browserAuth.refresh = async () => {
-    browserAuth.session = null;
-    return { data: { session: null }, error: { name: 'AuthApiError', status: 400 } };
-  };
   browserAuth.gate = undefined;
   browserAuth.getSessionCalls = 0;
-  browserAuth.refreshCalls = 0;
 }
 
 export const fakeBrowserSupabase = {
@@ -141,17 +130,13 @@ export const fakeBrowserSupabase = {
       }
       return { data: { session: browserAuth.session }, error: null };
     },
-    refreshSession: async (): Promise<FakeAuthResult> => {
-      browserAuth.refreshCalls += 1;
-      return browserAuth.refresh();
-    },
   },
 };
 
 /**
  * Stand-in for server-side `verifyIdentity` in UI tests (the real one is covered against a
  * fake Supabase Auth server in auth.route.test.ts). Tokens are JWT-shaped `<kind>.<name>.sig`:
- * `user.<id>.sig` is valid; any other kind (e.g. `revoked`, `stale`) is rejected.
+ * `user.<id>.sig` is valid; any other kind (e.g. `revoked`) is rejected.
  */
 export const fakeToken = (kind: string, name: string) => `${kind}.${name}.sig`;
 

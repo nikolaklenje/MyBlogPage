@@ -354,35 +354,24 @@ describe('useChatSession authentication', () => {
     expect(result.current.errorMessage).toMatch(expected);
   });
 
-  it('on 401 restores the message, refreshes once in the background, and never resends', async () => {
-    replies('Welcome back.');
+  it('on 401 restores the message, asks to sign in again, and does nothing else', async () => {
+    replies('unused');
     await start();
-    browserAuth.session = { access_token: fakeToken('stale', 'alice') };
-    browserAuth.refresh = async () => {
-      browserAuth.session = { access_token: fakeToken('user', 'alice') };
-      return { data: { session: browserAuth.session }, error: null };
-    };
+    const revoked = { access_token: fakeToken('revoked', 'alice') };
+    browserAuth.session = revoked;
     const { result } = renderHook(() => useChatSession());
 
     await sendText(result, 'Question');
 
     await waitFor(() => expect(result.current.messages).toEqual([]));
     expect(result.current.draft).toBe('Question');
-    expect(result.current.errorMessage).toMatch(/couldn't verify your sign-in/);
+    expect(result.current.errorMessage).toMatch(/no longer valid.*sign in again/);
     expect(result.current.canRetry).toBe(false);
-    await waitFor(() => expect(browserAuth.refreshCalls).toBe(1));
     await act(() => sleep(100));
     expect(backend.received.count).toBe(1); // no automatic resend
-    expect(browserAuth.refreshCalls).toBe(1); // once only
+    expect(browserAuth.getSessionCalls).toBe(1); // no follow-up session activity
+    expect(browserAuth.session).toBe(revoked); // the session is left to Supabase / the user
     expect(getChatModel).not.toHaveBeenCalled();
-
-    // The user resends explicitly, with the refreshed token.
-    await act(() => result.current.send());
-    expect(backend.authorizations).toEqual([
-      `Bearer ${fakeToken('stale', 'alice')}`,
-      `Bearer ${fakeToken('user', 'alice')}`,
-    ]);
-    expect(texts(result.current.messages)).toEqual(['user:Question', 'assistant:Welcome back.']);
   });
 
   it('Stop during a slow session lookup sends nothing, even when the session arrives later', async () => {
