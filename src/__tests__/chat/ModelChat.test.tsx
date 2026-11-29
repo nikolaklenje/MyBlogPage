@@ -151,7 +151,7 @@ describe('ModelChat', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
   it.each([
-    ['429', LIMITED, /too quickly.*42 seconds/],
+    ['429', LIMITED, /too quickly.*about 42 seconds/],
     ['503', UNAVAILABLE, /temporarily unavailable/],
   ])(
     'on %s shows the banner, puts the message back in the composer, and offers no Retry',

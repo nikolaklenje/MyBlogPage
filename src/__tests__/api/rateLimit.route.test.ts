@@ -54,17 +54,27 @@ let getChatModel: ReturnType<typeof vi.fn>;
 let consoleSpies: ReturnType<typeof vi.spyOn>[];
 
 /** Fresh modules per test: the limiter and its block cache are per-instance singletons. */
+/** Observes the server side of each request (registered before the handler runs). */
+type RequestObserver = { closed: Promise<void>; handled: Promise<void> };
+let observeRequest: ((observer: RequestObserver) => void) | undefined;
+
 async function startServer() {
   vi.resetModules();
   const model = await import('@/library/ai/model');
   getChatModel = vi.mocked(model.getChatModel);
   getChatModel.mockImplementation(() => replyModel());
   const { default: handler } = (await import('@/pages/api/chat')) as { default: NextApiHandler };
-  server = await startApiServer(handler);
+  server = await startApiServer(async (req, res) => {
+    const closed = new Promise<void>((resolve) => res.once('close', () => resolve()));
+    const handled = Promise.resolve(handler(req, res)).then(() => undefined);
+    observeRequest?.({ closed, handled });
+    await handled;
+  });
 }
 
 beforeEach(async () => {
   vi.stubEnv('NODE_ENV', 'development');
+  observeRequest = undefined;
   fake = installFakeUpstash();
   consoleSpies = (['info', 'warn', 'error', 'log'] as const).map((level) =>
     vi.spyOn(console, level).mockImplementation(() => {}),
@@ -78,11 +88,16 @@ afterEach(async () => {
 
 const validBody = { messages: [{ id: 'u1', role: 'user', parts: [{ type: 'text', text: 'Hi' }] }] };
 
-function postChat(body: unknown = validBody, headers: Record<string, string> = {}) {
+function postChat(
+  body: unknown = validBody,
+  headers: Record<string, string> = {},
+  signal?: AbortSignal,
+) {
   return fetch(`${server.baseUrl}/api/chat`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(body),
+    signal,
   });
 }
 
@@ -134,7 +149,7 @@ describe('/api/chat rate limiting', () => {
     expect(getChatModel).not.toHaveBeenCalled();
   });
 
-  it('admits exactly 10 of 15 concurrent requests', async () => {
+  it('admits exactly 10 of 15 concurrent requests within one window', async () => {
     const statuses = await Promise.all(
       Array.from({ length: 15 }, async () => drain(await postChat())),
     );
@@ -228,5 +243,26 @@ describe('/api/chat rate limiting', () => {
     }
     expect(logs).toContain('[chat] rate limited');
     expect(logs).toContain('[chat] rate limit unavailable');
+  });
+  it('does not start generation if the client disconnects while the limiter is pending', async () => {
+    // Redis answers "allowed" only after the client has gone.
+    let releaseRedis!: (response: Response) => void;
+    fake.handler = () => new Promise<Response>((resolve) => (releaseRedis = resolve));
+    let observer!: RequestObserver;
+    observeRequest = (o) => (observer = o);
+    const client = new AbortController();
+
+    const request = postChat(validBody, {}, client.signal).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(fake.commands).toHaveLength(1)); // limiter in flight
+    client.abort();
+    await observer.closed; // the server has seen the disconnect...
+    releaseRedis(json(200, { result: [9, 10] })); // ...before the limiter allows the request
+    await observer.handled;
+    await request;
+
+    expect(getChatModel).not.toHaveBeenCalled();
+    const logs = JSON.stringify(consoleSpies.map((spy) => spy.mock.calls));
+    expect(logs).not.toContain('[chat] completion');
+    expect(logs).toContain('[chat] client disconnected before generation');
   });
 });

@@ -84,7 +84,7 @@ describe('chat rate limit (live Upstash)', () => {
     console.info('[rate limit live] commands sent over HTTP', counter.commands.join(','));
   });
 
-  it('admits exactly 10 of 15 concurrent checks (the Lua script is atomic)', async () => {
+  it('admits exactly 10 of 15 concurrent checks within one fixed window (atomic script)', async () => {
     const { checkChatRateLimit } = await load();
     const subject = randomSubject();
 

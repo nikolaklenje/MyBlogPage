@@ -52,6 +52,15 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  // Registered before the first `await`: a disconnect during the rate-limit check emits 'close'
+  // only once, and a listener added afterwards would miss it and start a billable generation.
+  // Later, the signal aborts the provider request, so the model stops generating (and billing
+  // for) tokens nobody will read. `writableFinished` is true on normal completion.
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableFinished) abortController.abort();
+  });
+
   // Before validation and before anything billable: every POST consumes a token.
   if (!(await enforceRateLimit(req, res))) return;
 
@@ -61,6 +70,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     return res.status(400).json({ error: 'Invalid request' });
   }
 
+  // The client may have left while the rate-limit check was pending (the token is spent).
+  if (abortController.signal.aborted) {
+    console.info('[chat] client disconnected before generation');
+    return;
+  }
+
   let model: LanguageModel;
   try {
     model = getChatModel();
@@ -68,13 +83,6 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     logAiError('chat', error);
     return sendErrorResponse(res, error);
   }
-
-  // Abort the provider request when the client disconnects, so the model stops generating
-  // (and billing for) tokens nobody will read. `writableFinished` is true on normal completion.
-  const abortController = new AbortController();
-  res.on('close', () => {
-    if (!res.writableFinished) abortController.abort();
-  });
 
   // The streamText callbacks record what happened; the UI stream's onEnd (which fires exactly
   // once per request) writes the single completion log from this state.
@@ -148,6 +156,7 @@ async function enforceRateLimit(
       source: decision.source,
       durationMs: decision.durationMs,
     });
+    // An estimate (end of the current fixed window); a retry at that time may still be limited.
     res.setHeader('Retry-After', String(decision.retryAfterSeconds));
     res
       .status(429)

@@ -249,35 +249,84 @@ describe('checkChatRateLimit (real SDKs, fake Upstash)', () => {
 });
 
 describe('toDecision', () => {
-  const now = 1_000_000;
-  const base = { limit: 10, remaining: 3, reset: now + 30_000, pending: Promise.resolve() };
+  const W = 60_000;
+  const windowEnd = 1_000 * W; // a real window boundary
+  const now = windowEnd - 30_000; // halfway through that window
+  type Result = Parameters<typeof toDecision>[0];
+  const allowed = {
+    success: true,
+    limit: 10,
+    remaining: 3,
+    reset: windowEnd,
+    pending: Promise.resolve(),
+  };
+  const limited = { ...allowed, success: false, remaining: 0 };
+  const decide = (result: Record<string, unknown>, at = now) =>
+    toDecision(result as unknown as Result, at, 0).outcome;
 
-  it('maps allowed and limited results, rounding Retry-After up to whole seconds', () => {
-    expect(toDecision({ ...base, success: true }, now, 5)).toEqual({
-      outcome: 'allowed',
-      durationMs: 5,
-    });
-    expect(toDecision({ ...base, success: false, reset: now + 1_200 }, now, 5)).toMatchObject({
+  it('maps valid allowed and limited results', () => {
+    expect(toDecision(allowed, now, 5)).toEqual({ outcome: 'allowed', durationMs: 5 });
+    expect(toDecision(limited, now, 5)).toMatchObject({
       outcome: 'limited',
       source: 'redis',
-      retryAfterSeconds: 2,
+      retryAfterSeconds: 30,
     });
-    expect(toDecision({ ...base, success: false, reset: now - 1 }, now, 5)).toMatchObject({
-      retryAfterSeconds: 1, // never 0
+    expect(toDecision({ ...limited, reason: 'cacheBlock' }, now, 5)).toMatchObject({
+      source: 'cache',
     });
+  });
+
+  it.each([0, 9])(
+    'accepts remaining=%i on an allowed result (range [0, limit − 1])',
+    (remaining) => {
+      expect(decide({ ...allowed, remaining })).toBe('allowed');
+    },
+  );
+
+  it('rounds the Retry-After estimate up to whole seconds and never returns 0', () => {
+    expect(toDecision(limited, windowEnd - 1_200, 0)).toMatchObject({ retryAfterSeconds: 2 });
+    // Window rolled over while the call was in flight: reset is just behind `now`, still valid.
+    expect(toDecision(limited, windowEnd + 50, 0)).toMatchObject({ retryAfterSeconds: 1 });
+    expect(decide(allowed, windowEnd + 50)).toBe('allowed');
   });
 
   it.each([
-    ["the SDK's fail-open timeout result", { ...base, success: true, limit: 0, reason: 'timeout' }],
-    ['a timeout reason even with a plausible limit', { ...base, success: true, reason: 'timeout' }],
-    ['a deny-list result', { ...base, success: false, reason: 'denyList', deniedValue: 'x' }],
-    ['a non-finite reset', { ...base, success: false, reset: Number.NaN }],
-    ['a non-boolean success', { ...base, success: 'yes' }],
+    // Fail-open / impossible reasons
+    [
+      "the SDK's fail-open timeout result",
+      { ...allowed, limit: 0, remaining: 0, reset: 0, reason: 'timeout' },
+    ],
+    ['a timeout reason with otherwise plausible values', { ...allowed, reason: 'timeout' }],
+    ['a deny-list result', { ...limited, reason: 'denyList', deniedValue: 'x' }],
+    ['a cache block on an allowed result', { ...allowed, reason: 'cacheBlock' }],
+    // remaining
+    ['negative remaining on success', { ...allowed, remaining: -1 }],
+    ['remaining equal to the limit on success', { ...allowed, remaining: 10 }],
+    ['remaining above the limit', { ...allowed, remaining: 11 }],
+    ['fractional remaining', { ...allowed, remaining: 2.5 }],
+    ['non-zero remaining on a limited result', { ...limited, remaining: 3 }],
+    ['negative remaining on a limited result', { ...limited, remaining: -1 }],
+    // reset
+    ['a NaN reset', { ...limited, reset: Number.NaN }],
+    ['an infinite reset', { ...allowed, reset: Number.POSITIVE_INFINITY }],
+    ['a fractional reset', { ...allowed, reset: windowEnd + 0.5 }],
+    ['a reset that is not a window boundary', { ...limited, reset: windowEnd - 1 }],
+    ['a reset two windows ahead', { ...limited, reset: windowEnd + W }],
+    ['a reset more than a window in the past', { ...limited, reset: windowEnd - 2 * W }],
+    ['a zero reset', { ...limited, reset: 0 }],
+    // limit / success
+    ['a different limit', { ...allowed, limit: 99 }],
+    ['a non-boolean success', { ...allowed, success: 'yes' }],
   ])('treats %s as unavailable, never allowed', (_label, result) => {
-    expect(toDecision(result as unknown as Parameters<typeof toDecision>[0], now, 0).outcome).toBe(
-      'unavailable',
-    );
+    expect(decide(result)).toBe('unavailable');
   });
+
+  it.each([null, undefined, 'allowed', 42])(
+    'treats a non-object result (%j) as unavailable',
+    (result) => {
+      expect(toDecision(result as unknown as Result, now, 0).outcome).toBe('unavailable');
+    },
+  );
 });
 
 describe('BoundedBlockCache', () => {

@@ -147,7 +147,8 @@ export function readRetryAfterSeconds(responseBody: string | undefined): number 
 function describeRateLimit(error: APICallError): string {
   const seconds = readRetryAfterSeconds(error.responseBody);
   const wait =
-    seconds === undefined ? 'in a moment' : `in ${seconds} second${seconds === 1 ? '' : 's'}`;
+    // An estimate from the server: the sliding window can still reject a retry sent right then.
+    seconds === undefined ? 'in a moment' : `in about ${seconds} second${seconds === 1 ? '' : 's'}`;
   return `You're sending messages too quickly. Your message is back in the box — try again ${wait}.`;
 }
 

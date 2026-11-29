@@ -8,8 +8,63 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
 - **Done:** Task 3.1.1, the Redis client (Session 7, PR #62 approved).
-- **Done:** Task 3.1.2, distributed per-IP rate limiting for `POST /api/chat` (Session 8). Pending review.
+- **Done:** Task 3.1.2, distributed per-IP rate limiting for `POST /api/chat` (Session 8). Architecture approved; review follow-ups done in Session 9, pending final review before merging.
 - **Next:** the user reviews Task 3.1.2. `/api/chat` stays **development only** until Phase 3 is complete. Not started: authentication, daily quotas, token budgets, deployment.
+
+---
+
+## 2026-11-28 — Session 9 (Task 3.1.2 review follow-ups)
+
+### 1. Client-disconnect race in `/api/chat`: confirmed and fixed
+
+- **Bug:** `res.on('close')` was registered after `await enforceRateLimit(...)`. `close` fires once, so a client that disconnected while Redis was answering went unnoticed. The request then went on to `getChatModel()` + `streamText`, a billable generation for nobody.
+- **Reproduced first:** the new regression test failed on the old code (`getChatModel` called once).
+- **Fix:** the abort listener is registered before the first `await`. A guard right before model resolution returns early (`[chat] client disconnected before generation`, info) if the signal has already aborted. The rate-limit token is spent, which is intended. Any disconnect after that point goes through the existing `abortSignal` into `streamText`.
+- **Test:** `rateLimit.route.test.ts`, "does not start generation if the client disconnects while the limiter is pending".
+  - The fake Upstash holds the EVALSHA response.
+  - The client aborts, and the test waits until the server has observed `close`.
+  - Only then does Redis answer "allowed".
+  - The test asserts that the model is never resolved and that no completion log is written.
+  - Deterministic (no sleeps): 10/10 runs.
+
+### 2. `toDecision`: validated against the SDK's actual result contract
+
+Contract of ratelimit@2.2.3's single-region sliding window, read from the source:
+
+| Field       | Allowed                                                                                  | Limited (Redis or cache)                       |
+| ----------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `limit`     | configured limit (dynamic limits off)                                                    | same                                           |
+| `remaining` | `limit − (current + weighted previous)` after the increment → integer **[0, limit − 1]** | **exactly 0** (the SDK clamps the script's −1) |
+| `reset`     | `(currentWindow + 1) × windowMs`: an integer multiple of the window, ≤ one window ahead  | same                                           |
+| `reason`    | undefined                                                                                | undefined or `cacheBlock`                      |
+
+- **Now rejected (503):** negative remaining, remaining ≥ limit, fractional remaining, non-zero remaining on a limited result, a NaN/∞/fractional reset, a reset that isn't on a window boundary, a reset more than one window ahead or behind, a zero reset, `cacheBlock` on an allowed result, plus the existing timeout/deny-list/limit/shape checks.
+- **Still valid:** a reset up to one window behind `now`. It covers a window that rolls over while the call is in flight. Without it, a valid answer near a boundary would become a false 503. Tested.
+- `policy.ts` now stores `windowSeconds: 60`, and the limiter's duration string is derived from it, so the window length has one source.
+
+### 3. Retry-After is an estimate
+
+- `Retry-After` is documented as an estimate in the route, `ChatErrorResponse`, `RateLimitDecision` and `toDecision`. It is the end of the current fixed window, and the previous window's weight can still reject a request sent at that moment.
+- The UI text now says "try again in **about** N seconds".
+
+### 4. Sliding-window wording corrected
+
+- `policy.ts` previously said "at most `requests` POSTs … per `window`". That is wrong for a rolling interval.
+- I simulated the script's admission rule (`floor(prev × (1 − p)) + cur < 10`) to check:
+  - Steady traffic: ≤ 10 per rolling 60 s.
+  - A burst at the very end of one window followed by steady traffic: **20 within one rolling 60 s interval**.
+- Guaranteed: never more than 10 per **fixed** window (atomic script), so the long-run average is ≤ 10/min.
+- Comments, the two concurrency test titles ("within one fixed window") and the Session 8 notes were updated to match.
+
+### Results
+
+| Check                                    | Result                                                                                                                                                                                                                               |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `yarn test`                              | **236/236** (214 → 236), 3 consecutive runs                                                                                                                                                                                          |
+| `yarn test:live`                         | 6/6                                                                                                                                                                                                                                  |
+| Mutation checks (8 new)                  | All caught: disconnect guard removed (1 failure), listener back after the `await` (1), `remaining < limit` (2), `remaining ≥ 0` (1), limited `remaining === 0` (2), window-boundary reset (1), reset range (3), integer → finite (1) |
+| `tsc --noEmit` / deprecations / Prettier | Pass / 0 / pass (`check-format` flags only the untouched `scripts/jobscout/seen.json`)                                                                                                                                               |
+| `next build`                             | Pass                                                                                                                                                                                                                                 |
 
 ---
 
@@ -17,7 +72,7 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 ### Policy
 
-`src/library/rateLimit/policy.ts` is the single source: **10 requests / 1 min sliding window per IP**, a 1 s operation budget, and at most 1,000 block-cache entries. Tiers (anonymous/authenticated) come later.
+`src/library/rateLimit/policy.ts` is the single source: **10 requests per 60 s window per IP, sliding-window approximation** (not a hard cap per rolling 60 s; see Session 9), a 1 s operation budget, and at most 1,000 block-cache entries. Tiers (anonymous/authenticated) come later.
 
 Route order: dev-only gate → method → **rate limit** → Zod validation → model → `streamText`. Every POST consumes a token, including invalid ones, so the check always runs before anything billable.
 
@@ -95,7 +150,7 @@ No visual changes.
 - **HTTP requests ≠ billable commands.** We measured HTTP requests exactly, by counting at `fetch`. Upstash bills the Redis commands a script executes, so one allowed request costs **1 HTTP request but ~4 commands**.
 - The billable column comes from the SDK's cost table. It is not measured: Upstash's `INFO total_commands_processed` was tried and **rejected as a measure**. Consecutive reads gave inconsistent deltas, including negative ones (replica/aggregation effects).
 - To confirm, compare the Upstash console's command counter before and after a `yarn test:live` run.
-- Budget (by the table): a visitor at the full limit costs ~40 commands per minute. Spam beyond the limit costs 3 commands once per window, then 0 while the instance is warm.
+- Budget (by the table): a visitor at the full limit costs ~40 commands per window (long-run ≤ 10 allowed per minute). Spam beyond the limit costs 3 commands once per window, then 0 while the instance is warm.
 
 ### Results
 
@@ -499,7 +554,7 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Task 3.1.2 (rate limiting, Session 8). Optional: check the Upstash console's command counter against the cost table after one `yarn test:live`.
+1. User reviews Task 3.1.2 (rate limiting, Sessions 8–9), then merges. Optional: check the Upstash console's command counter against the cost table after one `yarn test:live`.
 2. Manual browser check on `yarn dev`: send 11 messages within a minute. The 11th shows the 429 banner with seconds and the text is back in the composer. Then wait and resend.
 3. The next Phase 3 task is chosen by the user (candidates: Supabase identity → per-tier limits, daily quotas, token budgets/spend cap). **Not started.**
 

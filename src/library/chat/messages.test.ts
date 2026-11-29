@@ -109,8 +109,8 @@ describe('describeChatError', () => {
   it('shows the server-provided wait for 429, and a generic wait if the body is unusable', () => {
     const body = (retryAfterSeconds: unknown) =>
       JSON.stringify({ error: 'Too many requests', retryAfterSeconds });
-    expect(describeChatError(httpError(429, body(42)))).toMatch(/too quickly.*in 42 seconds/);
-    expect(describeChatError(httpError(429, body(1)))).toMatch(/in 1 second\./);
+    expect(describeChatError(httpError(429, body(42)))).toMatch(/too quickly.*in about 42 seconds/);
+    expect(describeChatError(httpError(429, body(1)))).toMatch(/in about 1 second\./);
     expect(describeChatError(httpError(429, 'not json'))).toMatch(/in a moment/);
     expect(describeChatError(httpError(503))).toMatch(/temporarily unavailable/);
   });

@@ -36,6 +36,7 @@ export type RateLimitDecision =
       outcome: 'limited';
       /** `cache`: rejected from the in-memory block cache, with no Redis command at all. */
       source: 'redis' | 'cache';
+      /** An estimate (end of the current fixed window), not a guarantee; see `toDecision`. */
       retryAfterSeconds: number;
       durationMs: number;
     }
@@ -112,7 +113,7 @@ function getLimiter(): Limiter {
       redis: getRedisClient(),
       limiter: Ratelimit.slidingWindow(
         CHAT_RATE_LIMIT_POLICY.requests,
-        CHAT_RATE_LIMIT_POLICY.window,
+        `${CHAT_RATE_LIMIT_POLICY.windowSeconds} s`,
       ),
       prefix: getChatRateLimitPrefix(),
       timeout: 0, // the SDK's timeout fails OPEN; ours (below) fails closed
@@ -170,33 +171,52 @@ async function withDeadline<T>(operation: Promise<T>, timeoutMs: number): Promis
 
 type LimitResult = Awaited<ReturnType<Ratelimit['limit']>>;
 
-/** Exported for tests. Anything unexpected is `unavailable`, never `allowed`. */
+const WINDOW_MS = CHAT_RATE_LIMIT_POLICY.windowSeconds * 1000;
+
+/**
+ * Exported for tests. Anything outside the SDK's result contract is `unavailable`, never
+ * `allowed`. Contract of the single-region sliding window (verified in ratelimit@2.2.3):
+ * - `limit` is the configured limit (dynamic limits are off).
+ * - allowed: `remaining = limit − (current + weighted previous)` after this request's
+ *   increment, so an integer in [0, limit − 1];
+ * - limited (Redis or cache): `remaining` is exactly 0 (the SDK clamps the script's −1);
+ * - `reset` = end of the current FIXED window: an integer multiple of the window length,
+ *   at most one window ahead of `now`. It may be just behind `now` if the window rolled over
+ *   while the call was in flight, so up to one window behind is accepted.
+ * - `reason`: undefined, or 'cacheBlock' when limited from the in-memory cache. 'timeout' is
+ *   the SDK's fail-open result and 'denyList' can't occur with protection off.
+ */
 export function toDecision(
   result: LimitResult,
   now: number,
   durationMs: number,
 ): RateLimitDecision {
   const invalid = { outcome: 'unavailable', errorKind: 'invalid-result', durationMs } as const;
-  if (
-    typeof result !== 'object' ||
-    result === null ||
-    typeof result.success !== 'boolean' ||
-    !Number.isFinite(result.reset) ||
-    !Number.isFinite(result.remaining) ||
-    result.limit !== CHAT_RATE_LIMIT_POLICY.requests
-  ) {
-    return invalid;
-  }
-  // 'timeout' is the SDK's fail-open result; 'denyList' can't occur with protection off.
-  if (result.reason !== undefined && result.reason !== 'cacheBlock') return invalid;
+  if (typeof result !== 'object' || result === null) return invalid;
 
-  if (result.success) {
-    return result.reason === undefined ? { outcome: 'allowed', durationMs } : invalid;
+  const { success, limit, remaining, reset, reason } = result;
+  const validShape =
+    typeof success === 'boolean' &&
+    limit === CHAT_RATE_LIMIT_POLICY.requests &&
+    Number.isSafeInteger(remaining) &&
+    Number.isSafeInteger(reset) &&
+    reset % WINDOW_MS === 0 &&
+    reset > now - WINDOW_MS &&
+    reset <= now + WINDOW_MS;
+  if (!validShape) return invalid;
+
+  if (success) {
+    const validAllowed = reason === undefined && remaining >= 0 && remaining < limit;
+    return validAllowed ? { outcome: 'allowed', durationMs } : invalid;
   }
+
+  if (remaining !== 0 || (reason !== undefined && reason !== 'cacheBlock')) return invalid;
   return {
     outcome: 'limited',
-    source: result.reason === 'cacheBlock' ? 'cache' : 'redis',
-    retryAfterSeconds: Math.max(1, Math.ceil((result.reset - now) / 1000)),
+    source: reason === 'cacheBlock' ? 'cache' : 'redis',
+    // An ESTIMATE: the end of the current fixed window. The previous window's weight can still
+    // reject a request sent right then (another cheap 429); it is never a promise of capacity.
+    retryAfterSeconds: Math.max(1, Math.ceil((reset - now) / 1000)),
     durationMs,
   };
 }

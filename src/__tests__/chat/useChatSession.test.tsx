@@ -222,7 +222,7 @@ describe('useChatSession', () => {
     expect(result.current.isBusy).toBe(false);
   });
   it.each([
-    ['429 rate limited', LIMITED, /too quickly.*in 42 seconds/],
+    ['429 rate limited', LIMITED, /too quickly.*in about 42 seconds/],
     ['503 unavailable', UNAVAILABLE, /temporarily unavailable/],
   ])(
     'on %s from the real route, keeps earlier turns and restores the message with a newer draft',
