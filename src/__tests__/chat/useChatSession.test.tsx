@@ -4,6 +4,7 @@
  * Covers the edge cases the Chat-class tests cannot: React state timing and hook logic.
  */
 import { act, renderHook, waitFor } from '@testing-library/react';
+import { AuthRetryableFetchError } from '@supabase/supabase-js';
 import type { NextApiHandler } from 'next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import handler from '@/pages/api/chat';
@@ -11,12 +12,16 @@ import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
 import { getChatModel } from '@/library/ai/model';
 import { getMessageText } from '@/library/chat/messages';
 import { useChatSession } from '@/library/chat/useChatSession';
+import { SESSION_TIMEOUT_MS } from '@/library/chat/chatAuth';
 import {
   fixed,
   scriptedModel,
   silenceServerLogs,
   stalling,
   startChatBackend,
+  browserAuth,
+  fakeToken,
+  resetBrowserAuth,
   textReply,
 } from '@/__tests__/chat/testUtils';
 
@@ -41,6 +46,14 @@ const UNAVAILABLE: RateLimitDecision = {
   durationMs: 1000,
 };
 
+// Browser session and server identity are replaced by controllable fakes (see testUtils).
+vi.mock('@/library/supabaseApi', async () => ({
+  supabase: (await import('@/__tests__/chat/testUtils')).fakeBrowserSupabase,
+}));
+vi.mock('@/library/auth/verifyIdentity', async () => ({
+  verifyIdentity: (await import('@/__tests__/chat/testUtils')).fakeVerifyIdentity,
+}));
+
 vi.mock('@/library/ai/model', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/ai/model')>();
   return { ...actual, getChatModel: vi.fn() };
@@ -55,6 +68,7 @@ async function start(customHandler: NextApiHandler = handler) {
 beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'development');
   rateLimit.decision = ALLOWED;
+  resetBrowserAuth();
   silenceServerLogs();
 });
 
@@ -267,4 +281,181 @@ describe('useChatSession', () => {
       expect(result.current.errorMessage).toBeUndefined();
     },
   );
+});
+
+describe('useChatSession authentication', () => {
+  const replies = (...texts: string[]) =>
+    vi.mocked(getChatModel).mockReturnValue(scriptedModel(texts.map((t) => fixed(textReply(t)))));
+
+  async function sendText(result: { current: ReturnType<typeof useChatSession> }, text: string) {
+    act(() => result.current.setDraft(text));
+    await act(() => result.current.send());
+  }
+
+  /** Holds every getSession() until `release()`: a slow lookup (e.g. a refresh in flight). */
+  function holdSessionLookup() {
+    let release!: () => void;
+    browserAuth.gate = new Promise<void>((resolve) => (release = resolve));
+    return () => {
+      browserAuth.gate = undefined;
+      release();
+    };
+  }
+
+  it('reads the token at request time: sign-in, refresh and sign-out apply to the next send', async () => {
+    replies('One.', 'Two.', 'Three.', 'Four.');
+    await start();
+    const { result } = renderHook(() => useChatSession());
+
+    await sendText(result, 'as a guest');
+    browserAuth.session = { access_token: fakeToken('user', 'alice') }; // signed in after mount
+    await sendText(result, 'signed in');
+    browserAuth.session = { access_token: fakeToken('user', 'alice2') }; // token refreshed
+    await sendText(result, 'after refresh');
+    browserAuth.session = null; // signed out
+    await sendText(result, 'signed out');
+
+    expect(backend.authorizations).toEqual([
+      null,
+      `Bearer ${fakeToken('user', 'alice')}`,
+      `Bearer ${fakeToken('user', 'alice2')}`,
+      null,
+    ]);
+    expect(result.current.errorMessage).toBeUndefined();
+  });
+
+  it.each([
+    [
+      'a temporary refresh failure',
+      () => new AuthRetryableFetchError('Failed to fetch', 0),
+      /connection problem/,
+    ],
+    ['a malformed stored session', undefined, /no longer valid/],
+  ])('never sends anonymously on %s; the draft is kept', async (_label, makeError, expected) => {
+    replies('unused');
+    await start();
+    browserAuth.session = makeError
+      ? { access_token: fakeToken('user', 'alice') }
+      : ({ access_token: '' } as unknown as { access_token: string });
+    if (makeError) browserAuth.getSessionError = makeError();
+    const { result } = renderHook(() => useChatSession());
+    act(() => result.current.setDraft('Important question'));
+
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.send();
+    });
+    act(() => result.current.setDraft('more'));
+    await act(() => pending);
+
+    expect(backend.requests).toHaveLength(0); // nothing was sent, as anonymous or otherwise
+    await waitFor(() => expect(result.current.messages).toEqual([]));
+    expect(result.current.draft).toBe('Important question\n\nmore');
+    expect(result.current.errorMessage).toMatch(expected);
+  });
+
+  it('on 401 restores the message, asks to sign in again, and does nothing else', async () => {
+    replies('unused');
+    await start();
+    const revoked = { access_token: fakeToken('revoked', 'alice') };
+    browserAuth.session = revoked;
+    const { result } = renderHook(() => useChatSession());
+
+    await sendText(result, 'Question');
+
+    await waitFor(() => expect(result.current.messages).toEqual([]));
+    expect(result.current.draft).toBe('Question');
+    expect(result.current.errorMessage).toMatch(/no longer valid.*sign in again/);
+    expect(result.current.canRetry).toBe(false);
+    await act(() => sleep(100));
+    expect(backend.received.count).toBe(1); // no automatic resend
+    expect(browserAuth.getSessionCalls).toBe(1); // no follow-up session activity
+    expect(browserAuth.session).toBe(revoked); // the session is left to Supabase / the user
+    expect(getChatModel).not.toHaveBeenCalled();
+  });
+
+  it('Stop during a slow session lookup sends nothing, even when the session arrives later', async () => {
+    replies('unused');
+    await start();
+    browserAuth.session = { access_token: fakeToken('user', 'alice') };
+    const release = holdSessionLookup();
+    const { result } = renderHook(() => useChatSession());
+    act(() => result.current.setDraft('Question'));
+
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.send();
+    });
+    await waitFor(() => expect(browserAuth.getSessionCalls).toBe(1)); // lookup in flight
+    // useChat's stop() waits for the in-flight send job, which is waiting on the lookup — so
+    // Stop completes when the (bounded) lookup does. Start it, then deliver the late session.
+    let stopping!: Promise<void>;
+    act(() => {
+      stopping = result.current.stop();
+    });
+    release(); // the session result arrives after the user pressed Stop
+    await act(() => stopping);
+    await act(() => pending);
+    await act(() => sleep(100));
+
+    expect(backend.received.count).toBe(0);
+    expect(getChatModel).not.toHaveBeenCalled();
+  });
+
+  it('Clear during a slow session lookup stays cleared, and the late session sends nothing', async () => {
+    replies('Fresh reply.');
+    await start();
+    browserAuth.session = { access_token: fakeToken('user', 'alice') };
+    const release = holdSessionLookup();
+    const { result } = renderHook(() => useChatSession());
+    act(() => result.current.setDraft('Old conversation'));
+
+    act(() => {
+      void result.current.send();
+    });
+    await waitFor(() => expect(browserAuth.getSessionCalls).toBe(1));
+    let clearing!: Promise<void>;
+    act(() => {
+      clearing = result.current.clear();
+    });
+    release(); // the session result arrives after the user pressed Clear
+    await act(() => clearing);
+    await act(() => sleep(100));
+
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.errorMessage).toBeUndefined();
+    expect(backend.received.count).toBe(0);
+
+    // A new conversation afterwards works normally.
+    await sendText(result, 'New');
+    expect(texts(result.current.messages)).toEqual(['user:New', 'assistant:Fresh reply.']);
+  });
+
+  it('a lookup that exceeds the bound fails the send; the late session result sends nothing', async () => {
+    replies('unused');
+    await start();
+    browserAuth.session = { access_token: fakeToken('user', 'alice') };
+    const release = holdSessionLookup();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { result } = renderHook(() => useChatSession());
+    act(() => result.current.setDraft('Question'));
+
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.send();
+    });
+    await act(() => vi.advanceTimersByTimeAsync(SESSION_TIMEOUT_MS));
+    await act(() => pending);
+    // Flush timers queued on the fake clock meanwhile (useChat's 50 ms state throttle).
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    vi.useRealTimers();
+
+    await waitFor(() => expect(result.current.errorMessage).toMatch(/connection problem/));
+    await waitFor(() => expect(result.current.draft).toBe('Question'));
+    release(); // the session finally arrives
+    await act(() => sleep(100));
+
+    expect(backend.received.count).toBe(0);
+    expect(result.current.messages).toEqual([]);
+  });
 });

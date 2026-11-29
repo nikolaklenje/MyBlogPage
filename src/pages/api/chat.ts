@@ -3,7 +3,8 @@
  *
  * DEVELOPMENT ONLY until Phase 3 adds auth-based quotas and cost controls.
  *
- * Flow: rate limit (per IP, fail closed) → validate → resolve model → streamText (server-controlled settings) → UI message stream
+ * Flow: rate limit (per IP, fail closed) → validate → verify identity (Bearer, optional) →
+ * resolve model → streamText (server-controlled settings) → UI message stream
  * piped to the Node response as SSE (the format `useChat` consumes).
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
@@ -29,6 +30,8 @@ import type { ChatErrorResponse } from '@/library/ai/chatContract';
 import { resolveRateLimitSubject } from '@/library/rateLimit/clientIp';
 import { checkChatRateLimit } from '@/library/rateLimit/chatRateLimit';
 import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
+import { verifyIdentity } from '@/library/auth/verifyIdentity';
+import type { IdentityResult } from '@/library/auth/verifyIdentity';
 
 export const config = {
   api: {
@@ -70,7 +73,13 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     return res.status(400).json({ error: 'Invalid request' });
   }
 
-  // The client may have left while the rate-limit check was pending (the token is spent).
+  // After the rate limit (which caps how many auth round trips one IP can cause) and after
+  // validation (malformed bodies never cost one). No credentials → anonymous; bad credentials
+  // → 401 (never silently anonymous); Auth server trouble → 503. Identity is from Supabase only.
+  const identity = await verifyIdentity(req.headers);
+  if (!sendIdentityError(identity, res)) return;
+
+  // The client may have left while the rate-limit or identity check was pending.
   if (abortController.signal.aborted) {
     console.info('[chat] client disconnected before generation');
     return;
@@ -86,7 +95,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
 
   // The streamText callbacks record what happened; the UI stream's onEnd (which fires exactly
   // once per request) writes the single completion log from this state.
-  const generation: GenerationState = { startedAt: Date.now(), hasError: false, aborted: false };
+  const generation: GenerationState = {
+    startedAt: Date.now(),
+    hasError: false,
+    aborted: false,
+    identity: identity.outcome,
+  };
 
   try {
     const result = streamText({
@@ -177,6 +191,36 @@ async function enforceRateLimit(
   return false;
 }
 
+/** Returns true if the request may proceed; otherwise the error response has been sent. */
+function sendIdentityError(
+  identity: IdentityResult,
+  res: NextApiResponse<ErrorResponse>,
+): identity is Extract<IdentityResult, { outcome: 'anonymous' | 'authenticated' }> {
+  // Logs only our own enum values and timings: never tokens, user IDs, or Supabase messages.
+  if (identity.outcome === 'invalid') {
+    console.info('[chat] auth rejected', {
+      reason: identity.reason,
+      durationMs: identity.durationMs,
+    });
+    res.setHeader('WWW-Authenticate', 'Bearer error="invalid_token"');
+    res.status(401).json({ error: 'Unauthorized' });
+    return false;
+  }
+  if (identity.outcome === 'unavailable') {
+    console.error('[chat] auth unavailable', {
+      errorKind: identity.errorKind,
+      durationMs: identity.durationMs,
+    });
+    if (identity.errorKind === 'configuration') {
+      res.status(500).json({ error: 'Server configuration error' });
+    } else {
+      res.status(503).json({ error: 'Service unavailable' });
+    }
+    return false;
+  }
+  return true;
+}
+
 function sendErrorResponse(res: NextApiResponse<ErrorResponse>, error: unknown) {
   if (classifyAiError(error) === 'configuration') {
     return res.status(500).json({ error: 'Server configuration error' });
@@ -188,6 +232,8 @@ export type GenerationOutcome = 'completed' | 'failed' | 'timed-out' | 'aborted'
 
 type GenerationState = {
   startedAt: number;
+  /** Logged as the kind only — never the user ID. */
+  identity: 'anonymous' | 'authenticated';
   hasError: boolean;
   error?: unknown;
   aborted: boolean;
@@ -259,6 +305,7 @@ function logCompletion(state: GenerationState, isCancelled: boolean) {
 
   write('[chat] completion', {
     outcome,
+    identity: state.identity,
     ...(outcome === 'failed' && state.hasError && { errorKind: classifyAiError(state.error) }),
     finishReason: end?.finishReason,
     durationMs: Date.now() - state.startedAt,

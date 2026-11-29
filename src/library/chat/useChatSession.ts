@@ -6,6 +6,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport } from 'ai';
+import { supabase } from '@/library/supabaseApi';
+import { getChatAuthHeaders } from '@/library/chat/chatAuth';
 import type { ChatStatus, UIMessage } from 'ai';
 import {
   checkCanSend,
@@ -52,8 +54,15 @@ const RETRYABLE_ENDINGS: ReadonlySet<ReplyEnding> = new Set([
 export function useChatSession(): ChatSession {
   const [draft, setDraft] = useState('');
   const [endings, setEndings] = useState<Record<string, ReplyEnding>>({});
-  // Stateless and safe to share for the component's lifetime.
-  const [transport] = useState(() => new DefaultChatTransport<UIMessage>({ api: CHAT_API_PATH }));
+  // The access token is resolved per request (the transport calls `headers` on every send),
+  // so sign-in, sign-out and token refresh apply to the very next request.
+  const [transport] = useState(
+    () =>
+      new DefaultChatTransport<UIMessage>({
+        api: CHAT_API_PATH,
+        headers: () => getChatAuthHeaders(supabase),
+      }),
+  );
 
   // Synchronous duplicate-submission guard. React state (`status`) only changes after a
   // re-render, and the SDK sets `submitted` after an internal await, so two calls from the
@@ -85,7 +94,8 @@ export function useChatSession(): ChatSession {
     await promise;
   }, []);
 
-  // A 400/413/429/503 means the server did not process the turn. For 400/413 (too long) every
+  // A 400/401/413/429/503 means the server did not process the turn (401: the user is asked
+  // to sign in again — there is no automatic session recovery). For 400/413 (too long) every
   // later request would resend the same message and fail again; for 429/503 the user must
   // wait. Either way, take it out of the history and put it back in the composer (merged with
   // any newer draft) so nothing is lost. Each error object is handled once.

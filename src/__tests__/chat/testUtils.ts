@@ -65,16 +65,26 @@ export function scriptedModel(replies: ReplyScript[]) {
  * can assert on duplicate submissions.
  */
 export async function startChatBackend(handler: NextApiHandler) {
-  const server: TestApiServer = await startApiServer(handler);
+  // Counts requests that actually reached the server (an aborted fetch never does).
+  const received = { count: 0 };
+  const server: TestApiServer = await startApiServer((req, res) => {
+    received.count += 1;
+    return handler(req, res);
+  });
   const realFetch = globalThis.fetch;
   const requests: string[] = [];
+  /** The Authorization header of each request (null when absent), in order. */
+  const authorizations: (string | null)[] = [];
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' && input.startsWith('/') ? server.baseUrl + input : input;
     requests.push(String(url));
+    authorizations.push(new Headers(init?.headers).get('authorization'));
     return realFetch(url, init);
   });
   return {
     requests,
+    authorizations,
+    received,
     close: async () => {
       vi.unstubAllGlobals();
       await server.close();
@@ -87,3 +97,53 @@ export const silenceServerLogs = () => {
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
 };
+
+// --- Browser Supabase session (replaces @/library/supabaseApi in UI tests) --------------------
+
+type FakeSession = { access_token: string } | null;
+type FakeAuthResult = { data: { session: FakeSession }; error: unknown };
+
+/** Mutable browser-session state; reset with `resetBrowserAuth()` in beforeEach. */
+export const browserAuth = {
+  session: null as FakeSession,
+  /** When set, getSession() fails with this error (e.g. a failed refresh). */
+  getSessionError: undefined as unknown,
+  /** When set, getSession() waits for it first (a slow lookup, e.g. a refresh in flight). */
+  gate: undefined as Promise<void> | undefined,
+  getSessionCalls: 0,
+};
+
+export function resetBrowserAuth() {
+  browserAuth.session = null;
+  browserAuth.getSessionError = undefined;
+  browserAuth.gate = undefined;
+  browserAuth.getSessionCalls = 0;
+}
+
+export const fakeBrowserSupabase = {
+  auth: {
+    getSession: async (): Promise<FakeAuthResult> => {
+      browserAuth.getSessionCalls += 1;
+      if (browserAuth.gate) await browserAuth.gate;
+      if (browserAuth.getSessionError) {
+        return { data: { session: null }, error: browserAuth.getSessionError };
+      }
+      return { data: { session: browserAuth.session }, error: null };
+    },
+  },
+};
+
+/**
+ * Stand-in for server-side `verifyIdentity` in UI tests (the real one is covered against a
+ * fake Supabase Auth server in auth.route.test.ts). Tokens are JWT-shaped `<kind>.<name>.sig`:
+ * `user.<id>.sig` is valid; any other kind (e.g. `revoked`) is rejected.
+ */
+export const fakeToken = (kind: string, name: string) => `${kind}.${name}.sig`;
+
+export async function fakeVerifyIdentity(headers: { authorization?: string }) {
+  const header = headers.authorization;
+  if (!header) return { outcome: 'anonymous' as const };
+  const [kind, name] = header.replace(/^Bearer /, '').split('.');
+  if (kind === 'user') return { outcome: 'authenticated' as const, userId: name, durationMs: 1 };
+  return { outcome: 'invalid' as const, reason: 'bad_jwt' as const, durationMs: 1 };
+}

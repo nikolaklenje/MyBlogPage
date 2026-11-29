@@ -11,6 +11,7 @@ import {
   CHAT_STREAM_ERROR_MESSAGE,
   CHAT_TIMEOUT_MESSAGE,
 } from '@/library/ai/chatContract';
+import { ChatAuthSessionError } from '@/library/chat/chatAuth';
 
 export function getMessageText(message: UIMessage): string {
   return message.parts.map((part) => (part.type === 'text' ? part.text : '')).join('');
@@ -106,19 +107,25 @@ export function mergeRejectedIntoDraft(rejected: string, currentDraft: string): 
 }
 
 /**
- * HTTP errors for which the server did not process the turn, so the user message is returned
- * to the composer (and removed from history) instead of offering Retry:
- * 400/413 too long (edit it), 429 rate limited and 503 unavailable (send it again later).
+ * Errors for which the server did not process the turn, so the user message is returned to
+ * the composer (and removed from history) instead of offering Retry:
+ * 400/413 too long (edit it); 401 sign-in rejected; 429 rate limited and 503 unavailable
+ * (send it again later); and a session that could not be read before sending (no request).
  */
-const REJECTED_STATUS_CODES: ReadonlySet<number> = new Set([400, 413, 429, 503]);
+const REJECTED_STATUS_CODES: ReadonlySet<number> = new Set([400, 401, 413, 429, 503]);
 
 export function isRejectedRequest(error: Error): boolean {
+  if (error instanceof ChatAuthSessionError) return true;
   return (
     APICallError.isInstance(error) &&
     error.statusCode !== undefined &&
     REJECTED_STATUS_CODES.has(error.statusCode)
   );
 }
+
+/** For a 401 and for an unusable stored session: no automatic recovery, the user signs in. */
+const SIGN_IN_AGAIN_MESSAGE =
+  'Your sign-in is no longer valid. Your message is back in the box — please sign in again.';
 
 const MAX_RETRY_AFTER_SECONDS = 3_600;
 
@@ -158,6 +165,7 @@ function describeRateLimit(error: APICallError): string {
  */
 export function describeChatError(error: Error): string {
   if (APICallError.isInstance(error)) {
+    if (error.statusCode === 401) return SIGN_IN_AGAIN_MESSAGE;
     if (error.statusCode === 429) return describeRateLimit(error);
     if (error.statusCode === 503) {
       return 'The chat is temporarily unavailable. Your message is back in the box — please try again shortly.';
@@ -167,6 +175,11 @@ export function describeChatError(error: Error): string {
     }
     if (error.statusCode === 404) return 'The chat is not available right now.';
     return 'Something went wrong on our side. Please try again.';
+  }
+  if (error instanceof ChatAuthSessionError) {
+    return error.kind === 'unavailable'
+      ? "We couldn't confirm your sign-in because of a connection problem. Your message is back in the box — please try again."
+      : SIGN_IN_AGAIN_MESSAGE;
   }
   if (error.message === CHAT_TIMEOUT_MESSAGE) {
     return 'The assistant took too long to respond. You can retry.';
