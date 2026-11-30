@@ -31,3 +31,37 @@ export const CHAT_RATE_LIMIT_POLICY = {
   operationTimeoutMs: number;
   maxBlockCacheEntries: number;
 };
+
+export type ChatQuotaTier = 'anonymous' | 'authenticated';
+
+/**
+ * Per-visitor limits, enforced AFTER identity is verified and in ADDITION to the per-IP limit
+ * above (which stays the outer, infrastructure-level guard). Both limits of a tier are checked
+ * and reserved together by one atomic Redis script (`chatQuota.ts`).
+ *
+ * - Minute limit: an exact sliding log — never more than `requestsPerMinute` admitted in any
+ *   rolling `minuteWindowMs`.
+ * - Daily quota: admitted generation attempts per UTC day (Redis server clock), reset at
+ *   00:00 UTC. A reservation is never refunded — not for cancellation, provider failures,
+ *   timeouts or stopped generations: no visible text does not mean no billable usage.
+ */
+export const CHAT_QUOTA_POLICY = {
+  tiers: {
+    anonymous: { requestsPerMinute: 2, messagesPerDay: 5 },
+    authenticated: { requestsPerMinute: 5, messagesPerDay: 30 },
+  },
+  minuteWindowMs: 60_000,
+  /** Budget for the whole reservation (EVALSHA, plus EVAL after NOSCRIPT). Then 503. */
+  operationTimeoutMs: 1_000,
+  /**
+   * Largest accepted |Redis time − app start time|, in ms, inclusive (exactly 24 h is allowed,
+   * 24 h + 1 ms is not). Beyond it the script writes nothing and the request fails closed.
+   * Must not exceed one day: the app passes day keys for only its own day ± 1.
+   */
+  maxClockSkewMs: 86_400_000,
+} as const satisfies {
+  tiers: Record<ChatQuotaTier, { requestsPerMinute: number; messagesPerDay: number }>;
+  minuteWindowMs: number;
+  operationTimeoutMs: number;
+  maxClockSkewMs: number;
+};
