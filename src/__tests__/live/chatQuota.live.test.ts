@@ -5,15 +5,25 @@ import type { QuotaDecision, QuotaSubject } from '@/library/rateLimit/chatQuota'
 /**
  * Live checks of the quota Lua script against the real Upstash database (`yarn test:live`).
  * This is where the script itself is verified: the unit suite only fakes its replies.
- * `nicode:test:` prefix (NODE_ENV=test), random subjects per test, every key deleted at the
- * end. Prints timings and counts only — never subjects, keys, or credentials.
+ * `nicode:test:` prefix (NODE_ENV=test), random subjects per test. Prints timings and counts
+ * only — never subjects, keys, or credentials.
  *
- * Most tests pass `scriptTimeMs` (test-only) to cross minute windows and UTC midnight without
- * waiting; the concurrency, TTL and clock-skew tests use Redis's own clock (TIME).
+ * Two kinds of test, so results never depend on when the suite runs:
+ * - Simulated (most): both clocks are frozen — the app clock (`Date`) and the script time
+ *   (`scriptTimeMs`, test-only) — at a fixed time of day on SIM_DAY, two UTC days after Redis's
+ *   current date. A test that assumes one day stays inside it, and its day keys (EXAT at the
+ *   end of SIM_DAY) cannot expire during the run, whatever the real time.
+ * - Real clock (concurrency, ±3 h app skew, TTL): the production path with Redis TIME. Where
+ *   they read the date in a separate call, a straddled 00:00 UTC is detected and handled.
+ *
+ * Cleanup: every quota key sent to Redis (the script's declared keys, seeded keys) is recorded
+ * at the `fetch` boundary and deleted after the suite.
  */
 
 const DAY_MS = 86_400_000;
 const MINUTE_MS = 60_000;
+const HOUR_MS = 3_600_000;
+const QUOTA_KEY_PREFIX = 'nicode:test:quota:';
 
 const randomIp = () =>
   `2001:db8:${randomBytes(2).toString('hex')}:${randomBytes(2).toString('hex')}::/64`;
@@ -28,196 +38,335 @@ const tally = (decisions: QuotaDecision[]) =>
     return acc;
   }, {});
 
+const createdKeys = new Set<string>();
+
+/** Records every quota key in a Redis command (declared script keys, or a command's key). */
+function recordKeys(body: BodyInit | null | undefined) {
+  let command: unknown;
+  try {
+    command = JSON.parse(String(body));
+  } catch {
+    return;
+  }
+  if (!Array.isArray(command)) return;
+  const keys = /^eval/i.test(String(command[0]))
+    ? command.slice(3, 3 + Number(command[2]))
+    : [command[1]];
+  for (const key of keys) {
+    if (typeof key === 'string' && key.startsWith(QUOTA_KEY_PREFIX)) createdKeys.add(key);
+  }
+}
+
+/** Runs `fn` with only the app clock (`Date`) frozen at `ms`; timers and fetch stay real. */
+async function withAppClock<T>(ms: number, fn: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ['Date'], now: ms });
+  try {
+    return await fn();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 async function load() {
   vi.resetModules();
   const quota = await import('@/library/rateLimit/chatQuota');
   const { getRedisClient } = await import('@/library/redis/client');
+  const { reserveChatQuota, utcDay } = quota;
   const redis = getRedisClient();
   const secret = Buffer.from(process.env.RATE_LIMIT_IP_HMAC_SECRET ?? '', 'base64');
+
   const redisNowMs = async () => {
     const [seconds, micros] = await redis.time();
     return seconds * 1000 + Math.floor(micros / 1000);
   };
-  /** Keys of a subject; registered for cleanup. */
   const keysOf = (subject: QuotaSubject) => {
     const base = quota.getChatQuotaKeyBase(subject, secret);
     if (!base) throw new Error('invalid test subject');
-    created.add(base);
     return { minute: quota.minuteKey(base), day: (day: number) => quota.dayKey(base, day) };
   };
-  return { ...quota, redis, redisNowMs, keysOf };
-}
 
-const created = new Set<string>();
+  /** SIM_DAY: two UTC days after Redis's current date (see the file comment). */
+  const simDay = utcDay(await redisNowMs()) + 2;
+  const sim = {
+    day: simDay,
+    noon: simDay * DAY_MS + 12 * HOUR_MS,
+    start: simDay * DAY_MS,
+    end: (simDay + 1) * DAY_MS - 1, // 23:59:59.999
+  };
+  /** Both clocks at `ms`. */
+  const simReserve = (subject: QuotaSubject, ms: number) =>
+    withAppClock(ms, () => reserveChatQuota(subject, { scriptTimeMs: ms }));
+  const simReserveMany = (subject: QuotaSubject, ms: number, count: number) =>
+    withAppClock(ms, () =>
+      Promise.all(
+        Array.from({ length: count }, () => reserveChatQuota(subject, { scriptTimeMs: ms })),
+      ),
+    );
+
+  /**
+   * Asserts a day counter after a real-clock call that ran between Redis times `beforeMs` and
+   * `afterMs`, which were read separately. Same UTC day → exact. Straddled 00:00 UTC → the
+   * admissions before midnight were counted on a key that has just expired (EXAT 00:00), so
+   * only an upper bound on the new day's counter holds; the rollover is logged.
+   */
+  const expectDayCount = async (
+    keys: ReturnType<typeof keysOf>,
+    beforeMs: number,
+    afterMs: number,
+    expected: number,
+  ) => {
+    const first = utcDay(beforeMs);
+    const last = utcDay(afterMs);
+    if (first === last) {
+      expect(Number(await redis.get(keys.day(first)))).toBe(expected);
+      return;
+    }
+    expect(Number((await redis.get(keys.day(last))) ?? 0)).toBeLessThanOrEqual(expected);
+    console.info('[quota live] call straddled 00:00 UTC; exact day count not asserted');
+  };
+
+  return { ...quota, redis, redisNowMs, keysOf, sim, simReserve, simReserveMany, expectDayCount };
+}
 
 beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'test');
+  const realFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
+    recordKeys(init?.body);
+    return realFetch(input, init);
+  });
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 afterAll(async () => {
-  const { redis, minuteKey, dayKey, utcDay } = await load();
-  const today = utcDay(Date.now());
-  const keys = [...created].flatMap((base) => [
-    minuteKey(base),
-    ...[-2, -1, 0, 1, 2].map((offset) => dayKey(base, today + offset)),
-  ]);
+  const { redis } = await load();
+  const keys = [...createdKeys];
   for (let i = 0; i < keys.length; i += 50) await redis.del(...keys.slice(i, i + 50));
+  console.info('[quota live] cleaned up keys', keys.length);
 });
 
 describe('chat quota script (live Upstash)', () => {
-  describe('concurrency (Redis clock)', () => {
-    it('anonymous: exactly 2 of 20 concurrent requests are admitted; the rest consume nothing', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+  describe('concurrency', () => {
+    it('anonymous, Redis clock: exactly 2 of 20 concurrent requests are admitted; the rest consume nothing', async () => {
+      const { reserveChatQuota, redis, redisNowMs, keysOf, expectDayCount } = await load();
       const subject = anon();
       const keys = keysOf(subject);
 
+      const before = await redisNowMs();
       const decisions = await Promise.all(
         Array.from({ length: 20 }, () => reserveChatQuota(subject)),
       );
+      const after = await redisNowMs();
 
       expect(tally(decisions)).toEqual({ reserved: 2, 'limited:minute': 18 });
-      expect(Number(await redis.get(keys.day(utcDay(await redisNowMs()))))).toBe(2);
-      expect(await redis.zcard(keys.minute)).toBe(2);
+      expect(await redis.zcard(keys.minute)).toBe(2); // rolling window: unaffected by midnight
+      await expectDayCount(keys, before, after, 2);
       console.info('[quota live] anonymous ×20 concurrent', {
         ...tally(decisions),
         maxMs: Math.max(...decisions.map((d) => d.durationMs)),
       });
     });
 
-    it('authenticated: exactly 5 of 20 concurrent requests are admitted', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+    it('authenticated, Redis clock: exactly 5 of 20 concurrent requests are admitted', async () => {
+      const { reserveChatQuota, redis, redisNowMs, keysOf, expectDayCount } = await load();
       const subject = user();
       const keys = keysOf(subject);
 
+      const before = await redisNowMs();
       const decisions = await Promise.all(
         Array.from({ length: 20 }, () => reserveChatQuota(subject)),
       );
+      const after = await redisNowMs();
 
       expect(tally(decisions)).toEqual({ reserved: 5, 'limited:minute': 15 });
-      expect(Number(await redis.get(keys.day(utcDay(await redisNowMs()))))).toBe(5);
       expect(await redis.zcard(keys.minute)).toBe(5);
+      await expectDayCount(keys, before, after, 5);
     });
 
     it('both limits at once: with 4 of 5 used, 20 concurrent requests in a fresh minute admit exactly 1', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { redis, keysOf, sim, simReserve, simReserveMany } = await load();
       const subject = anon();
       const keys = keysOf(subject);
-      const t0 = await redisNowMs();
+      const t0 = sim.noon;
       for (const at of [t0, t0 + 1, t0 + MINUTE_MS, t0 + MINUTE_MS + 1]) {
-        expect((await reserveChatQuota(subject, { scriptTimeMs: at })).outcome).toBe('reserved');
+        expect((await simReserve(subject, at)).outcome).toBe('reserved');
       }
 
-      const decisions = await Promise.all(
-        Array.from({ length: 20 }, () =>
-          reserveChatQuota(subject, { scriptTimeMs: t0 + 2 * MINUTE_MS + 10 }),
-        ),
-      );
+      const decisions = await simReserveMany(subject, t0 + 2 * MINUTE_MS + 10, 20);
 
       expect(tally(decisions)).toEqual({ reserved: 1, 'limited:daily': 19 });
-      expect(Number(await redis.get(keys.day(utcDay(t0 + 2 * MINUTE_MS + 10))))).toBe(5);
+      expect(Number(await redis.get(keys.day(sim.day)))).toBe(5);
     });
 
     it('authenticated: with 28 of 30 used, 20 concurrent requests admit exactly 2', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { redis, keysOf, sim, simReserve, simReserveMany } = await load();
       const subject = user();
       const keys = keysOf(subject);
-      const t0 = await redisNowMs();
       for (let i = 0; i < 28; i++) {
-        const at = t0 + Math.floor(i / 5) * MINUTE_MS + (i % 5); // 5 per minute
-        expect((await reserveChatQuota(subject, { scriptTimeMs: at })).outcome).toBe('reserved');
+        const at = sim.noon + Math.floor(i / 5) * MINUTE_MS + (i % 5); // 5 per minute
+        expect((await simReserve(subject, at)).outcome).toBe('reserved');
       }
-      const at = t0 + 6 * MINUTE_MS + 10;
 
-      const decisions = await Promise.all(
-        Array.from({ length: 20 }, () => reserveChatQuota(subject, { scriptTimeMs: at })),
-      );
+      const decisions = await simReserveMany(subject, sim.noon + 6 * MINUTE_MS + 10, 20);
 
       expect(tally(decisions)).toEqual({ reserved: 2, 'limited:daily': 18 });
-      expect(Number(await redis.get(keys.day(utcDay(at))))).toBe(30);
+      expect(Number(await redis.get(keys.day(sim.day)))).toBe(30);
     });
   });
 
   describe('limits and Retry-After', () => {
     it('the minute limit is an exact rolling window (exclusive at exactly 60 s)', async () => {
-      const { reserveChatQuota, redisNowMs, keysOf } = await load();
+      const { sim, simReserve } = await load();
       const subject = anon();
-      keysOf(subject);
-      const t = await redisNowMs();
-      const at = (offsetMs: number) => reserveChatQuota(subject, { scriptTimeMs: t + offsetMs });
+      const at = (offsetMs: number) => simReserve(subject, sim.noon + offsetMs);
 
       expect((await at(0)).outcome).toBe('reserved');
       expect((await at(10_000)).outcome).toBe('reserved');
       expect(await at(30_000)).toMatchObject({ limit: 'minute', retryAfterSeconds: 30 });
       expect(await at(59_999)).toMatchObject({ limit: 'minute', retryAfterSeconds: 1 });
-      // The first entry leaves at exactly t + 60 s; the second still occupies a slot.
+      // The first entry leaves at exactly +60 s; the second still occupies a slot.
       expect(await at(60_000)).toMatchObject({ outcome: 'reserved', dailyUsed: 3 });
       expect(await at(60_001)).toMatchObject({ limit: 'minute', retryAfterSeconds: 10 });
     });
 
     it('daily exhaustion: rejected requests consume neither the day nor the minute', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { redis, keysOf, sim, simReserve } = await load();
       const subject = anon();
       const keys = keysOf(subject);
-      const t0 = await redisNowMs();
       for (let i = 0; i < 5; i++) {
-        const decision = await reserveChatQuota(subject, { scriptTimeMs: t0 + i * MINUTE_MS });
+        const decision = await simReserve(subject, sim.noon + i * MINUTE_MS);
         expect(decision).toMatchObject({ outcome: 'reserved', dailyUsed: i + 1, dailyLimit: 5 });
       }
-      const minuteBefore = await redis.zcard(keys.minute);
+      const minuteBefore = await redis.zrange(keys.minute, 0, -1, { withScores: true });
 
       for (let i = 0; i < 6; i++) {
-        const decision = await reserveChatQuota(subject, {
-          scriptTimeMs: t0 + (5 + i) * MINUTE_MS,
-        });
+        const decision = await simReserve(subject, sim.noon + (5 + i) * MINUTE_MS);
         expect(decision).toMatchObject({ outcome: 'limited', limit: 'daily' });
       }
 
-      expect(Number(await redis.get(keys.day(utcDay(t0 + 5 * MINUTE_MS))))).toBe(5);
-      expect(await redis.zcard(keys.minute)).toBe(minuteBefore);
+      expect(Number(await redis.get(keys.day(sim.day)))).toBe(5);
+      expect(await redis.zrange(keys.minute, 0, -1, { withScores: true })).toEqual(minuteBefore);
     });
 
     it('resets at UTC midnight: a new day key, Retry-After counts down to 00:00', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { redis, keysOf, sim, simReserve } = await load();
       const subject = anon();
       const keys = keysOf(subject);
-      const midnight = (utcDay(await redisNowMs()) + 1) * DAY_MS; // the coming 00:00 UTC
-      const before = utcDay(midnight - 1);
+      const midnight = sim.end + 1; // 00:00 UTC after SIM_DAY
       for (let i = 0; i < 5; i++) {
         const at = midnight - 5 * MINUTE_MS + i * MINUTE_MS;
-        expect((await reserveChatQuota(subject, { scriptTimeMs: at })).outcome).toBe('reserved');
+        expect((await simReserve(subject, at)).outcome).toBe('reserved');
       }
 
-      expect(await reserveChatQuota(subject, { scriptTimeMs: midnight - 1 })).toMatchObject({
+      expect(await simReserve(subject, midnight - 1)).toMatchObject({
         limit: 'daily',
         retryAfterSeconds: 1,
       });
-      expect(await reserveChatQuota(subject, { scriptTimeMs: midnight })).toMatchObject({
+      expect(await simReserve(subject, midnight)).toMatchObject({
         outcome: 'reserved',
         dailyUsed: 1,
       });
 
-      expect(Number(await redis.get(keys.day(before)))).toBe(5);
-      expect(Number(await redis.get(keys.day(before + 1)))).toBe(1);
+      expect(Number(await redis.get(keys.day(sim.day)))).toBe(5);
+      expect(Number(await redis.get(keys.day(sim.day + 1)))).toBe(1);
     });
   });
 
   describe('clock skew', () => {
-    it('uses the Redis day, not the app clock, when the app clock is off by ±3 h', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
-      for (const skewMs of [3 * 3_600_000, -3 * 3_600_000]) {
+    const touchedKeys = (keys: { minute: string; day: (d: number) => string }, day: number) => [
+      keys.minute,
+      ...[-2, -1, 0, 1, 2].map((offset) => keys.day(day + offset)),
+    ];
+
+    describe('24 h cutoff: |Redis time − app start| in ms, inclusive', () => {
+      // [label, app clock, Redis (script) time], relative to SIM_DAY.
+      const accepted: [string, (s: SimDay) => number, (s: SimDay) => number][] = [
+        ['Redis +24 h (next date)', (s) => s.noon, (s) => s.noon + DAY_MS],
+        ['Redis −24 h (previous date)', (s) => s.noon, (s) => s.noon - DAY_MS],
+        ['app 23:59:59.999, Redis +24 h (next date)', (s) => s.end, (s) => s.end + DAY_MS],
+        ['app 00:00:00.000, Redis −24 h (previous date)', (s) => s.start, (s) => s.start - DAY_MS],
+      ];
+      const rejected: [string, (s: SimDay) => number, (s: SimDay) => number][] = [
+        ['Redis +24 h + 1 ms', (s) => s.noon, (s) => s.noon + DAY_MS + 1],
+        ['Redis −24 h − 1 ms', (s) => s.noon, (s) => s.noon - DAY_MS - 1],
+        [
+          'app 00:00:00.000, Redis 23:59:59.999 the next date (+48 h − 1 ms)',
+          (s) => s.start,
+          (s) => s.end + DAY_MS,
+        ],
+        [
+          'app 23:59:59.999, Redis 00:00:00.000 the previous date (−48 h + 1 ms)',
+          (s) => s.end,
+          (s) => s.start - DAY_MS,
+        ],
+      ];
+
+      it.each(accepted)('accepts %s, counting on Redis’s date', async (_l, app, redisAt) => {
+        const { reserveChatQuota, redis, keysOf, sim, utcDay } = await load();
+        const subject = anon();
+        const keys = keysOf(subject);
+        const redisTime = redisAt(sim);
+
+        const decision = await withAppClock(app(sim), () =>
+          reserveChatQuota(subject, { scriptTimeMs: redisTime }),
+        );
+
+        expect(decision).toMatchObject({ outcome: 'reserved', dailyUsed: 1 });
+        expect(utcDay(redisTime)).not.toBe(utcDay(app(sim))); // adjacent dates
+        expect(Number(await redis.get(keys.day(utcDay(redisTime))))).toBe(1);
+        expect(await redis.exists(keys.day(utcDay(app(sim))))).toBe(0);
+      });
+
+      it.each(rejected)(
+        'rejects %s before any write, leaving both quota keys untouched',
+        async (_l, app, redisAt) => {
+          const { reserveChatQuota, redis, keysOf, sim, utcDay } = await load();
+          const subject = anon();
+          const keys = keysOf(subject);
+          const redisTime = redisAt(sim);
+          const redisDay = utcDay(redisTime);
+          // Seed both keys the script would use for Redis's date, with long TTLs it would
+          // shorten (PEXPIRE 60 s / EXAT midnight) if it wrote anything.
+          await redis.zadd(keys.minute, { score: redisTime - 1_000, member: 'seed' });
+          await redis.pexpire(keys.minute, 300_000);
+          await redis.set(keys.day(redisDay), '1', { px: 300_000 });
+          const seededMinute = await redis.zrange(keys.minute, 0, -1, { withScores: true });
+
+          const decision = await withAppClock(app(sim), () =>
+            reserveChatQuota(subject, { scriptTimeMs: redisTime }),
+          );
+
+          expect(decision).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
+          expect(await redis.zrange(keys.minute, 0, -1, { withScores: true })).toEqual(
+            seededMinute,
+          );
+          expect(await redis.get(keys.day(redisDay))).toBe(1);
+          expect(await redis.pttl(keys.minute)).toBeGreaterThan(250_000);
+          expect(await redis.pttl(keys.day(redisDay))).toBeGreaterThan(250_000);
+          const others = touchedKeys(keys, redisDay).filter(
+            (key) => key !== keys.minute && key !== keys.day(redisDay),
+          );
+          expect(await redis.exists(...others)).toBe(0);
+        },
+      );
+    });
+
+    it('Redis clock: uses Redis’s date, not the app clock, when the app is off by ±3 h', async () => {
+      const { reserveChatQuota, redisNowMs, keysOf, expectDayCount } = await load();
+      for (const skewMs of [3 * HOUR_MS, -3 * HOUR_MS]) {
         const subject = user();
         const keys = keysOf(subject);
-        vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + skewMs });
 
-        const decision = await reserveChatQuota(subject);
+        const before = await redisNowMs();
+        const decision = await withAppClock(Date.now() + skewMs, () => reserveChatQuota(subject));
+        const after = await redisNowMs();
 
-        vi.useRealTimers();
         expect(decision).toMatchObject({ outcome: 'reserved', dailyUsed: 1 });
-        expect(Number(await redis.get(keys.day(utcDay(await redisNowMs()))))).toBe(1);
+        await expectDayCount(keys, before, after, 1);
         if (decision.outcome === 'reserved') {
           // Reported skew ≈ −skewMs (Redis − app), within network/latency noise.
           expect(Math.abs(decision.clockSkewMs + skewMs)).toBeLessThan(5_000);
@@ -225,94 +374,104 @@ describe('chat quota script (live Upstash)', () => {
       }
     });
 
-    it('enforces one count across instances whose clocks straddle midnight', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
-      const subject = anon();
-      const keys = keysOf(subject);
-      const midnight = (utcDay(await redisNowMs()) + 1) * DAY_MS;
-
-      // Instance A's clock says 23:59:59; instance B's says 00:00:01. Redis says 00:00:00.5.
-      for (const appNow of [midnight - 1_000, midnight + 1_000]) {
-        vi.useFakeTimers({ toFake: ['Date'], now: appNow });
-        const decision = await reserveChatQuota(subject, { scriptTimeMs: midnight + 500 });
-        vi.useRealTimers();
-        expect(decision.outcome).toBe('reserved');
-      }
-
-      expect(Number(await redis.get(keys.day(utcDay(midnight))))).toBe(2);
-      expect(await redis.exists(keys.day(utcDay(midnight) - 1))).toBe(0);
-    });
-
-    it('fails closed without writing when the app clock is off by more than a day', async () => {
+    it('Redis clock: fails closed without writing when the app is 25 h ahead', async () => {
       const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
       const subject = anon();
       const keys = keysOf(subject);
       const redisDay = utcDay(await redisNowMs());
-      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 2 * DAY_MS });
 
-      const decision = await reserveChatQuota(subject);
+      const decision = await withAppClock(Date.now() + 25 * HOUR_MS, () =>
+        reserveChatQuota(subject),
+      );
 
-      vi.useRealTimers();
       expect(decision).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
-      const touched = [keys.minute, ...[-1, 0, 1, 2, 3].map((d) => keys.day(redisDay + d))];
-      expect(await redis.exists(...touched)).toBe(0);
+      // A range of days, so a midnight passed meanwhile can't hide a write.
+      expect(await redis.exists(...touchedKeys(keys, redisDay))).toBe(0);
+    });
+
+    it('instances whose clocks straddle midnight share one count (Redis’s date)', async () => {
+      const { reserveChatQuota, redis, keysOf, sim } = await load();
+      const subject = anon();
+      const keys = keysOf(subject);
+      const midnight = sim.end + 1;
+
+      // Instance A says 23:59:59; instance B says 00:00:01. Redis says 00:00:00.500.
+      for (const appNow of [midnight - 1_000, midnight + 1_000]) {
+        const decision = await withAppClock(appNow, () =>
+          reserveChatQuota(subject, { scriptTimeMs: midnight + 500 }),
+        );
+        expect(decision.outcome).toBe('reserved');
+      }
+
+      expect(Number(await redis.get(keys.day(sim.day + 1)))).toBe(2);
+      expect(await redis.exists(keys.day(sim.day))).toBe(0);
     });
   });
 
   describe('expiry', () => {
-    it('expires the day counter at the next 00:00 UTC and the minute log after 60 s', async () => {
+    it('Redis clock: the day counter expires at the next 00:00 UTC, the minute log after 60 s', async () => {
       const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
       const subject = anon();
       const keys = keysOf(subject);
 
+      const before = await redisNowMs();
       expect((await reserveChatQuota(subject)).outcome).toBe('reserved');
-      const now = await redisNowMs();
-      const dayTtl = await redis.ttl(keys.day(utcDay(now)));
       const minutePttl = await redis.pttl(keys.minute);
+      const dayTtl = await redis.ttl(keys.day(utcDay(before)));
+      const after = await redisNowMs();
 
-      const untilMidnight = Math.ceil(((utcDay(now) + 1) * DAY_MS - now) / 1000);
-      expect(dayTtl).toBeGreaterThan(0);
-      expect(Math.abs(dayTtl - untilMidnight)).toBeLessThanOrEqual(2);
       expect(minutePttl).toBeGreaterThan(55_000);
       expect(minutePttl).toBeLessThanOrEqual(60_000);
-      console.info('[quota live] TTLs', { dayTtlSeconds: dayTtl, untilMidnight, minutePttl });
+      const midnight = (utcDay(before) + 1) * DAY_MS;
+      if (utcDay(before) === utcDay(after)) {
+        // Between the TTL implied at `after` and at `before` (whole seconds, ±1 s rounding).
+        expect(dayTtl).toBeGreaterThanOrEqual(Math.floor((midnight - after) / 1000) - 1);
+        expect(dayTtl).toBeLessThanOrEqual(Math.ceil((midnight - before) / 1000) + 1);
+      } else {
+        // Straddled 00:00 UTC: the old day's key expired at midnight (or was never written);
+        // a reservation after midnight lives until the following one.
+        expect(dayTtl).toBe(-2);
+        const nextTtl = await redis.ttl(keys.day(utcDay(after)));
+        expect(nextTtl === -2 || Math.abs(nextTtl - DAY_MS / 1000) <= 5).toBe(true);
+        console.info('[quota live] TTL check straddled 00:00 UTC');
+      }
+      console.info('[quota live] TTLs', { dayTtlSeconds: dayTtl, minutePttl });
     });
 
     it('a day whose midnight has passed is gone immediately (EXAT in the past)', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { redis, redisNowMs, keysOf, simReserve, utcDay } = await load();
       const subject = anon();
       const keys = keysOf(subject);
-      const yesterday = (await redisNowMs()) - DAY_MS;
-      vi.useFakeTimers({ toFake: ['Date'], now: yesterday });
+      const yesterdayNoon = (utcDay(await redisNowMs()) - 1) * DAY_MS + 12 * HOUR_MS;
 
-      const decision = await reserveChatQuota(subject, { scriptTimeMs: yesterday });
-
-      vi.useRealTimers();
-      expect(decision).toMatchObject({ outcome: 'reserved', dailyUsed: 1 });
-      expect(await redis.exists(keys.day(utcDay(yesterday)))).toBe(0);
+      expect(await simReserve(subject, yesterdayNoon)).toMatchObject({
+        outcome: 'reserved',
+        dailyUsed: 1,
+      });
+      expect(await redis.exists(keys.day(utcDay(yesterdayNoon)))).toBe(0);
     });
   });
 
   describe('state validation happens before any write', () => {
     it('a corrupt counter → invalid-state, nothing written', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { redis, keysOf, sim, simReserve } = await load();
       const subject = anon();
       const keys = keysOf(subject);
-      const day = keys.day(utcDay(await redisNowMs()));
-      await redis.set(day, 'not-a-number', { ex: 300 });
+      await redis.set(keys.day(sim.day), 'not-a-number', { ex: 300 });
 
-      expect(await reserveChatQuota(subject)).toMatchObject({ errorKind: 'invalid-state' });
-      expect(await redis.get(day)).toBe('not-a-number');
+      expect(await simReserve(subject, sim.noon)).toMatchObject({ errorKind: 'invalid-state' });
+      expect(await redis.get(keys.day(sim.day))).toBe('not-a-number');
       expect(await redis.exists(keys.minute)).toBe(0);
     });
 
     it('a day key of the wrong type → Redis error before any write', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { redis, keysOf, sim, simReserve } = await load();
       const subject = anon();
       const keys = keysOf(subject);
-      await redis.lpush(keys.day(utcDay(await redisNowMs())), 'x');
+      await redis.lpush(keys.day(sim.day), 'x');
+      await redis.expire(keys.day(sim.day), 300);
 
-      expect(await reserveChatQuota(subject)).toMatchObject({
+      expect(await simReserve(subject, sim.noon)).toMatchObject({
         outcome: 'unavailable',
         errorKind: 'response',
       });
@@ -320,35 +479,32 @@ describe('chat quota script (live Upstash)', () => {
     });
 
     it('a minute key of the wrong type → Redis error before any write (day not counted)', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { redis, keysOf, sim, simReserve } = await load();
       const subject = anon();
       const keys = keysOf(subject);
       await redis.set(keys.minute, 'x', { ex: 300 });
 
-      expect(await reserveChatQuota(subject)).toMatchObject({ errorKind: 'response' });
-      expect(await redis.exists(keys.day(utcDay(await redisNowMs())))).toBe(0);
+      expect(await simReserve(subject, sim.noon)).toMatchObject({ errorKind: 'response' });
+      expect(await redis.exists(keys.day(sim.day))).toBe(0);
     });
 
     it('a counter above the limit (e.g. after lowering it) is simply exhausted', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { redis, keysOf, sim, simReserve } = await load();
       const subject = anon();
       const keys = keysOf(subject);
-      const day = keys.day(utcDay(await redisNowMs()));
-      await redis.set(day, '7', { ex: 300 });
+      await redis.set(keys.day(sim.day), '7', { ex: 300 });
 
-      expect(await reserveChatQuota(subject)).toMatchObject({ limit: 'daily' });
-      expect(await redis.get(day)).toBe(7);
+      expect(await simReserve(subject, sim.noon)).toMatchObject({ limit: 'daily' });
+      expect(await redis.get(keys.day(sim.day))).toBe(7);
     });
   });
 
   it('isolates identities and keeps a user’s count across IPs and sign-in transitions', async () => {
-    const { reserveChatQuota, redisNowMs, keysOf } = await load();
+    const { sim, simReserve } = await load();
     const ip = randomIp();
     const userId = randomUUID();
-    [anon(ip), anon(), user(userId), user()].forEach(keysOf);
-    const t0 = await redisNowMs();
     const at = (subject: QuotaSubject, minute: number) =>
-      reserveChatQuota(subject, { scriptTimeMs: t0 + minute * MINUTE_MS });
+      simReserve(subject, sim.noon + minute * MINUTE_MS);
 
     for (let i = 0; i < 5; i++) expect((await at(anon(ip), i)).outcome).toBe('reserved');
     expect(await at(anon(ip), 5)).toMatchObject({ limit: 'daily' }); // anonymous exhausted
@@ -366,71 +522,64 @@ describe('chat quota script (live Upstash)', () => {
 
   it('measures latency and HTTP requests per outcome', async () => {
     const url = process.env.UPSTASH_REDIS_REST_URL ?? '';
-    const realFetch = globalThis.fetch;
+    const recordingFetch = globalThis.fetch;
     const counter = { requests: 0, commands: [] as string[] };
     vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
       if (String(input).startsWith(url)) {
         counter.requests += 1;
         counter.commands.push(String((JSON.parse(String(init?.body)) as unknown[])[0]));
       }
-      return realFetch(input, init);
+      return recordingFetch(input, init);
     });
-    const { reserveChatQuota, redisNowMs, keysOf } = await load();
-    const t0 = await redisNowMs();
+    const { reserveChatQuota, sim, simReserve } = await load();
     counter.requests = 0;
     counter.commands.length = 0;
     const rows: Record<string, unknown>[] = [];
 
-    async function phase(name: string, runs: { subject: QuotaSubject; at?: number }[]) {
+    async function phase(name: string, calls: (() => Promise<QuotaDecision>)[]) {
       const before = counter.requests;
       const latencies: number[] = [];
-      for (const { subject, at } of runs) {
+      for (const call of calls) {
         const startedAt = performance.now();
-        const decision = await reserveChatQuota(
-          subject,
-          at === undefined ? {} : { scriptTimeMs: at },
-        );
+        await call();
         latencies.push(performance.now() - startedAt);
-        rows.push({ phase: name, outcome: decision.outcome });
       }
-      rows.splice(rows.length - runs.length, runs.length, {
+      rows.push({
         phase: name,
-        runs: runs.length,
+        runs: calls.length,
         medianMs: round(median(latencies)),
         maxMs: round(Math.max(...latencies)),
         httpRequests: counter.requests - before,
       });
     }
 
-    const reservedSubjects = Array.from({ length: 10 }, () => anon());
-    reservedSubjects.forEach(keysOf);
+    // Reserved: the production path (Redis TIME), fresh subjects.
+    const fresh = Array.from({ length: 10 }, () => anon());
+    await phase('1st call on this instance', [() => reserveChatQuota(fresh[0])]);
+    await phase(
+      'reserved, warm (Redis TIME)',
+      fresh.slice(1).map((subject) => () => reserveChatQuota(subject)),
+    );
+    // Limited: simulated time, so the setup can cross minutes without waiting.
     const limitedMinute = anon();
     const limitedDaily = anon();
-    keysOf(limitedMinute);
-    keysOf(limitedDaily);
-
-    await phase('1st call on this instance', [{ subject: reservedSubjects[0] }]);
-    await phase(
-      'reserved, warm',
-      reservedSubjects.slice(1).map((subject) => ({ subject })),
-    );
-    for (let i = 0; i < 2; i++) await reserveChatQuota(limitedMinute, { scriptTimeMs: t0 + i });
+    for (let i = 0; i < 2; i++) await simReserve(limitedMinute, sim.noon + i);
     await phase(
       'minute-limited',
-      Array.from({ length: 9 }, (_, i) => ({ subject: limitedMinute, at: t0 + 10 + i })),
+      Array.from({ length: 9 }, (_, i) => () => simReserve(limitedMinute, sim.noon + 10 + i)),
     );
-    for (let i = 0; i < 5; i++) {
-      await reserveChatQuota(limitedDaily, { scriptTimeMs: t0 + i * MINUTE_MS });
-    }
+    for (let i = 0; i < 5; i++) await simReserve(limitedDaily, sim.noon + i * MINUTE_MS);
     await phase(
       'daily-limited',
-      Array.from({ length: 9 }, (_, i) => ({
-        subject: limitedDaily,
-        at: t0 + (5 + i) * MINUTE_MS,
-      })),
+      Array.from(
+        { length: 9 },
+        (_, i) => () => simReserve(limitedDaily, sim.noon + (5 + i) * MINUTE_MS),
+      ),
     );
 
     console.info('[quota live] per-outcome cost', rows);
     console.info('[quota live] commands sent over HTTP', counter.commands.join(','));
   });
 });
+
+type SimDay = { day: number; noon: number; start: number; end: number };

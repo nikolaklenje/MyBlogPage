@@ -40,7 +40,7 @@ export type QuotaUnavailableKind =
   | 'invalid-result' // the reply is outside the script's contract
   | 'invalid-arguments' // the script rejected our arguments (a bug; nothing was written)
   | 'invalid-state' // a stored counter is corrupt (nothing was written)
-  | 'clock-skew' // app and Redis clocks disagree by more than a day (nothing was written)
+  | 'clock-skew' // |Redis now − app start| > 24 h (nothing was read or written)
   | 'duplicate-reservation'; // reservation ID already present (fails closed; see the script)
 
 export type QuotaDecision =
@@ -74,16 +74,22 @@ export type QuotaDecision =
 /**
  * KEYS[1]  minute sorted set (member: reservation ID, score: admission time in ms)
  * KEYS[2..4]  the day counter for the app's UTC day − 1, the app's day, and its day + 1
- * ARGV  perMinute, perDay, windowMs, appDay, reservationId, timeOverrideMs ('' = Redis TIME)
+ * ARGV  perMinute, perDay, windowMs, appStartMs, reservationId, timeOverrideMs ('' = Redis TIME),
+ *       maxClockSkewMs
  *
  * Returns integers only: {1, nowMs, used} reserved | {2, nowMs, oldestMs} minute-limited |
  * {3, nowMs, used} daily-limited | {10} bad arguments | {11, nowMs} corrupt state |
  * {12, nowMs} clock skew | {13, nowMs} duplicate reservation.
  *
  * Time: Redis's own clock (TIME) is the single authority for every instance, so the minute
- * window and the UTC day never depend on an app server's clock. Keys must be declared up
- * front, so the app passes the three candidate day keys and the script picks the one for
- * Redis's day; more than a day of skew is rejected.
+ * window and the UTC day never depend on an app server's clock. The app's clock is used for
+ * two guards only, both evaluated before any read or write:
+ * 1. Skew cutoff: |Redis now − app start| > maxClockSkewMs (24 h) → {12}. Compared in ms, so
+ *    e.g. app 00:00:00.000 vs Redis 23:59:59.999 the next day (≈ 48 h, adjacent dates) is
+ *    rejected, not accepted because the dates differ by only one.
+ * 2. Candidate day: keys must be declared up front, so the app passes its day − 1, day and
+ *    day + 1 keys and the script picks the one for Redis's day; any other day → {12}. With a
+ *    cutoff ≤ 1 day this cannot trigger after (1); it is kept as defence in depth.
  *
  * A runtime error inside a script does NOT roll back earlier writes (verified live), so all
  * reads and validation come first. GET/ZRANGEBYSCORE also raise WRONGTYPE before any write.
@@ -97,10 +103,11 @@ local function int(value)
   return n
 end
 
-local perMinute, perDay, windowMs, appDay = int(ARGV[1]), int(ARGV[2]), int(ARGV[3]), int(ARGV[4])
-local reservationId = ARGV[5]
+local perMinute, perDay, windowMs = int(ARGV[1]), int(ARGV[2]), int(ARGV[3])
+local appStartMs, reservationId, maxSkewMs = int(ARGV[4]), ARGV[5], int(ARGV[7])
 if not perMinute or perMinute < 1 or not perDay or perDay < 1 or not windowMs or windowMs < 1
-  or not appDay or type(reservationId) ~= 'string' or #reservationId < 1 or #reservationId > 64 then
+  or not appStartMs or type(reservationId) ~= 'string' or #reservationId < 1
+  or #reservationId > 64 or not maxSkewMs or maxSkewMs > 86400000 then
   return {10}
 end
 
@@ -113,8 +120,9 @@ else
   if not nowMs then return {10} end
 end
 
+if math.abs(nowMs - appStartMs) > maxSkewMs then return {12, nowMs} end
 local day = math.floor(nowMs / 86400000)
-local offset = day - appDay
+local offset = day - math.floor(appStartMs / 86400000)
 if offset < -1 or offset > 1 then return {12, nowMs} end
 local dayKey = KEYS[3 + offset]
 
@@ -224,16 +232,17 @@ export async function reserveChatQuota(
           String(limits.requestsPerMinute),
           String(limits.messagesPerDay),
           String(CHAT_QUOTA_POLICY.minuteWindowMs),
-          String(appDay),
+          String(appStartMs),
           randomUUID(),
           options.scriptTimeMs === undefined ? '' : String(options.scriptTimeMs),
+          String(CHAT_QUOTA_POLICY.maxClockSkewMs),
         ],
       ),
       CHAT_QUOTA_POLICY.operationTimeoutMs,
       'Quota reservation timed out',
     );
     const appMidpointMs = (appStartMs + Date.now()) / 2;
-    return toQuotaDecision(result, { tier, appDay, appMidpointMs, durationMs: elapsed() });
+    return toQuotaDecision(result, { tier, appStartMs, appMidpointMs, durationMs: elapsed() });
   } catch (error) {
     return unavailable(
       error instanceof RateLimitConfigurationError ? 'configuration' : classifyRedisError(error),
@@ -247,7 +256,9 @@ export async function reserveChatQuota(
 
 type DecisionContext = {
   tier: ChatQuotaTier;
-  appDay: number;
+  /** The time sent to the script: the skew cutoff and candidate days are relative to it. */
+  appStartMs: number;
+  /** Midpoint of the call: only for the reported (approximate) `clockSkewMs`. */
   appMidpointMs: number;
   durationMs: number;
 };
@@ -261,7 +272,7 @@ const SCRIPT_ERRORS: Record<number, QuotaUnavailableKind> = {
 
 /** Exported for tests. Anything outside the script's contract is `unavailable`. */
 export function toQuotaDecision(result: unknown, context: DecisionContext): QuotaDecision {
-  const { tier, appDay, appMidpointMs, durationMs } = context;
+  const { tier, appStartMs, appMidpointMs, durationMs } = context;
   const unavailable = (errorKind: QuotaUnavailableKind): QuotaDecision => ({
     outcome: 'unavailable',
     tier,
@@ -275,9 +286,15 @@ export function toQuotaDecision(result: unknown, context: DecisionContext): Quot
   const [code, nowMs, value] = result as number[];
   if (code in SCRIPT_ERRORS) return unavailable(SCRIPT_ERRORS[code]);
 
-  // Same day check as the script: a reply on some other day is not one we asked for.
-  const dayOffset = utcDay(nowMs) - appDay;
-  if (result.length !== 3 || nowMs <= 0 || dayOffset < -1 || dayOffset > 1) {
+  // The script's own guards, re-checked on the reply: skew cutoff (ms) and candidate day.
+  const dayOffset = utcDay(nowMs) - utcDay(appStartMs);
+  if (
+    result.length !== 3 ||
+    nowMs <= 0 ||
+    Math.abs(nowMs - appStartMs) > CHAT_QUOTA_POLICY.maxClockSkewMs ||
+    dayOffset < -1 ||
+    dayOffset > 1
+  ) {
     return unavailable('invalid-result');
   }
 

@@ -91,8 +91,10 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
       await reserveChatQuota(subject);
 
       const { args } = parseScriptCall(fake.commands[0]);
-      expect(args.slice(0, 4)).toEqual([...limits, '60000', String(TODAY)]);
+      // perMinute, perDay, windowMs, appStartMs, reservationId, timeOverride, maxClockSkewMs
+      expect(args.slice(0, 4)).toEqual([...limits, '60000', String(NOW)]);
       expect(args[5]).toBe(''); // '' = Redis TIME is the clock
+      expect(args[6]).toBe('86400000');
     },
   );
 
@@ -158,7 +160,7 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
 
     const { keys, args } = parseScriptCall(fake.commands[0]);
     expect(keys.slice(1).map((key) => key.slice(-10))).toEqual(days);
-    expect(args[3]).toBe(String(utcDay(now)));
+    expect(args[3]).toBe(String(now)); // the app start time, in ms
   });
 
   it.each([
@@ -288,7 +290,7 @@ describe('toQuotaDecision', () => {
   const MIDNIGHT = Date.parse('2026-11-30T00:00:00.000Z');
   const context = (tier: QuotaSubject['tier'] = 'anonymous', appNow = NOW) => ({
     tier,
-    appDay: utcDay(appNow),
+    appStartMs: appNow,
     appMidpointMs: appNow,
     durationMs: 7,
   });
@@ -344,6 +346,36 @@ describe('toQuotaDecision', () => {
     expect(
       toQuotaDecision([1, MIDNIGHT - 500, 1], context('anonymous', MIDNIGHT + 1_000)),
     ).toMatchObject({ outcome: 'reserved', clockSkewMs: -1_500 });
+  });
+
+  describe('24 h skew cutoff (Redis − app start, ms, inclusive)', () => {
+    const NOON = Date.parse('2026-11-29T12:00:00.000Z');
+    const DAY_START = Date.parse('2026-11-29T00:00:00.000Z');
+    const DAY_END = Date.parse('2026-11-29T23:59:59.999Z');
+
+    it.each([
+      ['Redis 24 h ahead (next date)', NOON, NOON + DAY_MS],
+      ['Redis 24 h behind (previous date)', NOON, NOON - DAY_MS],
+      ['app 23:59:59.999, Redis +24 h (next date, same time)', DAY_END, DAY_END + DAY_MS],
+      ['app 00:00:00.000, Redis −24 h (previous date)', DAY_START, DAY_START - DAY_MS],
+    ])('accepts %s', (_l, app, redis) => {
+      expect(toQuotaDecision([1, redis, 1], context('anonymous', app))).toMatchObject({
+        outcome: 'reserved',
+        clockSkewMs: redis - app,
+      });
+    });
+
+    it.each([
+      ['Redis 24 h + 1 ms ahead', NOON, NOON + DAY_MS + 1],
+      ['Redis 24 h + 1 ms behind', NOON, NOON - DAY_MS - 1],
+      ['app 00:00:00.000, Redis 23:59:59.999 next date (≈ 48 h)', DAY_START, DAY_END + DAY_MS],
+      ['app 23:59:59.999, Redis 00:00:00.000 previous date (≈ 48 h)', DAY_END, DAY_START - DAY_MS],
+    ])('rejects a reply with %s, though the dates are adjacent', (_l, app, redis) => {
+      expect(toQuotaDecision([1, redis, 1], context('anonymous', app))).toMatchObject({
+        outcome: 'unavailable',
+        errorKind: 'invalid-result',
+      });
+    });
   });
 
   it.each([

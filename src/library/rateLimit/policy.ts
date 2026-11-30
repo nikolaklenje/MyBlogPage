@@ -53,8 +53,15 @@ export const CHAT_QUOTA_POLICY = {
   minuteWindowMs: 60_000,
   /** Budget for the whole reservation (EVALSHA, plus EVAL after NOSCRIPT). Then 503. */
   operationTimeoutMs: 1_000,
+  /**
+   * Largest accepted |Redis time − app start time|, in ms, inclusive (exactly 24 h is allowed,
+   * 24 h + 1 ms is not). Beyond it the script writes nothing and the request fails closed.
+   * Must not exceed one day: the app passes day keys for only its own day ± 1.
+   */
+  maxClockSkewMs: 86_400_000,
 } as const satisfies {
   tiers: Record<ChatQuotaTier, { requestsPerMinute: number; messagesPerDay: number }>;
   minuteWindowMs: number;
   operationTimeoutMs: number;
+  maxClockSkewMs: number;
 };

@@ -8,8 +8,88 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
 - **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending).
-- **Done (pending review):** Task 3.3.1, the atomic tier quota store (Session 13). It is **not wired into `/api/chat` or the UI yet**.
+- **Done (pending review):** Task 3.3.1, the atomic tier quota store (Session 13, PR #65), with the review fixes in Session 14. It is **not wired into `/api/chat` or the UI yet**.
 - **Next:** review of 3.3.1, then 3.3.2 (route integration). `/api/chat` stays **development only**.
+
+---
+
+## 2026-11-30 — Session 14 (Task 3.3.1 review fixes, PR #65)
+
+### 1. The 24 h skew cutoff is now enforced in milliseconds
+
+- **Finding:** the script only compared Redis's UTC date with the app's (±1 day). For example, app 00:00:00.000 against Redis 23:59:59.999 the next day (≈ 48 h) was accepted, although the docs said "more than a day → rejected".
+- **Fix:** the app sends its **start timestamp in ms** (`appStartMs`, read just before the call). Policy also sends `maxClockSkewMs = 86_400_000`, and the script rejects any value above one day as `invalid-arguments`.
+- **Order inside the script:** after argument validation and reading Redis `TIME`, it checks `|Redis now − appStartMs| > maxClockSkewMs` → `{12}`. That comes **before any read or write**.
+- **Inclusive:** exactly 24 h is accepted, and 24 h + 1 ms is rejected.
+- **The candidate-day check is kept, after the cutoff.** Its job: the app passes keys for its day −1, its day and its day +1, and any other Redis date → `{12}`.
+  - With a cutoff of at most 1 day it can't fire. The mutation that removes it is therefore not caught, which is expected.
+  - It is kept only as a second line of defence.
+- **Redis time is still the only authority** for the rolling minute window, the UTC day, the key choice, the `EXAT` and both Retry-After values.
+- **`toQuotaDecision` re-checks the same two guards on the reply** (ms cutoff and candidate day). It returns `invalid-result` if they don't hold.
+- **Exact clock behaviour:**
+
+  | Input                                                | Used for                                                                                |
+  | ---------------------------------------------------- | --------------------------------------------------------------------------------------- |
+  | Redis `TIME` (or test-only `scriptTimeMs`)           | Every enforcement decision: minute window, UTC day, day key, `EXAT`, Retry-After        |
+  | `appStartMs` (app `Date.now()` just before the call) | Only: choosing the 3 candidate day keys, the 24 h cutoff, and its re-check on the reply |
+  | App call midpoint                                    | Only the reported `clockSkewMs` (approximate, for monitoring)                           |
+
+- **Latency effect:** `appStartMs` is read before the request goes out, so the measured skew also includes the one-way latency (tens of ms). This shifts the effective cutoff by that much, which is negligible against 24 h.
+
+### 2. The live tests no longer depend on the time of day
+
+- **Simulated tests** freeze both clocks: the app `Date` (fake timers, `Date` only) and `scriptTimeMs`.
+  - **The fixed time is SIM_DAY = Redis's date + 2, at 12:00 UTC.** Its start and end (23:59:59.999) are used for the boundary cases.
+  - **A test that assumes one day stays inside it.** Its keys (EXAT at the end of SIM_DAY or later) can't expire during the run, whatever the real time.
+  - **Converted:** both limits at once (anonymous and authenticated), exact window, daily exhaustion, the dedicated midnight rollover test (now at SIM_DAY's midnight), straddled-instance clocks, state validation, isolation, and the limited phases of the measurement test.
+- **Real-clock tests** use Redis `TIME`, the production path. They are 20-way concurrency (anonymous and authenticated), app ±3 h, app +25 h, and TTL. Each reads Redis time before and after the call, and handles a crossed midnight explicitly:
+  - **Concurrency and ±3 h:** the minute log is checked exactly (a rolling window isn't affected by midnight). The day counter is exact on one date. Across midnight, it's an upper bound on the new date's count, because the old key has just expired at 00:00. This is logged.
+  - **TTL:** the day TTL must fall between the values implied at the before and after times. Across midnight: the old key is gone, and the new one either doesn't exist or has about 86,400 s left.
+  - **+25 h:** `EXISTS` is checked over a range of dates (±2), so a midnight passing can't hide a write.
+- **Cleanup tracks the exact keys.** A `fetch` wrapper records every `nicode:test:quota:` key sent to Redis: the script's declared keys and seeded keys. `afterAll` deletes them (168 per run).
+  - **Found while doing this:** the old suite leaked 2 day keys. The isolation test created two fresh subjects without registering them for cleanup. A Session 13 mutation run ("no day key expiry") had written them with **no TTL**.
+  - Both were found with SCAN and deleted. Every run since has left 0 quota test keys (scanned after each run).
+
+### Tests added or changed
+
+- **Unit (+8):**
+  - The argument order now includes `appStartMs` and `maxClockSkewMs`.
+  - The cutoff on the reply in both directions: ±24 h accepted (including 23:59:59.999 → +24 h and 00:00 → −24 h, onto adjacent dates); ±(24 h + 1 ms) rejected; ±(48 h − 1 ms) across adjacent dates rejected.
+- **Live (+8, now 26):** the same 8 cutoff cases on the real script.
+  - **Accepted cases:** the count goes on Redis's date, and the app's date key isn't created.
+  - **Rejected cases:** both quota keys are seeded first (a minute entry with PTTL 300 s, the counter for Redis's date with PTTL 300 s). After the rejection, the members and scores, the value and both PTTLs (> 250 s, so not reset to 60 s or midnight) are unchanged, and no other candidate date key exists.
+- **Mutation checks (15; the Lua ones run against the live suite):**
+
+  | Mutation                            |                             Failures |
+  | ----------------------------------- | -----------------------------------: |
+  | ms cutoff removed                   |                                    5 |
+  | cutoff made exclusive (`>=`)        |                                    4 |
+  | cutoff moved after the writes       |                                    5 |
+  | TS reply cutoff removed             |                                    4 |
+  | daily check removed                 |                                    6 |
+  | day counted before the minute check |                                    4 |
+  | inclusive window                    |                                    3 |
+  | always the app's day key            |                                    6 |
+  | no day expiry                       |                                    2 |
+  | corrupt counter → 0                 |                                    1 |
+  | override allowed in any env         |                                    1 |
+  | constant reservation ID             |                                    1 |
+  | reserved count unchecked            |                                    3 |
+  | Retry-After floor                   |                                    3 |
+  | candidate-day check removed         | **not caught (expected; see above)** |
+
+### Results
+
+| Check                                    | Result                                                                                                              |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `yarn test`                              | **374/374** (366 → 374)                                                                                             |
+| `yarn test:live`                         | **34 passed, 1 skipped** (quota 26, plus the existing 8 and 1 skip), 3 consecutive runs, 0 leftover keys after each |
+| `tsc --noEmit` / Prettier / `next build` | Pass / pass (only the untouched `scripts/jobscout/seen.json`) / pass                                                |
+| `/api/chat`, UI                          | Untouched; still development-only                                                                                   |
+
+- **Real midnight crossed:** the first live run happened just after a real 00:00 UTC (day TTL 86,251 s) and passed.
+- **Latency (one run):** reserved 44.4 ms, minute-limited 42.9 ms, daily-limited 45.0 ms (medians, 1 HTTP request each).
+- **Billable commands are still estimates from the script** (reserved 8, minute-limited 4, daily-limited 3). The ms comparison adds no Redis command.
 
 ---
 
@@ -65,7 +145,7 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 - **Clock: Redis `TIME` is the single authority** (it works inside Upstash scripts):
   - **Why not the app clock:** a skewed app clock could prune the minute log early (letting extra requests through) or count against the wrong day.
   - **Redis needs keys declared up front,** so the app passes the day keys for its day −1, its day and its day +1, and the script picks the one for Redis's day.
-  - **More than a day of skew → `clock-skew`,** and nothing is written.
+  - ~~**More than a day of skew → `clock-skew`,** and nothing is written.~~ **Superseded by Session 14.** This check only compared dates, so up to ~48 h of skew across adjacent dates was accepted. The cutoff is now 24 h, measured in ms.
   - **`Retry-After` is computed on the Redis clock,** and each decision reports `clockSkewMs` (approximate) for monitoring.
   - Measured: Redis was about 21 ms ahead of this machine, and that figure includes network latency.
 - **Test-only `scriptTimeMs`:** lets live tests cross minute windows and midnight without waiting. It's rejected as a configuration error outside `NODE_ENV=test`, and the route will never pass it.
@@ -153,7 +233,7 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 - **Anonymous quotas are shared behind one NAT** (an office, or a carrier NAT, or one IPv6 /64). Signing in is the way out.
 - **Rotating `RATE_LIMIT_IP_HMAC_SECRET` resets all quotas.**
 - **If the per-minute limit is lowered while entries are still in the log,** Retry-After may be underestimated once. The result is a cheap extra 429.
-- **A live test that runs exactly across a real UTC midnight could flake.** It reads Redis's day in a separate call.
+- ~~**A live test that runs exactly across a real UTC midnight could flake.**~~ **Fixed in Session 14.**
 
 ---
 
@@ -926,7 +1006,7 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Session 13 (Task 3.3.1).
+1. User reviews Session 14 (the PR #65 review fixes for Task 3.3.1).
 2. **Task 3.3.2, route integration:**
    - The order is: IP limiter → validation → verifyIdentity → `getChatModel()` and the disconnect check → `reserveChatQuota` → streamText.
    - A 429 body has `code: 'rate_limited' | 'daily_quota_exceeded'` and `retryAfterSeconds`, and the IP limiter gets `code` too.
