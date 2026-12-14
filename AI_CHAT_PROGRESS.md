@@ -7,9 +7,80 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**.
-- **Done (in review):** Task 3.3.2, quota integration into `/api/chat` (Sessions 15–16, PR #67 from `feature/ai-chat-quota-integration`). The independent review found no blocking defects; it is waiting to be merged.
-- **Next:** merge PR #67, then 3.3.3 (frontend quota handling). `/api/chat` stays **development only**.
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**.
+- **Done (pending review):** Task 3.3.3, frontend quota handling (Session 17, branch `feature/ai-chat-quota-frontend`, local and uncommitted).
+- **Next:** review of 3.3.3, then 3.3.4 (live end-to-end measurement through the route). `/api/chat` stays **development only**.
+
+---
+
+## 2026-12-14 — Session 17 (Task 3.3.3: frontend quota handling)
+
+### Scope
+
+Only the browser's handling of the structured 429s from Session 15. Nothing changed in the route, Redis, Lua, the quota policy, authentication or token limits. No new components, state, timers, counters or dependencies. **`useChatSession.ts` is unchanged:** its recovery already keys off the 429 status through `isRejectedRequest`, whatever the code, and the new tests confirm it.
+
+### Parsing (`src/library/chat/messages.ts`)
+
+- `readRetryAfterSeconds` is replaced by **`readRateLimitDetails(responseBody)`**, which `describeRateLimit` calls once per error. It returns `{ code?, retryAfterSeconds? }`, each field present only when valid:
+  - **Body:** malformed JSON, `null`, primitives and arrays → `{}`.
+  - **`code`:** kept only if it is one of `CHAT_ERROR_CODES` (imported from the shared contract, matched exactly, so `DAILY_QUOTA_EXCEEDED` is unknown). Anything else is dropped.
+  - **`retryAfterSeconds`:** a number, an integer, > 0, and ≤ the maximum for the code. The maximum is **86,400 only for an allowlisted `daily_quota_exceeded`**; otherwise it is 3,600, as before. A missing or unknown code can't unlock the daily range.
+  - The server's `error` text and any other field are never read.
+- **Older bodies without a code** still work: they get the short-term message and the 3,600 s cap.
+- The explicit array check is a no-op for behaviour (an array has no own `code` or `retryAfterSeconds`); it is kept because it states the intent.
+
+### Messages
+
+| 429 body                                            | Banner                                                                                                                                          |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rate_limited`, missing or unknown code, valid wait | `You're sending messages too quickly. Your message is back in the box — try again in about 17 seconds.` (unchanged)                             |
+| Same, no valid wait                                 | `… try again in a moment.` (unchanged)                                                                                                          |
+| `daily_quota_exceeded`, valid wait                  | `You've reached your daily message limit. Your quota resets at midnight UTC, in about 6 hours and 20 minutes. Your message is back in the box.` |
+| `daily_quota_exceeded`, missing or invalid wait     | `You've reached your daily message limit. Your quota resets at midnight UTC. Your message is back in the box.` (no invented duration)           |
+
+**`formatWaitDuration(seconds)`** is used for the daily message only; the short-term message keeps its seconds:
+
+- Under 60 s → seconds.
+- Otherwise the wait is **rounded up** to the minute and shown as minutes, hours, or "H hours and M minutes". So 61 s → "2 minutes", 3,541 s → "1 hour", and 86,341–86,400 s → "24 hours". The wait is never understated.
+
+### Recovery (unchanged code, now covered for both quota codes)
+
+On a quota 429 the effect in `useChatSession` removes the rejected user turn from history and keeps the earlier turns. It merges the text back into the composer ahead of any newer draft, once per error object, and offers no Retry. Nothing is resent automatically. Sending again after the server admits requests clears the banner and continues the conversation.
+
+### Tests
+
+- **`messages.test.ts`:**
+  - Every earlier `readRetryAfterSeconds` case kept, now via `readRateLimitDetails(...).retryAfterSeconds`.
+  - The full-object parser cases: malformed or partial JSON, `null`, numbers, strings, arrays, `{}`, error-only bodies, each code alone, unknown, numeric and array codes, and string, negative, boolean and `1e400` waits.
+  - Boundaries 1 / 60 / 3,600 / 3,601 / 86,400 / 86,401 for `rate_limited`, `daily_quota_exceeded` and no code.
+  - Daily message with a valid wait, a missing or invalid wait, `rate_limited` / missing / unknown / wrong-case codes, and a hostile body (HTML, `SECRET`, extra fields) never shown.
+  - `formatWaitDuration`: 15 cases from 1 s to 86,400 s.
+- **`useChatSession.test.tsx`, `ModelChat.test.tsx`:**
+  - The quota-store mock now takes a per-test decision (reserved by default), so **the real route** sends a genuine minute or daily 429.
+  - **Hook** (both codes): exact banner text; history back to the earlier turns; draft `Second question\n\nTyped meanwhile` restored once; `canRetry` false; no resend after 200 ms (still 2 requests); no provider call; then recovery with an empty draft and no error.
+  - **Component** (both codes): banner, composer restored, the message gone from the conversation, no Retry button, no resend, no provider call, then a successful send that clears the banner.
+  - Existing assertions were not changed.
+- **Mutation checks** on `messages.ts`, 9 applied one at a time, **8 caught**:
+  - Caught: an unknown code unlocking the daily range; any string accepted as a code; minutes rounded down; daily message ignored; fractional waits accepted; no upper bound; server body shown; duration invented.
+  - Not caught: the array check (equivalent, see above).
+
+### Results
+
+| Check                | Result                                                          |
+| -------------------- | --------------------------------------------------------------- |
+| `yarn test`          | **464/464** (19 files; up from 410)                             |
+| `yarn test:live`     | **34 passed, 1 skipped** (unchanged baseline; Supabase healthy) |
+| `yarn tsc --noEmit`  | Passed                                                          |
+| `next build`         | Passed                                                          |
+| `prettier --check .` | Only the pre-existing, untouched `scripts/jobscout/seen.json`   |
+| ESLint               | Not run: still broken (pre-existing, see Tooling)               |
+
+### Remaining limitations
+
+- **The wait isn't updated while the banner is open** (no countdown, by design). It reflects the moment of rejection.
+- **Daily copy is generic for both tiers.** It doesn't suggest signing in for a higher allowance; that's a product decision for later.
+- **A 429 from the IP limiter** shows the short-term message. It can't be told apart from the tier minute limit (both are `rate_limited`), which is intended.
+- The manual browser auth smoke tests from 3.2 are still pending.
 
 ---
 
@@ -1154,14 +1225,9 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Merge PR #67 (Task 3.3.2; review approved, Session 16 verification done).
-2. **Task 3.3.3, frontend:**
-   - Read `code` from the untrusted body and accept only `CHAT_ERROR_CODES`.
-   - Give each code its own copy. Allow `retryAfterSeconds` up to 86,400 for `daily_quota_exceeded` (today `parseRetryAfter` caps at 3,600).
-   - Keep restoring the composer.
-   - No changes to the route.
-3. **Task 3.3.4:** live end-to-end measurement through the route (latency, about 12 estimated billable commands per admitted request).
-4. Still pending from 3.2: the manual browser auth smoke tests.
+1. User reviews Session 17 (Task 3.3.3, frontend quota handling).
+2. **Task 3.3.4:** live end-to-end measurement through the route (latency, about 12 estimated billable commands per admitted request).
+3. Still pending from 3.2: the manual browser auth smoke tests.
 
 ### Open items / decisions deferred
 

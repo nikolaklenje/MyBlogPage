@@ -9,6 +9,7 @@ import type { NextApiHandler } from 'next';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import handler from '@/pages/api/chat';
 import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
+import type { QuotaDecision } from '@/library/rateLimit/chatQuota';
 import { getChatModel } from '@/library/ai/model';
 import ModelChat from '@/components/layout/modelChat';
 import {
@@ -31,17 +32,30 @@ const rateLimit = vi.hoisted(() => ({
 vi.mock('@/library/rateLimit/chatRateLimit', () => ({
   checkChatRateLimit: async () => rateLimit.decision,
 }));
-// Tier quotas have their own tests (quota.route.test.ts); here every request is reserved.
+// Tier quotas have their own tests (quota.route.test.ts). Here the quota store's decision is
+// set per test (reserved by default) so the real route produces genuine quota 429s.
+const quota = vi.hoisted(() => ({ decision: undefined as QuotaDecision | undefined }));
 vi.mock('@/library/rateLimit/chatQuota', () => ({
-  reserveChatQuota: async () => ({
-    outcome: 'reserved',
-    tier: 'anonymous',
-    dailyUsed: 1,
-    dailyLimit: 5,
-    clockSkewMs: 0,
-    durationMs: 0,
-  }),
+  reserveChatQuota: async () => quota.decision ?? RESERVED,
 }));
+const RESERVED: QuotaDecision = {
+  outcome: 'reserved',
+  tier: 'anonymous',
+  dailyUsed: 1,
+  dailyLimit: 5,
+  clockSkewMs: 0,
+  durationMs: 0,
+};
+const quotaLimited = (limit: 'minute' | 'daily', retryAfterSeconds: number): QuotaDecision => ({
+  outcome: 'limited',
+  tier: 'anonymous',
+  limit,
+  retryAfterSeconds,
+  clockSkewMs: 0,
+  durationMs: 1,
+});
+const MINUTE_LIMITED = quotaLimited('minute', 17);
+const DAILY_LIMITED = quotaLimited('daily', 22_800); // 6 h 20 min until 00:00 UTC
 const ALLOWED: RateLimitDecision = { outcome: 'allowed', durationMs: 0 };
 const LIMITED: RateLimitDecision = {
   outcome: 'limited',
@@ -78,6 +92,7 @@ beforeAll(() => {
 beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'development');
   rateLimit.decision = ALLOWED;
+  quota.decision = undefined;
   resetBrowserAuth();
   silenceServerLogs();
 });
@@ -191,6 +206,48 @@ describe('ModelChat', () => {
       await waitFor(() => expect(textbox().value).toBe('Please answer this'));
       expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
       expect(getChatModel).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('ModelChat quota rejections from the real route', () => {
+  it.each([
+    ['minute limit', MINUTE_LIMITED, /too quickly.*try again in about 17 seconds\./],
+    [
+      'daily quota',
+      DAILY_LIMITED,
+      /daily message limit\. Your quota resets at midnight UTC, in about 6 hours and 20 minutes\. Your message is back in the box\./,
+    ],
+  ])(
+    'on a %s 429 shows the banner, restores the message, offers no Retry, then recovers',
+    async (_label, decision, expected) => {
+      const model = scriptedModel([fixed(textReply('Answer after waiting.'))]);
+      vi.mocked(getChatModel).mockReturnValue(model);
+      quota.decision = decision;
+      backend = await startChatBackend(handler);
+      render(<ModelChat />);
+
+      type('Please answer this');
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+      expect((await screen.findByRole('alert')).textContent).toMatch(expected);
+      await waitFor(() => expect(textbox().value).toBe('Please answer this'));
+      // Removed from the conversation: the only copy left is the composer's value.
+      await waitFor(() =>
+        expect(screen.queryByText('Please answer this', { ignore: 'textarea' })).toBeNull(),
+      );
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      await act(() => sleep(200));
+      expect(backend.requests).toHaveLength(1); // no automatic resend
+      expect(model.doStreamCalls).toHaveLength(0);
+
+      quota.decision = undefined;
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+      expect(await screen.findByText('Answer after waiting.')).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(textbox().value).toBe('');
+      expect(backend.requests).toHaveLength(2);
     },
   );
 });

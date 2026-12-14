@@ -9,6 +9,7 @@ import type { NextApiHandler } from 'next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import handler from '@/pages/api/chat';
 import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
+import type { QuotaDecision } from '@/library/rateLimit/chatQuota';
 import { getChatModel } from '@/library/ai/model';
 import { getMessageText } from '@/library/chat/messages';
 import { useChatSession } from '@/library/chat/useChatSession';
@@ -33,17 +34,30 @@ const rateLimit = vi.hoisted(() => ({
 vi.mock('@/library/rateLimit/chatRateLimit', () => ({
   checkChatRateLimit: async () => rateLimit.decision,
 }));
-// Tier quotas have their own tests (quota.route.test.ts); here every request is reserved.
+// Tier quotas have their own tests (quota.route.test.ts). Here the quota store's decision is
+// set per test (reserved by default) so the real route produces genuine quota 429s.
+const quota = vi.hoisted(() => ({ decision: undefined as QuotaDecision | undefined }));
 vi.mock('@/library/rateLimit/chatQuota', () => ({
-  reserveChatQuota: async () => ({
-    outcome: 'reserved',
-    tier: 'anonymous',
-    dailyUsed: 1,
-    dailyLimit: 5,
-    clockSkewMs: 0,
-    durationMs: 0,
-  }),
+  reserveChatQuota: async () => quota.decision ?? RESERVED,
 }));
+const RESERVED: QuotaDecision = {
+  outcome: 'reserved',
+  tier: 'anonymous',
+  dailyUsed: 1,
+  dailyLimit: 5,
+  clockSkewMs: 0,
+  durationMs: 0,
+};
+const quotaLimited = (limit: 'minute' | 'daily', retryAfterSeconds: number): QuotaDecision => ({
+  outcome: 'limited',
+  tier: 'anonymous',
+  limit,
+  retryAfterSeconds,
+  clockSkewMs: 0,
+  durationMs: 1,
+});
+const MINUTE_LIMITED = quotaLimited('minute', 17);
+const DAILY_LIMITED = quotaLimited('daily', 22_800); // 6 h 20 min until 00:00 UTC
 const ALLOWED: RateLimitDecision = { outcome: 'allowed', durationMs: 0 };
 const LIMITED: RateLimitDecision = {
   outcome: 'limited',
@@ -79,6 +93,7 @@ async function start(customHandler: NextApiHandler = handler) {
 beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'development');
   rateLimit.decision = ALLOWED;
+  quota.decision = undefined;
   resetBrowserAuth();
   silenceServerLogs();
 });
@@ -290,6 +305,70 @@ describe('useChatSession', () => {
         'assistant:Second answer.',
       ]);
       expect(result.current.errorMessage).toBeUndefined();
+    },
+  );
+});
+
+describe('useChatSession quota rejections from the real route', () => {
+  it.each([
+    [
+      'minute limit',
+      MINUTE_LIMITED,
+      "You're sending messages too quickly. Your message is back in the box — try again in about 17 seconds.",
+    ],
+    [
+      'daily quota',
+      DAILY_LIMITED,
+      "You've reached your daily message limit. Your quota resets at midnight UTC, in about 6 hours and 20 minutes. Your message is back in the box.",
+    ],
+  ])(
+    'on a %s 429, restores the message once, keeps earlier turns and the newer draft, never resends',
+    async (_label, decision, expectedError) => {
+      const model = scriptedModel([
+        fixed(textReply('First answer.')),
+        fixed(textReply('Second answer.')),
+      ]);
+      vi.mocked(getChatModel).mockReturnValue(model);
+      await start();
+      const { result } = renderHook(() => useChatSession());
+      act(() => result.current.setDraft('First question'));
+      await act(() => result.current.send());
+
+      quota.decision = decision;
+      act(() => result.current.setDraft('Second question'));
+      let pending!: Promise<void>;
+      act(() => {
+        pending = result.current.send();
+      });
+      act(() => result.current.setDraft('Typed meanwhile'));
+      await act(() => pending);
+
+      await waitFor(() =>
+        expect(texts(result.current.messages)).toEqual([
+          'user:First question',
+          'assistant:First answer.',
+        ]),
+      );
+      expect(result.current.errorMessage).toBe(expectedError);
+      expect(result.current.draft).toBe('Second question\n\nTyped meanwhile'); // restored once
+      expect(result.current.canRetry).toBe(false);
+      await act(() => sleep(200)); // no automatic resend
+      expect(backend.requests).toHaveLength(2);
+      expect(result.current.draft).toBe('Second question\n\nTyped meanwhile');
+      expect(model.doStreamCalls).toHaveLength(1); // no provider call for the rejected turn
+
+      // Once the server admits requests again, sending continues the conversation normally.
+      quota.decision = undefined;
+      await act(() => result.current.send());
+      expect(texts(result.current.messages)).toEqual([
+        'user:First question',
+        'assistant:First answer.',
+        'user:Second question\n\nTyped meanwhile',
+        'assistant:Second answer.',
+      ]);
+      expect(result.current.errorMessage).toBeUndefined();
+      expect(result.current.draft).toBe('');
+      expect(model.doStreamCalls).toHaveLength(2);
     },
   );
 });
