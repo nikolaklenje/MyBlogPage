@@ -8,8 +8,39 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
 - **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**.
-- **Done (pending review):** Task 3.3.2, quota integration into `/api/chat` (Session 15, branch `feature/ai-chat-quota-integration`, uncommitted).
-- **Next:** review of 3.3.2, then 3.3.3 (frontend quota handling). `/api/chat` stays **development only**.
+- **Done (in review):** Task 3.3.2, quota integration into `/api/chat` (Sessions 15–16, PR #67 from `feature/ai-chat-quota-integration`). The independent review found no blocking defects; it is waiting to be merged.
+- **Next:** merge PR #67, then 3.3.3 (frontend quota handling). `/api/chat` stays **development only**.
+
+---
+
+## 2026-12-14 — Session 16 (Task 3.3.2 final review verification, PR #67)
+
+The independent review of PR #67 found no blocking defects. The architecture, lifecycle, quota enforcement, error contract and cancellation handling are approved. Before merging, this session checked the outstanding live Supabase failures.
+
+### Live Supabase verification
+
+- **`yarn test:live` on the feature branch: 34 passed, 1 skipped** (the skip was already there), with 4 of 4 files passing. The quota live run admitted 2 of 20 concurrent anonymous requests.
+- **The 526 has cleared.** `/auth/v1/user` with a bad token now returns a normal **403** (it returned 526 in Session 15), and `/auth/v1/.well-known/jwks.json` returns **200**. A separate run of `auth.live.test.ts` also passed: 2 passed, 1 skipped.
+- **The clean `dev` baseline (7069c39) passes the same unchanged suite:** 2 passed, 1 skipped. It ran in a temporary `git worktree` (removed afterwards, along with its copied env files), so local changes were untouched.
+- **Conclusion:** the Session 15 failures came from Supabase (an upstream 526 SSL error), not from this PR. Both the baseline and the feature branch pass now. Nothing was disabled, skipped or worked around: no SSL verification change, no auth change, no test change.
+
+### Optional test: disconnect during message conversion
+
+- **Deterministic, test-only:** `quota.route.test.ts` wraps the real `convertToModelMessages` in a `vi.mock('ai')` that can be held open (`conversion.gate`). The test holds conversion, disconnects the client, waits for the server to see the close, then releases it.
+- **Asserts:** model resolved, **no quota call**, nothing counted, no provider call, and the "before generation" log line.
+- **Mutation checks:** removing the step-9 guard now fails exactly this test, and removing the post-reservation guard fails only its own test. Route mutations caught: **11 of 11** (up from 10).
+- No production code changed.
+
+### Results
+
+| Check                | Result                                                                                                       |
+| -------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `yarn test`          | **410/410** (409 + the conversion-disconnect test)                                                           |
+| `yarn test:live`     | **34 passed, 1 skipped** (feature branch); live Auth suite: 2 passed, 1 skipped on both `dev` and the branch |
+| `yarn tsc --noEmit`  | Passed                                                                                                       |
+| `prettier --check .` | Only the pre-existing, untouched `scripts/jobscout/seen.json`                                                |
+
+Also recorded: provider retries as a consideration for the future global spend limit (see Open items → Phase 3).
 
 ---
 
@@ -34,7 +65,7 @@ Route integration only. No frontend changes, no changes to the Lua script or `CH
 11. Disconnect check: a client that left **during** the reservation gets no generation. The attempt stays consumed (no refunds), and the route logs `[chat] client disconnected after quota reservation`.
 12. `streamText` as before. A provider failure, timeout or Stop after this point still counts as an attempt.
 
-Step 9's check (between conversion and reservation) has no test that can pin a disconnect inside that short async window. It is a one-line guard in front of a billable step, and it stays.
+Step 9's check (between conversion and reservation) ~~has no test that can pin a disconnect inside that short async window~~. **Covered in Session 16** with a deferred mock of `convertToModelMessages` (test-only, no production change).
 
 ### HTTP error contract (`src/library/ai/chatContract.ts`, browser-safe)
 
@@ -93,19 +124,19 @@ There's never an IP, user ID, HMAC, Redis key, token or message content. The com
 
 Each mutation was applied alone; the API and chat suites were run, and the file was then restored.
 
-| Mutation                                                   | Caught                       |
-| ---------------------------------------------------------- | ---------------------------- |
-| Remove the post-reservation disconnect check               | yes (1 test)                 |
-| Use the IP subject for authenticated users                 | yes (9)                      |
-| Report a daily rejection as `rate_limited`                 | yes (5)                      |
-| Drop the `Retry-After` header on 429                       | yes (13)                     |
-| Fail open on `unavailable`                                 | yes (12)                     |
-| Return 503 for a quota configuration error                 | yes (2)                      |
-| Reserve before model resolution                            | yes (3)                      |
-| Reserve twice per request                                  | yes (21)                     |
-| Log the quota subject                                      | yes (4)                      |
-| Skip the IP limiter for requests with credentials          | yes (2)                      |
-| Remove the disconnect check between conversion and reserve | **no** (expected; see above) |
+| Mutation                                                   | Caught                              |
+| ---------------------------------------------------------- | ----------------------------------- |
+| Remove the post-reservation disconnect check               | yes (1 test)                        |
+| Use the IP subject for authenticated users                 | yes (9)                             |
+| Report a daily rejection as `rate_limited`                 | yes (5)                             |
+| Drop the `Retry-After` header on 429                       | yes (13)                            |
+| Fail open on `unavailable`                                 | yes (12)                            |
+| Return 503 for a quota configuration error                 | yes (2)                             |
+| Reserve before model resolution                            | yes (3)                             |
+| Reserve twice per request                                  | yes (21)                            |
+| Log the quota subject                                      | yes (4)                             |
+| Skip the IP limiter for requests with credentials          | yes (2)                             |
+| Remove the disconnect check between conversion and reserve | ~~no~~ **yes (1) since Session 16** |
 
 ### Results
 
@@ -126,7 +157,7 @@ Redis command counts are unchanged and still **estimates** from the script (8 bi
 - **Frontend (3.3.3):** the browser doesn't read `code` yet. `parseRetryAfter` in `src/library/chat/messages.ts` rejects values over 3,600 s, so a daily 429 (up to 86,400 s) currently shows the generic rate-limit text with no time. 3.3.3 must allowlist `code`, raise the cap for `daily_quota_exceeded`, and keep restoring the composer.
 - **Two Redis round trips per admitted request** (IP limiter, then quota). They can't share one script: the identity has to be verified in between.
 - **A quota reservation that completes after its 1 s deadline** still counts (over-count, never under-count), the same accepted trade as in 3.3.1.
-- **The live Auth suite** needs re-running once Supabase's 526 clears.
+- ~~**The live Auth suite** needs re-running once Supabase's 526 clears.~~ **Done in Session 16: it passes.**
 
 ---
 
@@ -1123,15 +1154,14 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Session 15 (Task 3.3.2, quota integration into `/api/chat`).
+1. Merge PR #67 (Task 3.3.2; review approved, Session 16 verification done).
 2. **Task 3.3.3, frontend:**
    - Read `code` from the untrusted body and accept only `CHAT_ERROR_CODES`.
    - Give each code its own copy. Allow `retryAfterSeconds` up to 86,400 for `daily_quota_exceeded` (today `parseRetryAfter` caps at 3,600).
    - Keep restoring the composer.
    - No changes to the route.
 3. **Task 3.3.4:** live end-to-end measurement through the route (latency, about 12 estimated billable commands per admitted request).
-4. Re-run `yarn test:live` once Supabase's Auth 526 is resolved.
-5. Still pending from 3.2: the manual browser auth smoke tests.
+4. Still pending from 3.2: the manual browser auth smoke tests.
 
 ### Open items / decisions deferred
 
@@ -1144,6 +1174,7 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 **Phase 3**
 
 - **Token-based context budgets:** replace character limits (24k chars ≈ 6k tokens) with token budgets per tier, and decide between trimming history and rejecting. Account for the system prompt overhead (~120 input tokens per turn).
+- **Provider retries in the future global spend limit:** `streamText` runs with `maxRetries: 1`, so one admitted attempt (one quota reservation) can make **up to 2 billable provider calls** when the first call fails with a retryable error. The tier quotas count attempts, not provider calls. A global spend limit must count, or bound, each provider call and its tokens, including failed calls billed before they error, and must not assume one call per reservation.
 - **Cost accounting for aborted and timed-out generations:** no usage is reported (the provider never sends a final `finish`), yet generated tokens are billed. Estimate them, e.g. from streamed text length plus input size, and flag the entries as estimates.
 - Supabase server-side verification (Bearer token planned), rate limiting, spend cap, correlation IDs in logs.
 - ~~**Redis failure policy**~~: **resolved in Session 8.** Fail closed (503) with a 1 s operation budget. Keys use HMAC-SHA256 pseudonyms.

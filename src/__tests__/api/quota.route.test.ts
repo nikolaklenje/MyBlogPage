@@ -28,6 +28,25 @@ import { dayKey, getChatQuotaKeyBase, utcDay } from '@/library/rateLimit/chatQuo
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
 
+// The real conversion, optionally held open by a test (`conversion.gate`) so a disconnect can
+// be placed deterministically between conversion and reservation.
+const conversion = vi.hoisted(() => ({
+  gate: undefined as Promise<void> | undefined,
+  calls: 0,
+}));
+vi.mock('ai', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('ai')>();
+  return {
+    ...actual,
+    convertToModelMessages: async (...args: Parameters<typeof actual.convertToModelMessages>) => {
+      conversion.calls++;
+      const result = await actual.convertToModelMessages(...args);
+      await conversion.gate;
+      return result;
+    },
+  };
+});
+
 vi.mock('@/library/ai/model', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/ai/model')>();
   return { ...actual, getChatModel: vi.fn() };
@@ -101,6 +120,8 @@ beforeEach(async () => {
   vi.stubEnv('VERCEL', '1');
   vi.stubEnv('VERCEL_ENV', 'preview');
   observeRequest = undefined;
+  conversion.gate = undefined;
+  conversion.calls = 0;
   providerCalls = 0;
   providerFails = false;
   responseBodies.length = 0;
@@ -488,6 +509,28 @@ describe('/api/chat tier quotas: client disconnects', () => {
     await request;
 
     expect(upstash.quotaCalls()).toHaveLength(0);
+    expect(providerCalls).toBe(0);
+    expect(allLogs()).toContain('[chat] client disconnected before generation');
+  });
+
+  it('does not reserve if the client disconnects during message conversion', async () => {
+    let releaseConversion!: () => void;
+    conversion.gate = new Promise<void>((resolve) => (releaseConversion = resolve));
+    let observer!: RequestObserver;
+    observeRequest = (o) => (observer = o);
+    const client = new AbortController();
+
+    const request = postChat({ signal: client.signal }).catch((e: unknown) => e);
+    await vi.waitFor(() => expect(conversion.calls).toBe(1)); // conversion in flight
+    client.abort();
+    await observer.closed; // the server has seen the disconnect…
+    releaseConversion(); // …before conversion completes
+    await observer.handled;
+    await request;
+
+    expect(getChatModel).toHaveBeenCalledTimes(1);
+    expect(upstash.quotaCalls()).toHaveLength(0);
+    expect(dailyCount(ANON_A)).toBe(0);
     expect(providerCalls).toBe(0);
     expect(allLogs()).toContain('[chat] client disconnected before generation');
   });
