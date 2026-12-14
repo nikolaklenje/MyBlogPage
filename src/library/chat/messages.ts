@@ -7,10 +7,12 @@
 import { APICallError } from 'ai';
 import type { FinishReason, UIMessage } from 'ai';
 import {
+  CHAT_ERROR_CODES,
   CHAT_LIMITS,
   CHAT_STREAM_ERROR_MESSAGE,
   CHAT_TIMEOUT_MESSAGE,
 } from '@/library/ai/chatContract';
+import type { ChatErrorCode } from '@/library/ai/chatContract';
 import { ChatAuthSessionError } from '@/library/chat/chatAuth';
 
 export function getMessageText(message: UIMessage): string {
@@ -127,35 +129,75 @@ export function isRejectedRequest(error: Error): boolean {
 const SIGN_IN_AGAIN_MESSAGE =
   'Your sign-in is no longer valid. Your message is back in the box — please sign in again.';
 
-const MAX_RETRY_AFTER_SECONDS = 3_600;
+/**
+ * Largest `retryAfterSeconds` accepted per 429 kind. Only an allowlisted
+ * `daily_quota_exceeded` code unlocks the full day (the quota resets at 00:00 UTC); a missing
+ * or unknown code keeps the short-term limit, so it cannot enable the extended range.
+ */
+const MAX_RETRY_AFTER_SECONDS = { shortTerm: 3_600, daily: 86_400 } as const;
+
+export type RateLimitDetails = { code?: ChatErrorCode; retryAfterSeconds?: number };
+
+function isChatErrorCode(value: unknown): value is ChatErrorCode {
+  return CHAT_ERROR_CODES.some((code) => code === value);
+}
 
 /**
- * Reads `retryAfterSeconds` from a 429 body. The body is untrusted text: anything other than
- * a JSON object with an integer in (0, 1 h] is ignored.
+ * Reads a 429 body once. The body is untrusted text, so only two fields are used, and only
+ * when valid: `code` (allowlisted, else absent) and `retryAfterSeconds` (an integer in
+ * (0, max] for that code, else absent). Anything else, including `error`, is ignored.
+ * Older bodies without a code are still read (short-term range).
  */
-export function readRetryAfterSeconds(responseBody: string | undefined): number | undefined {
-  if (!responseBody) return undefined;
+export function readRateLimitDetails(responseBody: string | undefined): RateLimitDetails {
+  if (!responseBody) return {};
+  let body: unknown;
   try {
-    const body: unknown = JSON.parse(responseBody);
-    if (typeof body !== 'object' || body === null || !('retryAfterSeconds' in body))
-      return undefined;
-    const { retryAfterSeconds } = body;
-    return typeof retryAfterSeconds === 'number' &&
-      Number.isInteger(retryAfterSeconds) &&
-      retryAfterSeconds > 0 &&
-      retryAfterSeconds <= MAX_RETRY_AFTER_SECONDS
-      ? retryAfterSeconds
-      : undefined;
+    body = JSON.parse(responseBody);
   } catch {
-    return undefined;
+    return {};
   }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return {};
+
+  const code = 'code' in body && isChatErrorCode(body.code) ? body.code : undefined;
+  const max =
+    code === 'daily_quota_exceeded'
+      ? MAX_RETRY_AFTER_SECONDS.daily
+      : MAX_RETRY_AFTER_SECONDS.shortTerm;
+  const seconds = 'retryAfterSeconds' in body ? body.retryAfterSeconds : undefined;
+  const retryAfterSeconds =
+    typeof seconds === 'number' && Number.isInteger(seconds) && seconds > 0 && seconds <= max
+      ? seconds
+      : undefined;
+  return { ...(code && { code }), ...(retryAfterSeconds && { retryAfterSeconds }) };
+}
+
+const plural = (count: number, unit: string) => `${count} ${unit}${count === 1 ? '' : 's'}`;
+
+/**
+ * A wait in readable units, never shorter than the real one: under a minute in seconds;
+ * otherwise rounded UP to the minute, as hours and/or minutes (86,400 s → "24 hours").
+ */
+export function formatWaitDuration(seconds: number): string {
+  if (seconds < 60) return plural(seconds, 'second');
+  const totalMinutes = Math.ceil(seconds / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours === 0) return plural(minutes, 'minute');
+  if (minutes === 0) return plural(hours, 'hour');
+  return `${plural(hours, 'hour')} and ${plural(minutes, 'minute')}`;
 }
 
 function describeRateLimit(error: APICallError): string {
-  const seconds = readRetryAfterSeconds(error.responseBody);
+  const { code, retryAfterSeconds: seconds } = readRateLimitDetails(error.responseBody);
+  if (code === 'daily_quota_exceeded') {
+    // Exact on the server's clock; without a valid value, no duration is invented.
+    const when = seconds === undefined ? '' : `, in about ${formatWaitDuration(seconds)}`;
+    return `You've reached your daily message limit. Your quota resets at midnight UTC${when}. Your message is back in the box.`;
+  }
+  // `rate_limited`, or an older/unknown body: the short-term message.
   const wait =
     // An estimate from the server: the sliding window can still reject a retry sent right then.
-    seconds === undefined ? 'in a moment' : `in about ${seconds} second${seconds === 1 ? '' : 's'}`;
+    seconds === undefined ? 'in a moment' : `in about ${plural(seconds, 'second')}`;
   return `You're sending messages too quickly. Your message is back in the box — try again ${wait}.`;
 }
 

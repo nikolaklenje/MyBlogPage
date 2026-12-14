@@ -13,9 +13,10 @@ import {
   getConversationChars,
   getEndingTargetId,
   getMessageText,
+  formatWaitDuration,
   isRejectedRequest,
-  readRetryAfterSeconds,
   mergeRejectedIntoDraft,
+  readRateLimitDetails,
 } from '@/library/chat/messages';
 
 const msg = (role: UIMessage['role'], text: string): UIMessage => ({
@@ -124,8 +125,110 @@ describe('describeChatError', () => {
     ['{"retryAfterSeconds":1.5}', undefined],
     ['{"retryAfterSeconds":3601}', undefined],
     ['{"retryAfterSeconds":60}', 60],
-  ])('readRetryAfterSeconds(%j) → %j', (input, expected) => {
-    expect(readRetryAfterSeconds(input)).toBe(expected);
+  ])('readRateLimitDetails(%j).retryAfterSeconds → %j', (input, expected) => {
+    expect(readRateLimitDetails(input).retryAfterSeconds).toBe(expected);
+  });
+
+  it('describes a daily quota rejection with the reset time and a readable wait', () => {
+    const daily = (retryAfterSeconds?: unknown) =>
+      httpError(
+        429,
+        JSON.stringify({
+          error: 'Daily message limit reached',
+          code: 'daily_quota_exceeded',
+          retryAfterSeconds,
+        }),
+      );
+
+    expect(describeChatError(daily(22_800))).toBe(
+      "You've reached your daily message limit. Your quota resets at midnight UTC, in about 6 hours and 20 minutes. Your message is back in the box.",
+    );
+    expect(describeChatError(daily(86_400))).toMatch(/in about 24 hours\./);
+    expect(describeChatError(daily(42))).toMatch(/in about 42 seconds\./);
+    expect(isRejectedRequest(daily(22_800))).toBe(true);
+    // Missing or invalid wait: the reset is explained, no duration is invented.
+    const withoutWait =
+      "You've reached your daily message limit. Your quota resets at midnight UTC. Your message is back in the box.";
+    for (const invalid of [undefined, 0, -5, 1.5, '3600', 86_401, null]) {
+      expect(describeChatError(daily(invalid))).toBe(withoutWait);
+    }
+  });
+
+  it('keeps the short-term message for rate_limited, missing and unknown codes', () => {
+    const body = (fields: Record<string, unknown>) =>
+      httpError(429, JSON.stringify({ error: 'Too many requests', ...fields }));
+
+    expect(describeChatError(body({ code: 'rate_limited', retryAfterSeconds: 17 }))).toBe(
+      "You're sending messages too quickly. Your message is back in the box — try again in about 17 seconds.",
+    );
+    expect(describeChatError(body({ retryAfterSeconds: 17 }))).toMatch(/too quickly.*17 seconds/);
+    expect(describeChatError(body({ code: 'quota_bonus', retryAfterSeconds: 17 }))).toMatch(
+      /too quickly.*17 seconds/,
+    );
+    // A missing or unknown code cannot unlock the daily range.
+    expect(describeChatError(body({ retryAfterSeconds: 7_200 }))).toMatch(/in a moment/);
+    expect(
+      describeChatError(body({ code: 'DAILY_QUOTA_EXCEEDED', retryAfterSeconds: 7_200 })),
+    ).toMatch(/too quickly.*in a moment/);
+  });
+
+  it('never shows the server error text or other body content for a 429', () => {
+    const hostile = JSON.stringify({
+      error: '<img src=x onerror=alert(1)> SECRET call 555-0100',
+      code: 'daily_quota_exceeded',
+      retryAfterSeconds: 60,
+      message: 'SECRET extra field',
+    });
+    const text = describeChatError(httpError(429, hostile));
+
+    expect(text).not.toMatch(/SECRET|<img|onerror|555-0100/);
+    expect(text).toMatch(/daily message limit.*in about 1 minute\./);
+  });
+
+  it.each<[string | undefined, ReturnType<typeof readRateLimitDetails>]>([
+    [undefined, {}],
+    ['', {}],
+    ['not json', {}],
+    ['{"code":', {}],
+    ['null', {}],
+    ['42', {}],
+    ['"daily_quota_exceeded"', {}],
+    ['[{"code":"daily_quota_exceeded","retryAfterSeconds":60}]', {}],
+    ['{}', {}],
+    ['{"error":"Too many requests"}', {}],
+    ['{"code":"rate_limited"}', { code: 'rate_limited' }],
+    ['{"code":"daily_quota_exceeded"}', { code: 'daily_quota_exceeded' }],
+    ['{"code":"unknown","retryAfterSeconds":30}', { retryAfterSeconds: 30 }],
+    ['{"code":42,"retryAfterSeconds":30}', { retryAfterSeconds: 30 }],
+    ['{"code":["rate_limited"]}', {}],
+    ['{"code":"rate_limited","retryAfterSeconds":"30"}', { code: 'rate_limited' }],
+    ['{"code":"rate_limited","retryAfterSeconds":-1}', { code: 'rate_limited' }],
+    ['{"code":"rate_limited","retryAfterSeconds":true}', { code: 'rate_limited' }],
+    ['{"code":"rate_limited","retryAfterSeconds":1e400}', { code: 'rate_limited' }],
+  ])('readRateLimitDetails(%j) → %j', (input, expected) => {
+    expect(readRateLimitDetails(input)).toEqual(expected);
+  });
+
+  it.each<[string, number, number | undefined]>([
+    ['rate_limited', 1, 1],
+    ['rate_limited', 60, 60],
+    ['rate_limited', 3_600, 3_600],
+    ['rate_limited', 3_601, undefined],
+    ['rate_limited', 86_400, undefined],
+    ['daily_quota_exceeded', 1, 1],
+    ['daily_quota_exceeded', 60, 60],
+    ['daily_quota_exceeded', 3_600, 3_600],
+    ['daily_quota_exceeded', 3_601, 3_601],
+    ['daily_quota_exceeded', 86_400, 86_400],
+    ['daily_quota_exceeded', 86_401, undefined],
+    ['none', 3_601, undefined],
+    ['none', 86_400, undefined],
+  ])('boundary: code %s, retryAfterSeconds %i → %j', (code, seconds, expected) => {
+    const body = JSON.stringify({
+      ...(code !== 'none' && { code }),
+      retryAfterSeconds: seconds,
+    });
+    expect(readRateLimitDetails(body).retryAfterSeconds).toBe(expected);
   });
 
   it('maps server-sent stream errors to their user-facing text', () => {
@@ -142,6 +245,28 @@ describe('describeChatError', () => {
     expect(describeChatError(new Error(leaky))).not.toContain('SECRET');
     expect(describeChatError(httpError(500, leaky))).not.toContain('SECRET');
     expect(isRejectedRequest(httpError(500))).toBe(false);
+  });
+});
+
+describe('formatWaitDuration', () => {
+  it.each([
+    [1, '1 second'],
+    [59, '59 seconds'],
+    [60, '1 minute'],
+    [61, '2 minutes'], // rounded up, never understated
+    [119, '2 minutes'],
+    [3_540, '59 minutes'],
+    [3_541, '1 hour'],
+    [3_600, '1 hour'],
+    [3_601, '1 hour and 1 minute'],
+    [7_260, '2 hours and 1 minute'],
+    [22_800, '6 hours and 20 minutes'],
+    [22_741, '6 hours and 20 minutes'],
+    [86_340, '23 hours and 59 minutes'],
+    [86_341, '24 hours'],
+    [86_400, '24 hours'],
+  ])('%i s → %s', (seconds, expected) => {
+    expect(formatWaitDuration(seconds)).toBe(expected);
   });
 });
 
