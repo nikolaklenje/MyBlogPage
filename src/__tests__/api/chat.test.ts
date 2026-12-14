@@ -12,6 +12,8 @@ import type { TestApiServer } from '@/__tests__/helpers/apiServer';
 import handler, { CHAT_STREAM_ERROR_MESSAGE } from '@/pages/api/chat';
 import { CHAT_TIMEOUT_MESSAGE } from '@/library/ai/chatContract';
 import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
+import { reserveChatQuota } from '@/library/rateLimit/chatQuota';
+import type { QuotaDecision } from '@/library/rateLimit/chatQuota';
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   ModelConfigurationError,
@@ -26,6 +28,21 @@ const testTimeout = vi.hoisted(() => ({ totalMs: 0, firstChunkMs: 0, chunkMs: 0 
 // Rate limiting has its own tests (rateLimit.route.test.ts); here every request is allowed.
 vi.mock('@/library/rateLimit/chatRateLimit', () => ({
   checkChatRateLimit: async () => ({ outcome: 'allowed', durationMs: 0 }),
+}));
+
+// Tier quotas have their own tests (quota.route.test.ts); here every request is reserved
+// unless a test sets another decision.
+const RESERVED: QuotaDecision = {
+  outcome: 'reserved',
+  tier: 'anonymous',
+  dailyUsed: 1,
+  dailyLimit: 5,
+  clockSkewMs: 0,
+  durationMs: 0,
+};
+const quota = vi.hoisted(() => ({ decision: undefined as QuotaDecision | undefined }));
+vi.mock('@/library/rateLimit/chatQuota', () => ({
+  reserveChatQuota: vi.fn(async () => quota.decision ?? RESERVED),
 }));
 
 vi.mock('@/library/ai/model', async (importOriginal) => {
@@ -72,6 +89,7 @@ let server: TestApiServer;
 beforeEach(async () => {
   vi.stubEnv('NODE_ENV', 'development');
   Object.assign(testTimeout, PRODUCTION_TIMEOUT);
+  quota.decision = undefined;
   server = await startApiServer(handler);
   baseUrl = server.baseUrl;
 });
@@ -571,5 +589,91 @@ describe('/api/chat browser-facing stream', () => {
       'finish-step',
       'finish',
     ]);
+  });
+});
+
+describe('/api/chat quota decisions', () => {
+  const quiet = () =>
+    (['info', 'error'] as const).forEach((level) =>
+      vi.spyOn(console, level).mockImplementation(() => {}),
+    );
+
+  it('reserves exactly once, after the model is resolved, for the anonymous IP subject', async () => {
+    quiet();
+    vi.mocked(getChatModel).mockReturnValue(mockModel(textParts(['Hi'])));
+
+    expect((await postChat({ messages: [userMessage('Hi')] })).status).toBe(200);
+    expect(reserveChatQuota).toHaveBeenCalledTimes(1);
+    expect(reserveChatQuota).toHaveBeenCalledWith({ tier: 'anonymous', ipSubject: '127.0.0.1' });
+    expect(vi.mocked(getChatModel).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(reserveChatQuota).mock.invocationCallOrder[0],
+    );
+  });
+
+  it.each<[string, QuotaDecision, string, number]>([
+    [
+      'minute',
+      {
+        outcome: 'limited',
+        tier: 'anonymous',
+        limit: 'minute',
+        retryAfterSeconds: 17,
+        clockSkewMs: 0,
+        durationMs: 1,
+      },
+      'rate_limited',
+      17,
+    ],
+    [
+      'daily',
+      {
+        outcome: 'limited',
+        tier: 'authenticated',
+        limit: 'daily',
+        retryAfterSeconds: 86_400,
+        clockSkewMs: 0,
+        durationMs: 1,
+      },
+      'daily_quota_exceeded',
+      86_400,
+    ],
+  ])('maps a %s limit to 429 with its code and Retry-After', async (_l, decision, code, secs) => {
+    quiet();
+    quota.decision = decision;
+
+    const res = await postChat({ messages: [userMessage('Hi')] });
+
+    expect(res.status).toBe(429);
+    expect(res.headers.get('retry-after')).toBe(String(secs));
+    expect(await res.json()).toEqual({
+      error: code === 'rate_limited' ? 'Too many requests' : 'Daily message limit reached',
+      code,
+      retryAfterSeconds: secs,
+    });
+  });
+
+  it.each<[QuotaDecision['tier'], string, number, string]>([
+    ['anonymous', 'configuration', 500, 'Server configuration error'],
+    ['authenticated', 'configuration', 500, 'Server configuration error'],
+    ['anonymous', 'timeout', 503, 'Service unavailable'],
+    ['anonymous', 'invalid-subject', 503, 'Service unavailable'],
+    ['anonymous', 'duplicate-reservation', 503, 'Service unavailable'],
+  ])('maps a %s %s failure to %i', async (tier, errorKind, status, error) => {
+    quiet();
+    const model = mockModel(textParts(['Hi']));
+    vi.mocked(getChatModel).mockReturnValue(model);
+    quota.decision = {
+      outcome: 'unavailable',
+      tier,
+      errorKind: errorKind as Extract<QuotaDecision, { outcome: 'unavailable' }>['errorKind'],
+      durationMs: 1,
+    };
+
+    const res = await postChat({ messages: [userMessage('Hi')] });
+
+    expect(res.status).toBe(status);
+    expect(await res.json()).toEqual({ error });
+    expect(res.headers.get('retry-after')).toBeNull();
+    expect(model.doStreamCalls).toHaveLength(0);
   });
 });

@@ -26,9 +26,27 @@ export const CHAT_STREAM_ERROR_MESSAGE = 'The assistant could not complete the r
 export const CHAT_TIMEOUT_MESSAGE = 'The assistant took too long to respond.';
 
 /**
- * JSON body of every non-streaming error response. `retryAfterSeconds` accompanies 429 (it
- * mirrors the `Retry-After` header, which the AI SDK's chat transport does not expose). It is
- * an ESTIMATE — the end of the limiter's current fixed window — not a guarantee: the sliding
- * window's weighting can still reject a request sent at that time.
+ * Machine-readable reason for a 429 (present on every 429, absent otherwise):
+ * - `rate_limited`: too many requests in a short window — the outer per-IP limiter or the
+ *   visitor's per-minute tier limit.
+ * - `daily_quota_exceeded`: the visitor's daily message quota is used up (resets 00:00 UTC).
+ * The browser must treat the body as untrusted and accept only these values.
  */
-export type ChatErrorResponse = { error: string; retryAfterSeconds?: number };
+export const CHAT_ERROR_CODES = ['rate_limited', 'daily_quota_exceeded'] as const;
+export type ChatErrorCode = (typeof CHAT_ERROR_CODES)[number];
+
+/**
+ * JSON body of every non-streaming error response. On 429, `code` and `retryAfterSeconds`
+ * are always present; `retryAfterSeconds` mirrors the `Retry-After` header (which the AI
+ * SDK's chat transport does not expose). Its precision depends on which limit rejected:
+ * - Per-IP limiter (`rate_limited`): an ESTIMATE — the end of the limiter's current fixed
+ *   window. Its sliding-window weighting can still reject a request sent at that time.
+ * - Per-visitor quota (`rate_limited` or `daily_quota_exceeded`): exact on the Redis clock —
+ *   when the oldest admitted request leaves the rolling minute, or 00:00 UTC. A retry at that
+ *   time can still be rejected by the other limit or lose to a concurrent request.
+ */
+export type ChatErrorResponse = {
+  error: string;
+  code?: ChatErrorCode;
+  retryAfterSeconds?: number;
+};

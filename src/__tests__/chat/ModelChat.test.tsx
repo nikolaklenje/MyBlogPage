@@ -31,6 +31,17 @@ const rateLimit = vi.hoisted(() => ({
 vi.mock('@/library/rateLimit/chatRateLimit', () => ({
   checkChatRateLimit: async () => rateLimit.decision,
 }));
+// Tier quotas have their own tests (quota.route.test.ts); here every request is reserved.
+vi.mock('@/library/rateLimit/chatQuota', () => ({
+  reserveChatQuota: async () => ({
+    outcome: 'reserved',
+    tier: 'anonymous',
+    dailyUsed: 1,
+    dailyLimit: 5,
+    clockSkewMs: 0,
+    durationMs: 0,
+  }),
+}));
 const ALLOWED: RateLimitDecision = { outcome: 'allowed', durationMs: 0 };
 const LIMITED: RateLimitDecision = {
   outcome: 'limited',
