@@ -269,8 +269,16 @@ type Sample = {
   providerStartedAt?: number;
 };
 
-/** Sends one request, reads the whole response, and attributes the network calls made meanwhile. */
-async function send({ ip, token }: { ip: string; token?: string }): Promise<Sample> {
+/**
+ * Sends one request and reads the whole response. For SEQUENTIAL requests it also attributes
+ * the network calls and the provider start made meanwhile (by array offset). With overlapping
+ * requests that attribution would be wrong, so `concurrent: true` leaves `calls` empty and
+ * `providerStartedAt` unset; concurrent tests use aggregate counts only.
+ */
+async function send(
+  { ip, token }: { ip: string; token?: string },
+  { concurrent = false }: { concurrent?: boolean } = {},
+): Promise<Sample> {
   const callsBefore = net.calls.length;
   const providersBefore = providerStarts.length;
   const startedAt = performance.now();
@@ -303,8 +311,8 @@ async function send({ ip, token }: { ip: string; token?: string }): Promise<Samp
     totalMs: performance.now() - startedAt,
     headersMs,
     firstTextMs,
-    calls: net.calls.slice(callsBefore).filter((c) => c.phase === 'request'),
-    providerStartedAt: providerStarts[providersBefore],
+    calls: concurrent ? [] : net.calls.slice(callsBefore).filter((c) => c.phase === 'request'),
+    providerStartedAt: concurrent ? undefined : providerStarts[providersBefore],
   };
 }
 
@@ -320,7 +328,7 @@ const upstashCalls = (s: Sample, kind?: Kind) =>
 // --- Measurements -----------------------------------------------------------------------------
 
 type Category =
-  | 'first request in process (anonymous)'
+  | 'first measured chat request (anonymous)'
   | 'anonymous admitted'
   | 'authenticated admitted (simulated identity)'
   | 'minute-limited (anonymous + authenticated)'
@@ -403,30 +411,56 @@ beforeEach(() => {
 });
 
 afterAll(async () => {
-  vi.restoreAllMocks(); // the last test's console spies would otherwise swallow the report
-  await server?.close();
-  report();
-  // Exact cleanup of the keys this suite sent; never a pattern, SCAN or FLUSH.
-  const redis = getRedisClient();
+  let remaining = Number.NaN;
   const keys = [...net.keys];
-  let remaining = 0;
-  await setup(async () => {
-    for (let i = 0; i < keys.length; i += 50) await redis.del(...keys.slice(i, i + 50));
-    for (let i = 0; i < keys.length; i += 50)
-      remaining += await redis.exists(...keys.slice(i, i + 50));
-  });
-  console.info('[chat route live] cleanup', {
-    keysRecorded: keys.length,
-    remainingAfterDelete: remaining,
-    isolationViolations: net.violations,
-    setupCommands: net.calls.filter((c) => c.phase === 'setup').length,
-  });
-  vi.unstubAllGlobals();
-  expect(remaining).toBe(0);
-  expect(net.violations).toBe(0);
+  try {
+    vi.restoreAllMocks(); // the last test's console spies would otherwise swallow the report
+    await server?.close();
+    report();
+    // Exact cleanup of the keys this suite sent; never a pattern, SCAN or FLUSH.
+    const redis = getRedisClient();
+    await setup(async () => {
+      for (let i = 0; i < keys.length; i += 50) await redis.del(...keys.slice(i, i + 50));
+      remaining = 0;
+      for (let i = 0; i < keys.length; i += 50)
+        remaining += await redis.exists(...keys.slice(i, i + 50));
+    });
+    console.info('[chat route live] cleanup', {
+      keysRecorded: keys.length,
+      remainingAfterDelete: remaining,
+      isolationViolations: net.violations,
+      setupCommands: net.calls.filter((c) => c.phase === 'setup').length,
+    });
+  } finally {
+    vi.unstubAllGlobals(); // network instrumentation is removed even if cleanup failed
+  }
+  expect(remaining, 'test keys remain after cleanup').toBe(0);
+  expect(net.violations, 'isolation violations').toBe(0);
 });
 
 // --- Tests ------------------------------------------------------------------------------------
+
+const DAY_MS = 86_400_000;
+
+/**
+ * The Retry-After values (s) a daily-limited reply may carry when Redis evaluated the request
+ * at some instant in [beforeMs, afterMs] (Redis TIME read just before and after the request).
+ * The script answers ceil((next 00:00 UTC − now) / 1000). Same day → one interval; across a
+ * midnight → one interval per side (≈ 1 s just before it, ≈ 86,400 s just after).
+ */
+function dailyRetryRanges(beforeMs: number, afterMs: number): [number, number][] {
+  if (afterMs < beforeMs || afterMs - beforeMs >= DAY_MS) throw new Error('invalid interval');
+  const secondsAt = (t: number) => Math.ceil(((utcDay(t) + 1) * DAY_MS - t) / 1000);
+  if (utcDay(beforeMs) === utcDay(afterMs)) return [[secondsAt(afterMs), secondsAt(beforeMs)]];
+  const midnight = (utcDay(beforeMs) + 1) * DAY_MS;
+  return [
+    [secondsAt(midnight - 1), secondsAt(beforeMs)],
+    [secondsAt(afterMs), secondsAt(midnight)],
+  ];
+}
+
+const inRanges = (value: number, ranges: [number, number][]) =>
+  ranges.some(([low, high]) => value >= low && value <= high);
 
 /** Redis's clock (ms) — the authority for the quota's UTC day. */
 async function redisNowMs(): Promise<number> {
@@ -470,12 +504,61 @@ function expectRejectedBeforeProvider(sample: Sample) {
   expect(sample.providerStartedAt).toBeUndefined();
 }
 
+describe('midnight bounds used by the live assertions (deterministic, no network)', () => {
+  const MIDNIGHT = 20_000 * DAY_MS;
+
+  it('same UTC day: a single interval from the Redis times around the request', () => {
+    const noon = MIDNIGHT + DAY_MS / 2;
+    expect(dailyRetryRanges(noon, noon + 40)).toEqual([[43_200, 43_200]]);
+    expect(dailyRetryRanges(noon, noon + 2_500)).toEqual([[43_198, 43_200]]);
+    expect(dailyRetryRanges(MIDNIGHT, MIDNIGHT + 30)).toEqual([[86_400, 86_400]]);
+    expect(dailyRetryRanges(MIDNIGHT - 1_000, MIDNIGHT - 1)).toEqual([[1, 1]]);
+  });
+
+  it('across 00:00 UTC: either side of midnight is accepted, nothing in between', () => {
+    const ranges = dailyRetryRanges(MIDNIGHT - 30, MIDNIGHT + 20);
+    expect(ranges).toEqual([
+      [1, 1],
+      [86_400, 86_400],
+    ]);
+    expect(inRanges(1, ranges)).toBe(true);
+    expect(inRanges(86_400, ranges)).toBe(true);
+    for (const wrong of [0, 2, 43_200, 86_399, 86_401]) expect(inRanges(wrong, ranges)).toBe(false);
+
+    const wider = dailyRetryRanges(MIDNIGHT - 2_500, MIDNIGHT + 1_500);
+    expect(wider).toEqual([
+      [1, 3],
+      [86_399, 86_400],
+    ]);
+  });
+
+  it('the old fixed tolerance would have failed a correct reply across midnight', () => {
+    const seededAt = MIDNIGHT - 2_000; // the pre-fix test computed its expectation from this
+    const untilMidnight = Math.ceil((MIDNIGHT - seededAt) / 1000); // 2
+    const replyAfterMidnight = 86_400; // correct: Redis evaluated just after 00:00
+    expect(Math.abs(replyAfterMidnight - untilMidnight) <= 5).toBe(false);
+    expect(inRanges(replyAfterMidnight, dailyRetryRanges(seededAt, MIDNIGHT + 100))).toBe(true);
+  });
+
+  it('rejects an interval it cannot reason about', () => {
+    expect(() => dailyRetryRanges(MIDNIGHT, MIDNIGHT - 1)).toThrow();
+    expect(() => dailyRetryRanges(MIDNIGHT, MIDNIGHT + DAY_MS)).toThrow();
+  });
+});
+
 describe('/api/chat live: isolation', () => {
   it('pins every key to the test namespace and refuses anything else before sending it', async () => {
+    // Boolean checks with fixed messages: a failure must never print keys or secrets.
     expect(getKeyNamespace()).toBe(TEST_NAMESPACE);
-    expect(keyBase(anonSubject(randomIp()))).toMatch(/^nicode:test:quota:chat:anon:/);
-    expect(process.env.RATE_LIMIT_IP_HMAC_SECRET).toBe(TEMP_SECRET.toString('base64'));
-    expect(process.env.RATE_LIMIT_IP_HMAC_SECRET).not.toBe(CONFIGURED_SECRET);
+    expect(
+      keyBase(anonSubject(randomIp())).startsWith('nicode:test:quota:chat:anon:'),
+      'quota keys are in the test namespace',
+    ).toBe(true);
+    const activeSecret = process.env.RATE_LIMIT_IP_HMAC_SECRET;
+    expect(activeSecret === TEMP_SECRET.toString('base64'), 'the temporary secret is active').toBe(
+      true,
+    );
+    expect(activeSecret === CONFIGURED_SECRET, 'the configured secret is not used').toBe(false);
 
     const callsBefore = net.calls.length;
     await expect(
@@ -490,19 +573,30 @@ describe('/api/chat live: admitted requests', () => {
   it('streams for anonymous visitors: limiter, then one reservation, then the provider', async () => {
     for (let i = 0; i < 7; i++) {
       const ip = randomIp();
+      const base = keyBase(anonSubject(ip));
       const before = await redisNowMs();
       const sample = await send({ ip });
+      // Read the counters BEFORE the closing TIME: if before and after share a UTC day, the
+      // reads happened on that day too, so the day key cannot have expired at midnight.
+      const [count, minuteEntries] = await setup(() =>
+        Promise.all([
+          getRedisClient().get<number>(dayKey(base, utcDay(before))),
+          getRedisClient().zcard(minuteKey(base)),
+        ]),
+      );
       const after = await redisNowMs();
       expectAdmitted(sample);
-      record(i === 0 ? 'first request in process (anonymous)' : 'anonymous admitted', sample);
-      // Exactly one reservation, on Redis's day (both days if a real midnight fell in between).
-      const days = [...new Set([utcDay(before), utcDay(after)])];
-      const counts = await setup(() =>
-        Promise.all(
-          days.map((day) => getRedisClient().get<number>(dayKey(keyBase(anonSubject(ip)), day))),
-        ),
-      );
-      expect(counts.reduce<number>((total, c) => total + Number(c ?? 0), 0)).toBe(1);
+      record(i === 0 ? 'first measured chat request (anonymous)' : 'anonymous admitted', sample);
+      expect(minuteEntries).toBe(1); // exactly one admitted reservation (midnight-independent)
+      if (utcDay(before) === utcDay(after)) {
+        expect(Number(count)).toBe(1); // exactly one reservation on Redis's day
+      } else {
+        // Rollover: a reservation just before 00:00 sat on a key that expired at midnight
+        // (EXAT), and one just after lives on the new day's key. Only the bound holds.
+        const next = await setup(() => getRedisClient().get<number>(dayKey(base, utcDay(after))));
+        expect(Number(count ?? 0) + Number(next ?? 0)).toBeLessThanOrEqual(1);
+        console.warn('[chat route live] UTC midnight passed during an admission check');
+      }
     }
     expect(shared.realVerifications).toBeGreaterThanOrEqual(7); // real path: no credentials
   });
@@ -572,32 +666,38 @@ describe('/api/chat live: limits', () => {
     'returns daily_quota_exceeded once the %s quota is used, writing nothing',
     async (_label, make, limit) => {
       const { subject, ip, token } = make();
-      // Seed Redis's current day and the next one (a real midnight during the test then still
-      // finds an exhausted counter). Short TTLs; both keys are recorded for cleanup.
-      const now = await redisNowMs();
-      const days = [utcDay(now), utcDay(now) + 1].map((day) => dayKey(keyBase(subject), day));
+      // Seed Redis's current day and the next one, so a real midnight during the test still
+      // finds an exhausted counter. A plain 300 s TTL (not EXAT): seeded keys survive 00:00.
+      const seededAt = await redisNowMs();
+      const days = [utcDay(seededAt), utcDay(seededAt) + 1].map((day) =>
+        dayKey(keyBase(subject), day),
+      );
       await setup(async () => {
         for (const key of days) await getRedisClient().set(key, limit, { px: 300_000 });
       });
 
       for (let i = 0; i < 3; i++) {
+        const before = await redisNowMs();
         const sample = await send({ ip, token });
+        const after = await redisNowMs();
         const retry = expect429(sample, 'daily_quota_exceeded');
-        const untilMidnight = Math.ceil(((utcDay(now) + 1) * 86_400_000 - now) / 1000);
-        expect(retry).toBeGreaterThan(0);
-        expect(retry).toBeLessThanOrEqual(86_400);
-        expect(Math.abs(retry - untilMidnight)).toBeLessThanOrEqual(5); // Redis's midnight
+        // Exact window from Redis's own clock around this request; a midnight is explicit.
+        expect(inRanges(retry, dailyRetryRanges(before, after))).toBe(true);
+        if (utcDay(before) !== utcDay(after)) {
+          console.warn('[chat route live] UTC midnight passed during a daily-limit check');
+        }
         expectRejectedBeforeProvider(sample);
         record('daily-limited (seeded)', sample);
       }
-      const [counter, minuteEntries] = await setup(() =>
+      const [today, tomorrow, minuteEntries] = await setup(() =>
         Promise.all([
           getRedisClient().get<number>(days[0]),
+          getRedisClient().get<number>(days[1]),
           getRedisClient().zcard(minuteKey(keyBase(subject))),
         ]),
       );
-      expect(Number(counter)).toBe(limit); // rejections consumed nothing
-      expect(minuteEntries).toBe(0);
+      expect([Number(today), Number(tomorrow)]).toEqual([limit, limit]); // nothing consumed
+      expect(minuteEntries).toBe(0); // nothing admitted
     },
   );
 
@@ -634,7 +734,9 @@ describe('/api/chat live: concurrency', () => {
     const callsBefore = net.calls.length;
     const providersBefore = providerStarts.length;
     const results = await Promise.all(
-      Array.from({ length: parallel }, () => send({ ip, token: user?.token })),
+      Array.from({ length: parallel }, () =>
+        send({ ip, token: user?.token }, { concurrent: true }),
+      ),
     );
     const wallMs = performance.now() - startedAt;
 
@@ -646,6 +748,7 @@ describe('/api/chat live: concurrency', () => {
       Promise.all([getRedisClient().zcard(minuteKey(keyBase(subject)))]),
     );
     expect(minuteEntries).toBe(limit);
+    // Aggregate only: per-request attribution is not reliable for overlapping requests.
     const http = net.calls
       .slice(callsBefore)
       .filter((c) => c.phase === 'request' && c.service === 'upstash');
@@ -676,21 +779,36 @@ describe('/api/chat live: real Supabase Auth', () => {
 });
 
 describe('/api/chat live: privacy', () => {
-  it('logged nothing identifying: no IPs, user IDs, tokens, pseudonyms or keys', () => {
+  it('logged nothing identifying: no IPs, user IDs, tokens, pseudonyms, keys or secrets', () => {
+    // Every check compares booleans and reports only fixed labels, so a failure can never
+    // print a credential, an identifier or the captured logs.
     const output = logLines.join('\n');
-    expect(logLines.length).toBeGreaterThan(0);
+    const checks: [label: string, value: string][] = [];
+    let n = 0;
     for (const value of sensitive) {
-      expect(output).not.toContain(value);
-      if (/^[0-9a-f-]{36}$/.test(value)) {
-        expect(output).not.toContain(pseudonymizeUserId(value, TEMP_SECRET) ?? 'invalid');
+      n++;
+      if (value.startsWith('2001:db8:')) {
+        const subject = toRateLimitSubject(value) ?? 'invalid';
+        checks.push([`IP #${n}`, value], [`/64 subject #${n}`, subject]);
+        checks.push([`IP pseudonym #${n}`, pseudonymizeSubject(subject, TEMP_SECRET)]);
+      } else if (/^[0-9a-f-]{36}$/.test(value)) {
+        checks.push([`user ID #${n}`, value]);
+        checks.push([`user pseudonym #${n}`, pseudonymizeUserId(value, TEMP_SECRET) ?? 'invalid']);
+      } else {
+        checks.push([`token #${n}`, value]);
       }
     }
-    for (const ip of [...sensitive].filter((v) => v.startsWith('2001:db8:'))) {
-      expect(output).not.toContain(pseudonymizeSubject(toRateLimitSubject(ip) ?? '', TEMP_SECRET));
-      expect(output).not.toContain(toRateLimitSubject(ip) ?? 'invalid');
-    }
-    expect(output).not.toContain(`${TEST_NAMESPACE}:`);
-    expect(output).not.toContain(TEMP_SECRET.toString('base64'));
-    expect(output).not.toContain(process.env.UPSTASH_REDIS_REST_TOKEN ?? 'missing-token');
+    checks.push(
+      ['test key prefix', `${TEST_NAMESPACE}:`],
+      ['temporary HMAC secret', TEMP_SECRET.toString('base64')],
+      ['configured HMAC secret', CONFIGURED_SECRET ?? 'unset-secret-placeholder'],
+      ['Upstash token', process.env.UPSTASH_REDIS_REST_TOKEN ?? 'unset-token-placeholder'],
+      ['Upstash URL', process.env.UPSTASH_REDIS_REST_URL ?? 'unset-url-placeholder'],
+    );
+    const leaked = checks.filter(([, value]) => output.includes(value)).map(([label]) => label);
+
+    expect(logLines.length > 0, 'route logs were captured').toBe(true);
+    expect(checks.length > 50, 'sensitive values were collected').toBe(true);
+    expect(leaked, 'sensitive values found in route logs (labels only)').toEqual([]);
   });
 });

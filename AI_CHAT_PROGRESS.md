@@ -8,8 +8,78 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
 - **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**.
-- **Done (pending review):** Task 3.3.4, live end-to-end quota verification and measurement (Session 18, branch `feature/ai-chat-quota-live-verification`, local and uncommitted).
+- **In review:** Task 3.3.4, live end-to-end quota verification and measurement (Session 18, **PR #69**). The review found the architecture, isolation, verification and measurement approach sound. Its follow-ups are addressed in Session 19 (local, uncommitted), and the PR waits to be merged.
 - **Next (proposed, pending review):** token-based context budgets and tier-specific output limits. `/api/chat` stays **development only**.
+
+---
+
+## 2026-12-14 — Session 19 (Task 3.3.4: PR #69 review follow-ups)
+
+The PR #69 review found the architecture, Redis isolation, quota verification and measurement approach sound, and asked for five focused fixes. Only `src/__tests__/live/chatRoute.live.test.ts` and this log changed. No production code, policy or dependency changed.
+
+### 1. The daily test no longer misjudges UTC midnight
+
+- **Before:** the expected Retry-After came from the seeding timestamp with a fixed ±5 s tolerance. A correct reply after a real midnight (≈ 86,400 s) would have failed against an expectation of ≈ 2 s.
+- **Now:** Redis `TIME` is read just before and just after **each** measured request (tagged `setup`, so excluded from metrics). The reply must lie in `dailyRetryRanges(before, after)`:
+  - **Same UTC day:** one exact interval, `[ceil((M − after)/1000), ceil((M − before)/1000)]`, where M is the next 00:00 UTC.
+  - **Across a midnight:** one interval per side (≈ 1 s before it, ≈ 86,400 s after it), with nothing in between. The crossing is logged.
+- Both seeded counters (today and tomorrow, 300 s TTL, so they survive 00:00) must still equal the limit, and the minute log must be empty.
+
+### 2. The admission count handles a midnight rollover
+
+- The counter and the minute log are read **between** two Redis `TIME` reads.
+- **Same day:** the daily count is exactly 1.
+- **Rollover:** the old day's key may already have expired at 00:00 (`EXAT`), so only `old + new ≤ 1` is asserted and the event is logged. This follows `chatQuota.live.test.ts`.
+- **Always:** the minute log `ZCARD` is exactly 1 (it doesn't depend on midnight).
+- The route path still uses Redis's own clock; nothing is simulated.
+
+### 3. Terminology
+
+The row is now **"first measured chat request (anonymous)"**. Redis setup calls (TIME) precede it, so it does not measure connection, DNS or TLS establishment. Session 18's wording is corrected above. Simulated authenticated identity and genuine Supabase verification are still reported separately.
+
+### 4. No credential exposure on failure
+
+- **Privacy test:** every sensitive value (IPs, `/64` subjects, IP and user pseudonyms, user IDs, tokens, the test key prefix, both HMAC secrets, the Upstash token and URL) gets a fixed label. The assertion compares only the list of leaked **labels**, so a failure prints `user ID #3`, never the value or the captured logs.
+- **Isolation test:** key-prefix and secret checks are now booleans with fixed messages.
+- **`afterAll`:** `vi.unstubAllGlobals()` now runs in `finally`, so the network instrumentation is removed even if cleanup or reporting throws. The final assertions use fixed messages.
+
+### 5. Concurrent measurements are aggregate only
+
+`send()` attributes network calls and the provider start by array offset, which is only valid for **sequential** requests. Concurrent requests now pass `{ concurrent: true }`, which leaves per-request calls empty and the provider start unset. The batch table reports only aggregate Upstash HTTP counts, EVAL fallbacks, provider calls (= the limit) and client-measured totals. Per-request network attribution under concurrency is a documented non-goal.
+
+### Deterministic boundary coverage (no network, no waiting for midnight)
+
+There are 4 new tests of `dailyRetryRanges` in the same file:
+
+- same-day intervals, including exactly 00:00 and 1 ms before it
+- a crossing of midnight that accepts 1 s and 86,400 s but rejects 0, 2, 43,200, 86,399 and 86,401
+- a wider crossing
+- a reproduction showing that the old ±5 s rule would reject a correct post-midnight reply
+- invalid intervals.
+
+### Results
+
+| Check                          | Result                                                                                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `chatRoute.live.test.ts` alone | **16/16**, 3 consecutive runs, plus the full live run; 162 keys recorded, **0 remaining**, **0 isolation violations** each time |
+| `yarn test:live`               | **50 passed, 1 skipped** (34 + 16; the skip is the existing Auth test-account case)                                             |
+| `yarn test`                    | **464/464**                                                                                                                     |
+| `yarn tsc --noEmit`            | Passed                                                                                                                          |
+| `prettier --check .`           | Only the pre-existing, untouched `scripts/jobscout/seen.json`                                                                   |
+
+**Corrected and current measurements:**
+
+- **First measured chat request:** run medians 81 / 70 / 67 / 66 ms total (the 3 standalone runs plus the full live run).
+- **Full category table, captured for the full live run only** (medians, n as in Session 18):
+  - anonymous admitted 55 ms (IP limiter 22, quota 21)
+  - authenticated admitted (simulated) 56 ms
+  - minute-limited 46 ms, daily-limited 45 ms
+  - IP-limited by Redis 24 ms, block cache 1 ms
+  - forged token → 401 with real Supabase 68 ms (Supabase 47 ms).
+- **Concurrent batches** (aggregate only): anonymous ×6 in 52–61 ms wall time, authenticated ×8 in 56–77 ms, across 4 runs.
+- All within the Session 18 ranges. Upstash HTTP per request, EVAL fallbacks (0) and the billable-command **estimates** are unchanged.
+
+**Remaining limitations** are unchanged from Session 18: a local adapter rather than Vercel, no genuine-session measurement without a Supabase test account, and small samples.
 
 ---
 
@@ -17,7 +87,7 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 ### Scope
 
-Testing and measurement only. No production code changed: the route, its development-only guard, the limiter, the quota store, Lua, the policy, authentication and the frontend are untouched. No new dependencies. New file: `src/__tests__/live/chatRoute.live.test.ts` (12 tests, part of `yarn test:live`).
+Testing and measurement only. No production code changed: the route, its development-only guard, the limiter, the quota store, Lua, the policy, authentication and the frontend are untouched. No new dependencies. New file: `src/__tests__/live/chatRoute.live.test.ts` (12 tests, part of `yarn test:live`; 16 after the Session 19 review fixes).
 
 ### Test architecture
 
@@ -76,20 +146,20 @@ The suite runs the real `/api/chat` handler on the local `node:http` adapter (`h
 
 Local machine → Upstash us-east-1 and Supabase; local HTTP server, mock model with no artificial delay. The values below are **medians across 4 runs**; each cell gives the spread of the run medians, and within a run n per category is 1–7. **p95 isn't reported:** with n ≤ 7 per run it would just be the maximum.
 
-| Category (n per run)                    | Total HTTP ms | First text ms | IP limiter ms | Quota ms | Supabase ms | Upstash HTTP / request |
-| --------------------------------------- | ------------- | ------------- | ------------- | -------- | ----------- | ---------------------- |
-| First request in process, anonymous (1) | 66–145        | 60–139        | 17–99         | 15–19    | —           | 2                      |
-| Anonymous admitted (6)                  | 46–54         | 43–51         | 16–21         | 20–22    | —           | 2                      |
-| Authenticated admitted, simulated (6)   | 51–58         | 48–56         | 20–23         | 20–23    | —           | 2                      |
-| Minute-limited (5)                      | 42–46         | —             | 18–21         | 21       | —           | 2                      |
-| Daily-limited, seeded (6)               | 43–45         | —             | 19–20         | 19–21    | —           | 2                      |
-| IP-limited by Redis (1)                 | 22–28         | —             | 19–25         | —        | —           | 1                      |
-| IP-limited from block cache (3)         | 0.4–1.3       | —             | —             | —        | —           | **0**                  |
-| Forged token → 401, real Supabase (3)   | 76–178        | —             | 18–21         | —        | 54–154      | 1                      |
-| Concurrent anonymous ×6 (wall)          | 61–65         |               |               |          |             | 12 total               |
-| Concurrent authenticated ×8 (wall)      | 58–87         |               |               |          |             | 16 total               |
+| Category (n per run)                       | Total HTTP ms | First text ms | IP limiter ms | Quota ms | Supabase ms | Upstash HTTP / request |
+| ------------------------------------------ | ------------- | ------------- | ------------- | -------- | ----------- | ---------------------- |
+| First measured chat request, anonymous (1) | 66–145        | 60–139        | 17–99         | 15–19    | —           | 2                      |
+| Anonymous admitted (6)                     | 46–54         | 43–51         | 16–21         | 20–22    | —           | 2                      |
+| Authenticated admitted, simulated (6)      | 51–58         | 48–56         | 20–23         | 20–23    | —           | 2                      |
+| Minute-limited (5)                         | 42–46         | —             | 18–21         | 21       | —           | 2                      |
+| Daily-limited, seeded (6)                  | 43–45         | —             | 19–20         | 19–21    | —           | 2                      |
+| IP-limited by Redis (1)                    | 22–28         | —             | 19–25         | —        | —           | 1                      |
+| IP-limited from block cache (3)            | 0.4–1.3       | —             | —             | —        | —           | **0**                  |
+| Forged token → 401, real Supabase (3)      | 76–178        | —             | 18–21         | —        | 54–154      | 1                      |
+| Concurrent anonymous ×6 (wall)             | 61–65         |               |               |          |             | 12 total               |
+| Concurrent authenticated ×8 (wall)         | 58–87         |               |               |          |             | 16 total               |
 
-- **First vs. warm:** the first request in the process opens the Upstash connection. Its IP-limiter call took 99 ms in one run and about 17–19 ms in the others (the connection or DNS was probably already warm in the OS). A genuinely cold DNS/TLS start can't be guaranteed here, so it isn't claimed.
+- ~~**First vs. warm:** the first request in the process opens the Upstash connection…~~ **Corrected in Session 19:** this row is the _first measured chat request_. Redis setup calls (TIME) run before it, so it does **not** capture connection establishment, DNS or TLS. Its 99 ms IP-limiter outlier in one run is unexplained network variance.
 - **Overhead of admission:** two sequential Upstash round trips of about 20 ms each, so **≈ 40 ms** of the ≈ 50 ms admitted total, before the provider starts. Signed-in users will add a real Supabase `getUser` (≈ 35–230 ms observed for the forged-token rejections, which are network bound and highly variable).
 - **Concurrency:** parallel requests complete in about one request's time: the round trips overlap, and the script's atomicity gives exact counts without serializing the client.
 
@@ -1352,7 +1422,7 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Session 18 (Task 3.3.4, live end-to-end quota verification and measurement).
+1. User reviews Session 19 (PR #69 review follow-ups), then merge PR #69 (Task 3.3.4).
 2. **Proposed next (pending review):** token-based context budgets (replacing the character limits; see Open items → Phase 3) and tier-specific output-token limits. Plan first; nothing implemented.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
