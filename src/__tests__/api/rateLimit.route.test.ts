@@ -76,6 +76,10 @@ beforeEach(async () => {
   vi.stubEnv('NODE_ENV', 'development');
   observeRequest = undefined;
   fake = installFakeUpstash();
+  // These tests are about the outer IP limiter (10/min). The anonymous tier quota (2/min,
+  // 5/day) would reject first, so here every quota reservation succeeds; the tier limits and
+  // their interplay with this limiter are tested in quota.route.test.ts.
+  fake.quotaScript = () => json(200, { result: [1, Date.now(), 1] });
   consoleSpies = (['info', 'warn', 'error', 'log'] as const).map((level) =>
     vi.spyOn(console, level).mockImplementation(() => {}),
   );
@@ -107,29 +111,33 @@ async function drain(res: Response) {
 }
 
 describe('/api/chat rate limiting', () => {
-  it('allows a request and streams the reply after one rate-limit script call', async () => {
+  it('allows a request and streams the reply after one rate-limit and one quota script call', async () => {
     const res = await postChat();
 
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('Hi!');
     expect(getChatModel).toHaveBeenCalledTimes(1);
-    expect(fake.commands.map((c) => c[0])).toEqual(['evalsha']);
+    expect(fake.commands.map((c) => c[0])).toEqual(['evalsha', 'evalsha']);
+    expect(fake.scriptKeys()).toHaveLength(1); // the IP limiter first…
+    expect(fake.quotaCalls()).toHaveLength(1); // …then the quota reservation
   });
 
   it('returns 429 with Retry-After after 10 requests, without calling the model', async () => {
     for (let i = 0; i < LIMIT; i++) expect(await drain(await postChat())).toBe(200);
 
     const res = await postChat();
-    const body = (await res.json()) as { error: string; retryAfterSeconds: number };
+    const body = (await res.json()) as { error: string; code: string; retryAfterSeconds: number };
     const retryAfter = Number(res.headers.get('retry-after'));
 
     expect(res.status).toBe(429);
     expect(body.error).toBe('Too many requests');
+    expect(body.code).toBe('rate_limited');
     expect(Number.isInteger(retryAfter)).toBe(true);
     expect(retryAfter).toBeGreaterThanOrEqual(1);
     expect(retryAfter).toBeLessThanOrEqual(60);
     expect(body.retryAfterSeconds).toBe(retryAfter);
     expect(getChatModel).toHaveBeenCalledTimes(LIMIT);
+    expect(fake.quotaCalls()).toHaveLength(LIMIT); // the rejected request reserved nothing
   });
 
   it('serves repeated rejections from the block cache with no Redis command', async () => {
@@ -157,6 +165,7 @@ describe('/api/chat rate limiting', () => {
     expect(statuses.filter((s) => s === 200)).toHaveLength(LIMIT);
     expect(statuses.filter((s) => s === 429)).toHaveLength(5);
     expect(getChatModel).toHaveBeenCalledTimes(LIMIT);
+    expect(fake.quotaCalls()).toHaveLength(LIMIT);
   });
 
   it('ignores spoofed forwarding headers: every request counts against the same key', async () => {

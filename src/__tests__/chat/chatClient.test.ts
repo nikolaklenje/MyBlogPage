@@ -28,6 +28,17 @@ const testTimeout = vi.hoisted(() => ({ totalMs: 60_000, firstChunkMs: 15_000, c
 vi.mock('@/library/rateLimit/chatRateLimit', () => ({
   checkChatRateLimit: async () => ({ outcome: 'allowed', durationMs: 0 }),
 }));
+// Tier quotas have their own tests (quota.route.test.ts); here every request is reserved.
+vi.mock('@/library/rateLimit/chatQuota', () => ({
+  reserveChatQuota: async () => ({
+    outcome: 'reserved',
+    tier: 'anonymous',
+    dailyUsed: 1,
+    dailyLimit: 5,
+    clockSkewMs: 0,
+    durationMs: 0,
+  }),
+}));
 
 vi.mock('@/library/ai/model', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/ai/model')>();

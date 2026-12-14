@@ -1,11 +1,13 @@
 /**
- * Streaming chat endpoint (Phase 2).
+ * Streaming chat endpoint.
  *
- * DEVELOPMENT ONLY until Phase 3 adds auth-based quotas and cost controls.
+ * DEVELOPMENT ONLY until the remaining Phase 3 cost controls (token budgets, a global spend
+ * cap) and deployment work are done.
  *
  * Flow: rate limit (per IP, fail closed) → validate → verify identity (Bearer, optional) →
- * resolve model → streamText (server-controlled settings) → UI message stream
- * piped to the Node response as SSE (the format `useChat` consumes).
+ * resolve model and convert messages (non-billable) → reserve the visitor's quota (per tier,
+ * atomic, fail closed) → streamText (server-controlled settings) → UI message stream piped to
+ * the Node response as SSE (the format `useChat` consumes).
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
 import {
@@ -19,6 +21,7 @@ import type {
   FinishReason,
   LanguageModel,
   LanguageModelUsage,
+  ModelMessage,
   UIMessageChunk,
 } from 'ai';
 import { CHAT_CALL_SETTINGS, CHAT_TIMEOUT, getChatModel } from '@/library/ai/model';
@@ -26,10 +29,12 @@ import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
 import { parseChatRequest } from '@/library/ai/validation';
 import { classifyAiError, logAiError } from '@/library/ai/errors';
 import { CHAT_STREAM_ERROR_MESSAGE, CHAT_TIMEOUT_MESSAGE } from '@/library/ai/chatContract';
-import type { ChatErrorResponse } from '@/library/ai/chatContract';
+import type { ChatErrorCode, ChatErrorResponse } from '@/library/ai/chatContract';
 import { resolveRateLimitSubject } from '@/library/rateLimit/clientIp';
 import { checkChatRateLimit } from '@/library/rateLimit/chatRateLimit';
 import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
+import { reserveChatQuota } from '@/library/rateLimit/chatQuota';
+import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { verifyIdentity } from '@/library/auth/verifyIdentity';
 import type { IdentityResult } from '@/library/auth/verifyIdentity';
 
@@ -64,8 +69,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     if (!res.writableFinished) abortController.abort();
   });
 
+  // Resolved once: the same canonical subject keys the IP limiter and the anonymous quota.
+  const ipSubject = resolveRateLimitSubject(req);
+
   // Before validation and before anything billable: every POST consumes a token.
-  if (!(await enforceRateLimit(req, res))) return;
+  if (!(await enforceRateLimit(ipSubject, res))) return;
 
   const parsed = parseChatRequest(req.body);
   if (!parsed.success) {
@@ -80,18 +88,33 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
   if (!sendIdentityError(identity, res)) return;
 
   // The client may have left while the rate-limit or identity check was pending.
-  if (abortController.signal.aborted) {
-    console.info('[chat] client disconnected before generation');
-    return;
-  }
+  if (clientLeft(abortController.signal, 'before generation')) return;
 
+  // Everything that can fail without cost happens before the quota is reserved, so a
+  // configuration or conversion error never uses up a visitor's attempt.
   let model: LanguageModel;
+  let messages: ModelMessage[];
   try {
     model = getChatModel();
+    messages = await convertToModelMessages(parsed.messages);
   } catch (error) {
     logAiError('chat', error);
     return sendErrorResponse(res, error);
   }
+  if (clientLeft(abortController.signal, 'before generation')) return;
+
+  // The tier and subject come only from server-side verification, never from the request.
+  // `ipSubject` is defined here: `enforceRateLimit` fails closed without one (and '' would
+  // fail closed again in the quota store as `invalid-subject`).
+  const quotaSubject: QuotaSubject =
+    identity.outcome === 'authenticated'
+      ? { tier: 'authenticated', userId: identity.userId }
+      : { tier: 'anonymous', ipSubject: ipSubject ?? '' };
+  if (!(await enforceQuota(quotaSubject, res))) return;
+
+  // A disconnect during the reservation: the attempt stays consumed (no refunds), but no
+  // generation starts for a client that is gone.
+  if (clientLeft(abortController.signal, 'after quota reservation')) return;
 
   // The streamText callbacks record what happened; the UI stream's onEnd (which fires exactly
   // once per request) writes the single completion log from this state.
@@ -107,7 +130,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
       model,
       ...CHAT_CALL_SETTINGS, // reasoning + maxOutputTokens: server-controlled only
       instructions: CHAT_INSTRUCTIONS,
-      messages: await convertToModelMessages(parsed.messages),
+      messages,
       maxRetries: 1,
       timeout: CHAT_TIMEOUT,
       abortSignal: abortController.signal,
@@ -154,10 +177,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
 
 /** Returns true if the request may proceed; otherwise the response has been sent. */
 async function enforceRateLimit(
-  req: NextApiRequest,
+  subject: string | undefined,
   res: NextApiResponse<ErrorResponse>,
 ): Promise<boolean> {
-  const subject = resolveRateLimitSubject(req);
   const decision: RateLimitDecision = subject
     ? await checkChatRateLimit(subject)
     : { outcome: 'unavailable', errorKind: 'unexpected', durationMs: 0 };
@@ -171,10 +193,7 @@ async function enforceRateLimit(
       durationMs: decision.durationMs,
     });
     // An estimate (end of the current fixed window); a retry at that time may still be limited.
-    res.setHeader('Retry-After', String(decision.retryAfterSeconds));
-    res
-      .status(429)
-      .json({ error: 'Too many requests', retryAfterSeconds: decision.retryAfterSeconds });
+    sendTooManyRequests(res, 'rate_limited', decision.retryAfterSeconds);
     return false;
   }
 
@@ -189,6 +208,78 @@ async function enforceRateLimit(
     res.status(503).json({ error: 'Service unavailable' });
   }
   return false;
+}
+
+/**
+ * Reserves one generation attempt against the visitor's tier limits. Returns true if the
+ * request may proceed; otherwise the response has been sent. Exactly one reservation per
+ * admitted request; it is never refunded (see `CHAT_QUOTA_POLICY`).
+ */
+async function enforceQuota(
+  subject: QuotaSubject,
+  res: NextApiResponse<ErrorResponse>,
+): Promise<boolean> {
+  const decision = await reserveChatQuota(subject);
+
+  // Allowlisted fields only: never the IP, user ID, their HMAC, Redis keys or error messages.
+  if (decision.outcome === 'reserved') {
+    console.info('[chat] quota reserved', {
+      tier: decision.tier,
+      clockSkewMs: decision.clockSkewMs,
+      durationMs: decision.durationMs,
+    });
+    return true;
+  }
+
+  if (decision.outcome === 'limited') {
+    console.info('[chat] quota limited', {
+      tier: decision.tier,
+      limit: decision.limit,
+      retryAfterSeconds: decision.retryAfterSeconds,
+      clockSkewMs: decision.clockSkewMs,
+      durationMs: decision.durationMs,
+    });
+    // Exact on the Redis clock (see ChatErrorResponse).
+    sendTooManyRequests(
+      res,
+      decision.limit === 'daily' ? 'daily_quota_exceeded' : 'rate_limited',
+      decision.retryAfterSeconds,
+    );
+    return false;
+  }
+
+  console.error('[chat] quota unavailable', {
+    tier: decision.tier,
+    errorKind: decision.errorKind,
+    durationMs: decision.durationMs,
+  });
+  if (decision.errorKind === 'configuration') {
+    res.status(500).json({ error: 'Server configuration error' });
+  } else {
+    res.status(503).json({ error: 'Service unavailable' });
+  }
+  return false;
+}
+
+const TOO_MANY_REQUESTS_MESSAGES: Record<ChatErrorCode, string> = {
+  rate_limited: 'Too many requests',
+  daily_quota_exceeded: 'Daily message limit reached',
+};
+
+/** Every 429: a safe message, the code, and Retry-After in both the header and the body. */
+function sendTooManyRequests(
+  res: NextApiResponse<ErrorResponse>,
+  code: ChatErrorCode,
+  retryAfterSeconds: number,
+) {
+  res.setHeader('Retry-After', String(retryAfterSeconds));
+  res.status(429).json({ error: TOO_MANY_REQUESTS_MESSAGES[code], code, retryAfterSeconds });
+}
+
+/** True (and logged) if the client has disconnected; the caller must then stop. */
+function clientLeft(signal: AbortSignal, stage: 'before generation' | 'after quota reservation') {
+  if (signal.aborted) console.info(`[chat] client disconnected ${stage}`);
+  return signal.aborted;
 }
 
 /** Returns true if the request may proceed; otherwise the error response has been sent. */
