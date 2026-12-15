@@ -7,10 +7,93 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete.
-- **In review:** Task 3.4.1, token-counting research and calibration (Sessions 20–21, branch `feature/ai-chat-token-budget-research`, **PR #70**). The Session 21 review follow-ups are done locally and not yet committed. Research and proposal only; no route behaviour changed.
-- **Next:** review of the revised proposal (Session 21), then merge PR #70. Task 3.4.2 (token policy and request builder) waits for approval. `/api/chat` stays **development only**.
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70).**
+- **Done (pending review):** Task 3.4.2, token policy and Gemini count-request builder (Session 22, branch `feature/ai-chat-token-policy`, local and uncommitted). Pure server modules with tests; **not used by `/api/chat` yet**, so no route behaviour changed.
+- **Next:** independent review of Task 3.4.2. Task 3.4.3 (the `countTokens` client) waits for approval. `/api/chat` stays **development only**.
 - **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-14 — Session 22 (Task 3.4.2: token policy and Gemini count-request builder)
+
+### Scope
+
+Two pure, server-only modules and their tests. **Neither is imported by `/api/chat` yet**: no route, validation, frontend, Redis, auth, quota, retry or model change, no network client, no new dependency. Installed versions (unchanged): `ai` 7.0.181, `@ai-sdk/google` 4.0.125.
+
+### 1. Token policy (`src/library/ai/tokenPolicy.ts`)
+
+| Tier          | `maxInputTokens` (instructions + full conversation) | `maxOutputTokens` (reasoning + answer) |
+| ------------- | --------------------------------------------------- | -------------------------------------- |
+| anonymous     | 4,000                                               | 500                                    |
+| authenticated | 8,000                                               | 1,000                                  |
+
+- `CHAT_TOKEN_POLICY` uses `as const satisfies { tiers: Record<ChatQuotaTier, ChatTokenLimits> }`, reusing the quota module's `ChatQuotaTier`. A missing or extra tier fails `tsc` (covered by a `@ts-expect-error` test).
+- Separate from `CHAT_QUOTA_POLICY`: the quotas count attempts, this bounds one attempt's size.
+- The tier must come from `verifyIdentity`, never the request (documented in the module; enforced when the route integrates it).
+- `maxInputTokens` is a **provider preflight limit** (Gemini `countTokens` before generation), **not a guaranteed billing cap**. No local estimates, margins or fast path.
+- The anonymous output cap equals today's `DEFAULT_MAX_OUTPUT_TOKENS` (500), asserted by a test; current generation behaviour is unchanged.
+
+### 2. Count-request builder (`src/library/ai/geminiRequest.ts`)
+
+`buildGeminiCountRequest(messages: readonly ModelMessage[])` returns the `countTokens` body. Example, for one user message "Hi":
+
+```json
+{
+  "generateContentRequest": {
+    "model": "models/gemini-3.5-flash-lite",
+    "systemInstruction": { "parts": [{ "text": "<CHAT_INSTRUCTIONS>" }] },
+    "contents": [{ "role": "user", "parts": [{ "text": "Hi" }] }]
+  }
+}
+```
+
+**Transformation, derived from the installed code** (`ai`'s `convertToLanguageModelPrompt` / `convertToLanguageModelMessage`, then `@ai-sdk/google`'s `convertToGoogleMessages`), not assumed:
+
+- Instructions → `systemInstruction: { parts: [{ text }] }`. Model → `models/${CHAT_MODEL_ID}` (generation puts it in the URL).
+- **One message → one content**, in order; `user` → `user`, `assistant` → `model`. The SDK merges only consecutive `tool` messages, so **same-role turns are never merged**.
+- Each text part → one `{ text }` part, keeping multipart boundaries.
+- **Empty text parts are dropped** from content arrays (the SDK filters them). String content becomes one part; an empty **assistant** string is dropped by the provider, an empty **user** string is kept as `{ text: '' }`.
+- A message can end with **no parts** (e.g. an earlier user message `''`, or an assistant reply whose only text is `''`; both pass today's validation). It is sent as `parts: []`, exactly as generation sends it. Whether Gemini accepts that is not verified (no calls in this task); if it doesn't, generation already fails the same way today.
+- **On the route path**, `parseChatRequest` keeps only text parts, so `step-start` never reaches `convertToModelMessages`, and a multi-step assistant reply stays **one** `model` turn. (Without validation, `convertToModelMessages` splits it into consecutive assistant messages; the builder also handles that.)
+- **Rejected with `GeminiRequestError`** (a fixed `reason`, no content in the message): `empty-conversation`, `unsupported-role` (system, tool, unknown), `unsupported-content` (image, file, reasoning, tool call, unknown, non-string text), `unsupported-provider-options` (message or part; e.g. a thought signature would add input the count must not miss).
+- Pure: no network, no credentials, inputs not mutated, output shares no objects with the input. `generationConfig` is not included: it carries no input tokens.
+
+### 3. Provider compatibility tests (`geminiRequest.test.ts`)
+
+- The real SDK path runs: `streamText` with the route's settings (`CHAT_CALL_SETTINGS`, `CHAT_INSTRUCTIONS`, `CHAT_TIMEOUT`) and a `createGoogle` provider with a dummy key and a fake `fetch` that records the request and throws. Global `fetch` is stubbed to throw and asserted **never called**: zero external requests.
+- For 8 route-shaped fixtures (through `parseChatRequest` → `convertToModelMessages`) and 2 direct `ModelMessage` cases (string contents, empty parts): `contents` and `systemInstruction` must **deep-equal** the captured request; the URL must be `…/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse`.
+- **Unexpected fields fail:** the request's top-level fields must be exactly `contents`, `generationConfig`, `systemInstruction`. A new one (`tools`, `cachedContent`, `safetySettings`, …) after an SDK upgrade fails the test instead of being ignored.
+- **Non-input settings, both tiers:** `generationConfig` must equal `{ maxOutputTokens: 500 | 1000, thinkingConfig: { thinkingLevel: 'minimal' } }`; apart from it (and the count body's `model`), the two bodies are identical.
+- **Assumption to verify in 3.4.3:** Session 20's live calibration counted a body that also contained `generationConfig`. The builder omits it, because the output settings carry no input tokens. The live opt-in check in 3.4.3 should confirm the count is unchanged.
+
+### 4. Tests and mutation checks
+
+- `tokenPolicy.test.ts` (4): exact values, both tiers only, anonymous = current default, positive safe integers, compile-time tier completeness.
+- `geminiRequest.test.ts` (33): exact payload, model and instructions, role mapping and order, multipart boundaries, same-role turns, empty parts, Unicode/emoji/Serbian/CJK/code/control characters, non-mutation (deep-frozen input), determinism, all rejection reasons (error messages contain no content), client extras stripped by validation, and the provider compatibility tests.
+- **Mutation checks (builder): 10/10 caught**: system instructions omitted, a text part dropped, assistant mapped to `user`, empty parts kept, empty assistant string kept, unsupported parts skipped silently, part provider options ignored, system messages accepted, wrong model name, message order reversed.
+
+### 5. Documentation correction
+
+`CHAT_LIMITS` (`chatContract.ts`) said "~4 characters per token, so maxTotalChars ≈ 6k input tokens". Corrected to say the limits are infrastructure safeguards, not token bounds (24k characters measured from about 4.4k to 18.5k tokens). Enforcement unchanged: 4,000 / 8,000 / 24,000 characters, 40 messages, 20 parts, 64 KB body.
+
+### Limitations and assumptions
+
+- Text-only shapes only; tools, files, reasoning parts and thought signatures throw until a later phase supports them.
+- Compatibility is proven against the **installed** SDK versions; an upgrade that changes serialization fails these tests, which is the intent.
+- `parts: []` contents and counting without `generationConfig` are unverified against the live API (no calls in this task).
+- Still open: aggregate protection for counting before public deployment (Open items), the manual browser auth smoke tests, and no dedicated Supabase test account.
+
+### Results
+
+| Check                                           | Result                                                                                   |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `yarn test`                                     | **501/501** (464 before + 37 new)                                                        |
+| `yarn tsc --noEmit` / `tsc -p scripts/research` | pass / pass                                                                              |
+| `next build`                                    | pass                                                                                     |
+| Research `SHAPE_ONLY=1`                         | 26/26 identical, `RESULT: OK`                                                            |
+| Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json`                               |
+| ESLint                                          | not run (pre-existing breakage)                                                          |
+| Live suites                                     | not run: pure modules, no route or infrastructure change (baseline 50 passed, 1 skipped) |
 
 ---
 
@@ -1695,8 +1778,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Session 21 (the PR #70 review follow-ups to the Task 3.4.1 research), then PR #70 is merged.
-2. **After approval only:** Task 3.4.2, the token policy and the `ModelMessage[]` → request-body builder, with no route change. The later phases (3.4.3 count client, 3.4.4 route integration with `maxRetries: 0`, 3.4.5 frontend copy and live measurement) are listed in Session 20 §8 and revised by Session 21.
+1. Independent review of Session 22 (Task 3.4.2: `tokenPolicy.ts`, `geminiRequest.ts`).
+2. **After approval only:** Task 3.4.3, the `countTokens` client (direct REST, bounded timeout, no retries, strict reply validation, sanitized errors) using `buildGeminiCountRequest`, plus one opt-in live check that also confirms counting without `generationConfig`. Later: 3.4.4 route integration (with `maxRetries: 0`), 3.4.5 frontend copy and live measurement (Session 20 §8, revised by Session 21).
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 
