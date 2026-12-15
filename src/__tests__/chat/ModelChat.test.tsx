@@ -23,6 +23,14 @@ import {
   resetBrowserAuth,
   textReply,
 } from '@/__tests__/chat/testUtils';
+import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
+
+// SIMULATED token counting (no Gemini traffic): every request counts as a fixed in-budget
+// number unless a test overrides `fakeTokenCount.handler`.
+vi.mock('@/library/ai/tokenCount', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/library/ai/tokenCount')>()),
+  countChatTokens: (await import('@/__tests__/helpers/fakeTokenCount')).fakeCountChatTokens,
+}));
 
 // The limiter itself is covered by rateLimit.route.test.ts. Here its decision is set per test
 // (allowed by default) so the real route produces genuine 429/503 responses for the UI.
@@ -90,6 +98,7 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  resetFakeTokenCount();
   vi.stubEnv('NODE_ENV', 'development');
   rateLimit.decision = ALLOWED;
   quota.decision = undefined;

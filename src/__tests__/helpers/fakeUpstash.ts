@@ -6,6 +6,10 @@
  * The default handler routes each script call by its first key:
  * - IP limiter: emulates the single-region sliding-window script's contract (`[remaining,
  *   limit]`, `-1` when limited) with a simple per-key counter — enough to test our decisions.
+ *   The key is the SDK's fixed-window bucket (`Math.floor(Date.now() / 60 s)`) and the
+ *   previous window is ignored, so a test that counts sequential requests must not cross a
+ *   minute boundary: use `pinClockToWindowMiddle()` (the real script would also admit extra
+ *   requests right after a boundary, by flooring the previous window's weighted count).
  * - Quota store (`…:quota:chat:…`): `quotaScript`, a deterministic TypeScript model of the
  *   reservation script's contract (see `chatQuota.ts`): argument validation, the 24 h skew
  *   cutoff, the candidate-day key, daily precedence, an exact sliding minute log and the
@@ -14,6 +18,18 @@
  * algorithms (Lua, atomicity under real concurrency, expiry) are covered by the live suite.
  */
 import { vi } from 'vitest';
+
+/**
+ * Freezes `Date` (only; real timers keep running) in the middle of the IP limiter's current
+ * 60 s fixed window, so a sequence of requests can never straddle a window boundary, which
+ * resets the limiter's count (Session 25: the root cause of the intermittent
+ * `auth.route.test.ts` failure). Undo with `vi.useRealTimers()`.
+ */
+export function pinClockToWindowMiddle(windowMs = 60_000) {
+  const now = Date.now();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Math.floor(now / windowMs) * windowMs + windowMs / 2);
+}
 
 export const FAKE_UPSTASH_URL = 'https://fake-db.upstash.io';
 export const FAKE_UPSTASH_TOKEN = 'fake-token';
