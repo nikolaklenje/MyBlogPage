@@ -10,6 +10,7 @@ const KEY = 'SENTINEL-API-KEY-31c9';
 const BASE = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite';
 const COUNT_URL = `${BASE}:countTokens`;
 const GENERATE_URL = `${BASE}:generateContent`;
+const STREAM_URL = `${BASE}:streamGenerateContent?alt=sse`;
 const post = (extra: RequestInit = {}): RequestInit => ({
   method: 'POST',
   headers: { 'x-goog-api-key': KEY },
@@ -17,7 +18,7 @@ const post = (extra: RequestInit = {}): RequestInit => ({
   ...extra,
 });
 
-function setup(budget = { countTokens: 4, generate: 2 }) {
+function setup(budget = { countTokens: 4, generate: 2, stream: 0 }) {
   const forward = vi.fn<typeof fetch>(async () => new Response('{}'));
   return { forward, ...createGeminiLiveFetch(budget, forward) };
 }
@@ -48,7 +49,7 @@ describe('createGeminiLiveFetch', () => {
     expect(second[0]).toBe(GENERATE_URL);
     expect(second[1]?.redirect).toBe('error'); // 'follow' is replaced
     expect(third[1]?.redirect).toBe('manual'); // the production client's own setting is kept
-    expect(traffic).toEqual({ countTokens: 2, generate: 1 });
+    expect(traffic).toEqual({ countTokens: 2, generate: 1, stream: 0 });
   });
 
   it.each([
@@ -79,11 +80,17 @@ describe('createGeminiLiveFetch', () => {
     ],
     ['a query (e.g. ?key=)', `${COUNT_URL}?key=${KEY}`],
     ['a fragment', `${COUNT_URL}#x`],
+    ['streaming without ?alt=sse', `${BASE}:streamGenerateContent`],
+    ['streaming with another alt', `${BASE}:streamGenerateContent?alt=json`],
+    ['streaming with an extra parameter', `${STREAM_URL}&key=${KEY}`],
+    ['streaming with the parameter repeated', `${STREAM_URL}&alt=sse`],
+    ['?alt=sse on countTokens', `${COUNT_URL}?alt=sse`],
+    ['?alt=sse on generateContent', `${GENERATE_URL}?alt=sse`],
   ])('refuses %s', async (_, url) => {
-    const { fetch, forward, traffic } = setup();
+    const { fetch, forward, traffic } = setup({ countTokens: 4, generate: 2, stream: 2 });
     await expectRefused(fetch(url, post()), 'unexpected-destination');
     expect(forward).not.toHaveBeenCalled();
-    expect(traffic).toEqual({ countTokens: 0, generate: 0 });
+    expect(traffic).toEqual({ countTokens: 0, generate: 0, stream: 0 });
   });
 
   it.each([
@@ -95,7 +102,10 @@ describe('createGeminiLiveFetch', () => {
       'a -latest alias',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
     ],
-    ['streaming generation', `${BASE}:streamGenerateContent`],
+    [
+      'streaming on another model',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse',
+    ],
     ['another method of the model', `${BASE}:embedContent`],
     [
       'another API version',
@@ -122,7 +132,7 @@ describe('createGeminiLiveFetch', () => {
   });
 
   it('enforces each endpoint budget separately; refusals use no budget', async () => {
-    const { fetch, forward, traffic } = setup({ countTokens: 2, generate: 1 });
+    const { fetch, forward, traffic } = setup({ countTokens: 2, generate: 1, stream: 0 });
     await expectRefused(fetch(`${BASE}:embedContent`, post()), 'unexpected-endpoint');
     await fetch(COUNT_URL, post());
     await fetch(COUNT_URL, post());
@@ -131,6 +141,25 @@ describe('createGeminiLiveFetch', () => {
     await expectRefused(fetch(GENERATE_URL, post()), 'budget-exceeded');
 
     expect(forward).toHaveBeenCalledTimes(3);
-    expect(traffic).toEqual({ countTokens: 2, generate: 1 });
+    expect(traffic).toEqual({ countTokens: 2, generate: 1, stream: 0 });
+  });
+
+  it('forwards streaming generation only with exactly ?alt=sse, within its own budget', async () => {
+    const { fetch, forward, traffic } = setup({ countTokens: 1, generate: 0, stream: 1 });
+    await fetch(STREAM_URL, post());
+    await expectRefused(fetch(STREAM_URL, post()), 'budget-exceeded');
+    await expectRefused(fetch(GENERATE_URL, post()), 'budget-exceeded');
+    await expectRefused(fetch(STREAM_URL, post({ method: 'GET' })), 'unexpected-method');
+
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect(forward.mock.calls[0][0]).toBe(STREAM_URL);
+    expect(forward.mock.calls[0][1]?.redirect).toBe('error');
+    expect(traffic).toEqual({ countTokens: 0, generate: 0, stream: 1 });
+  });
+
+  it('refuses streaming when its budget is zero (the default for the 3.4.3 suite)', async () => {
+    const { fetch, forward } = setup();
+    await expectRefused(fetch(STREAM_URL, post()), 'budget-exceeded');
+    expect(forward).not.toHaveBeenCalled();
   });
 });

@@ -23,7 +23,7 @@ import {
   resetBrowserAuth,
   textReply,
 } from '@/__tests__/chat/testUtils';
-import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
+import { fakeTokenCount, resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
 
 // SIMULATED token counting (no Gemini traffic): every request counts as a fixed in-budget
 // number unless a test overrides `fakeTokenCount.handler`.
@@ -259,6 +259,38 @@ describe('ModelChat quota rejections from the real route', () => {
       expect(backend.requests).toHaveLength(2);
     },
   );
+});
+
+describe('ModelChat input-budget rejection from the real route', () => {
+  it('on a 413 input_budget_exceeded keeps earlier turns, restores the message, offers no Retry', async () => {
+    const model = scriptedModel([fixed(textReply('First answer.')), fixed(textReply('Later.'))]);
+    vi.mocked(getChatModel).mockReturnValue(model);
+    backend = await startChatBackend(handler);
+    render(<ModelChat />);
+
+    type('First question');
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(await screen.findByText('First answer.')).toBeTruthy();
+
+    // SIMULATED preflight count over the anonymous budget (4,000) → the route's genuine 413.
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_001, durationMs: 1 });
+    type('A follow-up that is too long');
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      'Your message could not be sent because it or the conversation is too long. Shorten it or clear the chat.',
+    );
+    await waitFor(() => expect(textbox().value).toBe('A follow-up that is too long'));
+    await waitFor(() =>
+      expect(screen.queryByText('A follow-up that is too long', { ignore: 'textarea' })).toBeNull(),
+    );
+    expect(screen.getByText('First question')).toBeTruthy(); // earlier turns intact
+    expect(screen.getByText('First answer.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    await act(() => sleep(200));
+    expect(backend.requests).toHaveLength(2); // no automatic resend
+    expect(model.doStreamCalls).toHaveLength(1); // no provider call for the rejected turn
+  });
 });
 
 describe('ModelChat authentication errors', () => {

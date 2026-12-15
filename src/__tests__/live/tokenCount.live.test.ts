@@ -27,7 +27,7 @@ import { CHAT_TOKEN_POLICY } from '@/library/ai/tokenPolicy';
 import { createGeminiLiveFetch } from '@/__tests__/helpers/geminiLiveFetch';
 
 const enabled = process.env.RUN_GEMINI_LIVE_TESTS === '1';
-const BUDGET = { countTokens: 4, generate: 2 };
+const BUDGET = { countTokens: 4, generate: 2, stream: 0 };
 
 const text = (value: string) => ({ type: 'text' as const, text: value });
 

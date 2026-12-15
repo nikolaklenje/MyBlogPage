@@ -5,21 +5,30 @@ import { CHAT_MODEL_ID } from '@/library/ai/model';
  * redirects, and only when it is a POST to an allowed endpoint of the pinned model and within
  * the per-endpoint budget:
  *
- * - Destination: `https://generativelanguage.googleapis.com` (no other host, port, user info,
- *   query or fragment), path `/v1beta/models/<CHAT_MODEL_ID>:countTokens` or `:generateContent`.
+ * - Destination: `https://generativelanguage.googleapis.com` (no other host, port, user info
+ *   or fragment), path `/v1beta/models/<CHAT_MODEL_ID>:countTokens`, `:generateContent` or
+ *   `:streamGenerateContent` (what the route's `streamText` calls). The query must be empty,
+ *   except exactly `?alt=sse` for the streaming endpoint.
  * - Redirects are never followed: `redirect: 'manual'` (what the production client sets) is
  *   kept; anything else becomes `'error'`, so a 3xx can't carry the key header elsewhere.
  * - A refused call is never sent and doesn't use budget. Refusals throw `LiveFetchRefusedError`
  *   with a fixed message (never the URL, headers, body or key).
  */
 
-export type GeminiCallKind = 'countTokens' | 'generate';
+export type GeminiCallKind = 'countTokens' | 'generate' | 'stream';
 export type GeminiCallBudget = Record<GeminiCallKind, number>;
 
 const GEMINI_ORIGIN = 'https://generativelanguage.googleapis.com';
 const ALLOWED_PATHS: Record<string, GeminiCallKind> = {
   [`/v1beta/models/${CHAT_MODEL_ID}:countTokens`]: 'countTokens',
   [`/v1beta/models/${CHAT_MODEL_ID}:generateContent`]: 'generate',
+  [`/v1beta/models/${CHAT_MODEL_ID}:streamGenerateContent`]: 'stream',
+};
+/** The only query each endpoint may carry. */
+const REQUIRED_QUERY: Record<GeminiCallKind, string> = {
+  countTokens: '',
+  generate: '',
+  stream: '?alt=sse',
 };
 
 export type LiveFetchRefusal =
@@ -41,7 +50,7 @@ export class LiveFetchRefusedError extends Error {
 }
 
 export function createGeminiLiveFetch(budget: GeminiCallBudget, forward: typeof fetch) {
-  const traffic: Record<GeminiCallKind, number> = { countTokens: 0, generate: 0 };
+  const traffic: Record<GeminiCallKind, number> = { countTokens: 0, generate: 0, stream: 0 };
 
   const guardedFetch: typeof fetch = async (input, init) => {
     // Both callers pass a URL string; a Request could carry its own redirect mode and body.
@@ -58,7 +67,6 @@ export function createGeminiLiveFetch(budget: GeminiCallBudget, forward: typeof 
       url.origin !== GEMINI_ORIGIN ||
       url.username !== '' ||
       url.password !== '' ||
-      url.search !== '' ||
       url.hash !== ''
     ) {
       throw new LiveFetchRefusedError('unexpected-destination');
@@ -67,6 +75,9 @@ export function createGeminiLiveFetch(budget: GeminiCallBudget, forward: typeof 
       ? ALLOWED_PATHS[url.pathname]
       : undefined;
     if (!kind) throw new LiveFetchRefusedError('unexpected-endpoint');
+    if (url.search !== REQUIRED_QUERY[kind]) {
+      throw new LiveFetchRefusedError('unexpected-destination');
+    }
     if (init?.method !== 'POST') throw new LiveFetchRefusedError('unexpected-method');
     if (traffic[kind] >= budget[kind]) throw new LiveFetchRefusedError('budget-exceeded', kind);
 
