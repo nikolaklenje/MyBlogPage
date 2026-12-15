@@ -7,9 +7,205 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**.
-- **In review:** Task 3.3.4, live end-to-end quota verification and measurement (Session 18, **PR #69**). The review found the architecture, isolation, verification and measurement approach sound. Its follow-ups are addressed in Session 19 (local, uncommitted), and the PR waits to be merged.
-- **Next (proposed, pending review):** token-based context budgets and tier-specific output limits. `/api/chat` stays **development only**.
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete.
+- **Done (pending review):** Task 3.4.1, token-counting research and calibration (Session 20, branch `feature/ai-chat-token-budget-research`, local and uncommitted). Research and proposal only; no route behaviour changed.
+- **Next:** review of the Session 20 proposal. Token-budget enforcement waits for approval. `/api/chat` stays **development only**.
+
+---
+
+## 2026-12-14 — Session 20 (Task 3.4.1: token-counting research and calibration)
+
+### Scope
+
+Research, a bounded live experiment and an architecture proposal. **No route, quota, Redis, auth or frontend behaviour changed.** The only new file is a temporary, opt-in research script, `scripts/research/geminiTokenCalibration.mts`:
+
+- It lives outside `src/`, is not imported anywhere, and is excluded from `tsc` (`.mts`) and from the Next build.
+- It refuses to run unless `RUN_GEMINI_TOKEN_CALIBRATION=1` is set and `NODE_ENV` is not `production`.
+- It can be deleted once this proposal is decided.
+- **Type checking:** the script loads the app's `prompts.ts` and `model.ts` dynamically, typed through extension-less type-only imports. Node needs the `.ts` extension, which TypeScript rejects without `allowImportingTsExtensions`. `scripts/research/tsconfig.json` extends the root config, so editors and `tsc -p scripts/research` check it with the project's strict settings (0 errors). A `/// <reference types="node" />` line also loads Node's types when an editor checks the file without any tsconfig. The app's `tsconfig` is unchanged.
+
+Installed versions: `ai` 7.0.181, `@ai-sdk/google` 4.0.125, `@ai-sdk/provider` 4.0.39. Model: `gemini-3.5-flash-lite`.
+
+### 1. What is sent to Gemini today
+
+`streamText` receives:
+
+- `instructions: CHAT_INSTRUCTIONS`, which becomes the request's `systemInstruction` (526 characters).
+- `messages: convertToModelMessages(parsed.messages)`, which becomes `contents[]`: the role is `user`/`model`, with one text part per UI text part, and the full client-held history is sent on every turn.
+- `generationConfig`, with `maxOutputTokens` 500 and minimal thinking.
+
+The client can't add a system role, tools or files (validation allows text parts only). The only message-format overhead is the role and turn framing, which Gemini's own count includes.
+
+### 2. Counting options (verified)
+
+| Option                      | Status                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Characters (÷ 4)            | Google's guide: "a token is equivalent to about 4 characters". Approximation only; see the measured error below.                                                                                                                                                                                                                                                                                                                            |
+| UTF-8 bytes                 | Local and free. ÷ 4 is still unsafe. Bytes ÷ 1 (one token per byte at most) held in every sample (max observed 0.77 tokens/byte), but that is **an empirical observation, not a documented guarantee**.                                                                                                                                                                                                                                     |
+| Local Gemini tokenizer      | **Not available for Node/TypeScript.** Google ships `LocalTokenizer` only in the Python Gen AI SDK (plus an older Go Vertex package). For Gemini 3.x it needs the Gemma tokenizer with Transformers and PyTorch, and it downloads its data on first use. Not viable here without a Python service.                                                                                                                                          |
+| Gemini `countTokens` (REST) | `POST /v1beta/models/{model}:countTokens`. It accepts `generateContentRequest` (the full request, including `systemInstruction`) or bare `contents`, never both. It returns `totalTokens`. **Not exposed by the installed AI SDK** (no `countTokens` in `ai` or `@ai-sdk/google`), so it means a direct `fetch` (no new dependency) or adopting `@google/genai` (a new dependency; not recommended). It worked for `gemini-3.5-flash-lite`. |
+
+Not stated in the official pages read: countTokens pricing and rate limits, and whether its result equals billed usage. Forum answers (unofficial) say it is free and limited only by requests per minute. **Measured instead (below).**
+
+### 3. Experiment
+
+For each synthetic case, the script works with the exact request body the AI SDK would send:
+
+1. It **captures** that body with a `fetch` that throws before sending, so nothing leaves the process.
+2. It calls `countTokens` on it twice, as `generateContentRequest`.
+3. It runs **one** real `generateText` with the same body: 16 output tokens, minimal thinking, `maxRetries: 0`.
+
+It compares Gemini's raw `usageMetadata.promptTokenCount`, the SDK's `usage.inputTokens` and the local estimates. Characters are counted as UTF-16 code units, as the server's validation counts them, and include the instructions.
+
+**Provider requests:** 46 `countTokens` (all succeeded) and 23 generations. Three generations failed:
+
+- 2 hit the project's current-tier rate limit after about 17 quick generations (429; the `countTokens` calls in the same window succeeded)
+- 1 was my invalid test conversation, which ended on an assistant turn (400). The app's validation forbids that shape. `countTokens` accepted it.
+
+Both re-run successfully. Synthetic content only, and the estimated cost is under $0.05 at paid-tier prices. Raw provider error text is never printed (an early run printed the start of a quota message; fixed).
+
+| Case                                | Chars  | Bytes  | countTokens | Reported input | chars ÷ 4 error | bytes ÷ 4 error | Tokens per char | Tokens per byte |
+| ----------------------------------- | ------ | ------ | ----------- | -------------- | --------------- | --------------- | --------------- | --------------- |
+| Instructions + "Hi"                 | 528    | 528    | 118         | 118            | +12%            | +12%            | 0.22            | 0.22            |
+| Short English question              | 596    | 596    | 128         | 128            | +16%            | +16%            | 0.21            | 0.21            |
+| English, 3,900 chars                | 4,426  | 4,426  | 776         | 776            | +43%            | +43%            | 0.18            | 0.18            |
+| Serbian (Latin)                     | 4,426  | 4,536  | 1,186       | 1,186          | −7%             | −4%             | 0.27            | 0.26            |
+| Serbian (Cyrillic)                  | 4,426  | 7,678  | 1,496       | 1,496          | −26%            | +28%            | 0.34            | 0.19            |
+| Spanish                             | 4,426  | 4,494  | 885         | 885            | +25%            | +27%            | 0.20            | 0.20            |
+| Chinese                             | 4,426  | 12,226 | 2,337       | 2,337          | −53%            | +31%            | 0.53            | 0.19            |
+| Japanese                            | 4,426  | 12,226 | 2,156       | 2,156          | −49%            | +42%            | 0.49            | 0.18            |
+| Emoji + symbols                     | 4,426  | 6,286  | 1,793       | 1,793          | −38%            | −12%            | 0.41            | 0.29            |
+| TypeScript                          | 4,426  | 4,426  | 1,480       | 1,480          | −25%            | −25%            | 0.33            | 0.33            |
+| JSON                                | 3,320  | 3,320  | 1,212       | 1,212          | −32%            | −32%            | 0.37            | 0.37            |
+| Markdown                            | 4,426  | 4,426  | 1,510       | 1,510          | −27%            | −27%            | 0.34            | 0.34            |
+| Unbroken "x" ×3,900                 | 4,426  | 4,426  | 605         | 605            | +83%            | +83%            | 0.14            | 0.14            |
+| Random base64                       | 4,426  | 4,426  | 2,872       | 2,872          | −61%            | −61%            | 0.65            | 0.65            |
+| Random printable ASCII              | 4,426  | 4,426  | 3,137       | 3,137          | −65%            | −65%            | 0.71            | 0.71            |
+| Random Unicode mix                  | 4,426  | 10,505 | 6,308       | 6,308          | **−82%**        | −58%            | **1.43**        | 0.60            |
+| Multi-turn, 13 short turns          | 4,166  | 4,214  | 914         | 914            | +14%            | +15%            | 0.22            | 0.22            |
+| Multi-turn, 24k chars (current max) | 24,026 | 24,238 | 4,429       | 4,429          | +36%            | +37%            | 0.18            | 0.18            |
+| Multi-turn random ASCII, 24k chars  | 24,026 | 24,026 | **18,460**  | 18,460         | −67%            | −67%            | 0.77            | **0.77**        |
+| English, 32k chars                  | 32,562 | 32,562 | 5,544       | 5,544          | +47%            | +47%            | 0.17            | 0.17            |
+
+**Findings:**
+
+- **`countTokens` on the exact request body equalled the reported input usage in 20 of 20 cases**, including the system instruction and multi-turn history, and was identical on repeat. The SDK's `inputTokens` equalled the raw `promptTokenCount` too. This is observed, not a documented guarantee, but it is exact for this text-only shape.
+- **Character estimates aren't safe in either direction.** chars ÷ 4 overestimates English by up to 47%, and **underestimates by up to 82%** (random Unicode), 67% (random ASCII), 53% (Chinese), and 25–38% for code, JSON, Markdown and emoji. bytes ÷ 4 underestimates by up to 67%.
+- **Worst observed ratios:** 1.43 tokens per UTF-16 code unit and **0.77 tokens per UTF-8 byte**. With byte fallback, a byte can't become more than one token, but Google doesn't document that for Gemini 3.x, so it's **plausible, not established**.
+- **Security finding (existing behaviour):** the current limits do **not** bound tokens the way the docs assumed ("24k chars ≈ 6k tokens"). 24k characters of random ASCII is **18,460 input tokens (3×)**, and random Unicode extrapolates to about 34k. This is the cost-amplification case token budgets must close.
+- **Instruction overhead:** 118 tokens with "Hi" (the Phase 1 note said about 120).
+- **Latency:** `countTokens` median **80 ms** (n = 46, 56–203 ms, local machine). A 16-token generation took a median of about 3 s in the burst run (442–4,338 ms).
+
+### 4. Recommended counting strategy
+
+**Hybrid: a local conservative bound first, an exact provider count only when needed.**
+
+1. **Fast path (no network):** `bound = INSTRUCTION_TOKENS + utf8Bytes(conversation) + 8 × messages`.
+   - `INSTRUCTION_TOKENS` is the instructions' own count, measured once and pinned with a test.
+   - If `bound ≤ budget`, the request is accepted with no count. On all evidence this overestimates (≥ 1.3× here), but it rests on the unproven one-token-per-byte property, so it is called a **conservative estimate**, not a guarantee.
+   - The consequence of being wrong is bounded: at most the budget plus the small excess the bound missed, and never more than the infrastructure caps below.
+2. **Otherwise, the exact path:** call `countTokens` on the request body we are about to send and reject if `totalTokens > budget`.
+3. **countTokens unavailable** (timeout 1.5 s, no retries, non-2xx, malformed reply): **fail closed, 503**. Requests that passed the fast path don't depend on it.
+
+**Why not the alternatives:**
+
+- **Local estimation only:** under-counts by up to 82%, or must use bytes ÷ 1, which would reject ordinary English 5× too early.
+- **Count every request:** exact and simplest, but every request then depends on a second provider call (+≈ 80 ms, and its per-minute quota). The hybrid keeps short, ordinary chats off that path. **If you prefer simplicity, "count every request" is an acceptable alternative.**
+
+**Building the body:** don't capture it through a throwing `fetch` in production (that's a research technique). For text-only chats, a small pure function maps the `ModelMessage[]` (already produced for `streamText`) plus the instructions to `{ systemInstruction, contents }`. A unit test proves it equals the body the SDK sends, captured through a fake `fetch`; that equality is what makes the count exact. Revisit this when tools or files arrive. It uses a direct REST call with the existing API key, server-side only, and no new dependency.
+
+**Abuse protection for the count call:**
+
+- It runs only after the IP limiter, validation and identity, and only for requests whose bound exceeds the budget.
+- The IP limiter (10/min) bounds count calls per IP. The payload is bounded by the body limit (64 KB) and the character caps.
+- Counting doesn't consume a generation attempt. That's deliberate (a rejected request shouldn't cost quota), and the IP limiter is the guard.
+- A spike that exhausts the project's count quota degrades only near-limit requests (503), never the fast path.
+
+### 5. Proposed policy
+
+| Tier          | Max input tokens (instructions + history + new message) | Max output tokens (reasoning + answer) |
+| ------------- | ------------------------------------------------------- | -------------------------------------- |
+| Anonymous     | 4,000                                                   | 500 (today's default)                  |
+| Authenticated | 8,000                                                   | 1,000                                  |
+
+**Evaluation:**
+
+- The values are reasonable. At paid Standard prices, the worst case per request is about $0.0025 anonymous and $0.0049 authenticated, so with the daily quotas about **$0.012/day per anonymous subject** and **$0.15/day per user**.
+- `maxRetries: 1` can double a failing request's provider cost (see Open items).
+- Today an anonymous request can already cost 18k+ input tokens; the budget cuts that to 4k.
+
+**Character limits:**
+
+- **Today's 24k total characters stop authenticated users from reaching 8,000 tokens with ordinary English.** About 32k characters of English is only 5.5k tokens, and 8k tokens would take about 45k characters.
+- **Proposal:** keep character limits as **infrastructure safeguards only**, sized to bound work and payload, not cost: per user message 8,000; per assistant message 16,000; total 48,000; messages 40. The 64 KB body limit stays the outer cap, and the token budget becomes the semantic limit.
+- The values are open for review. The client-side `checkCanSend` mirror changes with them.
+
+**No trimming or summarizing in the first release:** over-budget conversations are rejected, and the user clears the chat or shortens the message.
+
+### 6. Proposed lifecycle and error contract
+
+**Lifecycle:**
+
+1. Development-only and method guards; disconnect listener.
+2. IP limiter.
+3. Validation (infrastructure character caps).
+4. Verified identity.
+5. **Server-selected policy** (tier → input and output budgets).
+6. Model resolution and `convertToModelMessages`.
+7. **Token check:** the fast-path bound, else `countTokens`. Reject over budget; 503 if counting is unavailable.
+8. Disconnect check.
+9. Quota reservation.
+10. Disconnect check.
+11. `streamText` with the tier's `maxOutputTokens`.
+
+Counting happens before reservation, so an over-budget request never uses up a daily attempt.
+
+**Error contract:**
+
+- **Status:** HTTP **413**.
+- **Body:** `{ error: 'Conversation too long', code: 'input_budget_exceeded', maxInputTokens }`.
+- **`CHAT_ERROR_CODES`** gains `input_budget_exceeded`.
+- **Frontend:** 413 is already in `REJECTED_STATUS_CODES`, so the existing composer recovery (message restored, removed from history, no Retry) and the "too long… shorten it or clear the chat" copy work **without frontend changes**. Code-specific copy can follow later.
+- **Privacy:** the actual token count is not returned (no need, and less to probe).
+- **Logs:** `tier`, `path` (`bound` | `counted`), `inputTokens` (counted path only), `budget`, `durationMs`. Never content.
+
+### 7. Trade-offs
+
+- **Security:** the budget closes the token-amplification gap above.
+  - The fast path's correctness rests on an empirical property; the counted path is exact for this shape.
+  - The count call adds a provider dependency that fails closed only for near-limit requests.
+  - Client-held history is still client-controlled (Phase 4), so the budget limits size, not authenticity.
+- **Cost:** `countTokens` appears free (unofficial; to confirm in the billing console after the first enforced week).
+- **Reliability:** +≈ 80 ms only on the counted path. Its own per-minute quota is not documented, so monitor 503s caused by counting.
+
+### 8. Proposed implementation phases (each to be approved separately)
+
+- **3.4.2 — Policy and body builder.**
+  - `CHAT_TOKEN_POLICY` (tiers, budgets, overhead constants) and the pure `ModelMessage[]` → `generateContentRequest` builder.
+  - A test proving it equals the SDK's captured body, the fast-path bound, and the infrastructure character caps.
+  - No route change.
+- **3.4.3 — Count client:** `countChatTokens()` with a direct REST call, deadline, no retries, a validated reply and classified failures. Unit tests with a fake `fetch`, plus one opt-in live check.
+- **3.4.4 — Route integration:** the lifecycle above, a tier-specific `maxOutputTokens`, the 413 contract, logs, route tests and mutation checks.
+- **3.4.5 — Frontend copy and live measurement:** optional code-specific copy, plus live route measurements of both paths.
+
+### Unresolved decisions (for review)
+
+1. Hybrid or count every request.
+2. On count failure: 503 (proposed) or accept when the byte bound passes (it already does by definition) and reject otherwise.
+3. The new infrastructure character caps.
+4. The per-message overhead constant (8 is a margin, not measured per turn).
+5. Whether to keep `maxRetries: 1`, given the doubling in worst-case cost.
+
+### Official references
+
+- Gemini API, "Understand and count tokens": https://ai.google.dev/gemini-api/docs/tokens (served from `aistudio.google.com/docs/tokens`)
+- Gemini API reference, `models.countTokens`: https://ai.google.dev/api/tokens (served from `aistudio.google.com/api-reference/tokens/count-tokens`)
+- Google Cloud, "List and count tokens" (the local tokenizer is in the Python SDK): https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/list-token
+- Google Cloud generative-ai sample, local token counting (needs a first-run download): https://github.com/GoogleCloudPlatform/generative-ai/blob/main/gemini/token-counting/local_token_counting.ipynb
+
+### Results
+
+`yarn test` 464/464; `tsc` passed; Prettier only flags the pre-existing `scripts/jobscout/seen.json`. No route code changed, so the live and build suites were not re-run for this research-only session.
 
 ---
 
@@ -1422,8 +1618,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Session 19 (PR #69 review follow-ups), then merge PR #69 (Task 3.3.4).
-2. **Proposed next (pending review):** token-based context budgets (replacing the character limits; see Open items → Phase 3) and tier-specific output-token limits. Plan first; nothing implemented.
+1. User reviews Session 20 (Task 3.4.1, token-counting research) and decides the open questions listed there.
+2. **After approval only:** implement token budgets in the phases proposed in Session 20 (3.4.2 onward).
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 
