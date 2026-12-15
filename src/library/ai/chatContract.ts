@@ -29,7 +29,9 @@ export const CHAT_STREAM_ERROR_MESSAGE = 'The assistant could not complete the r
 export const CHAT_TIMEOUT_MESSAGE = 'The assistant took too long to respond.';
 
 /**
- * Machine-readable reason for a 429 (present on every 429, absent otherwise):
+ * Machine-readable reason for a 429 ONLY (present on every 429, absent otherwise). The
+ * browser's rate-limit parser allowlists exactly these; other codes (e.g. the 413 below) are
+ * deliberately not part of this list.
  * - `rate_limited`: too many requests in a short window — the outer per-IP limiter or the
  *   visitor's per-minute tier limit.
  * - `daily_quota_exceeded`: the visitor's daily message quota is used up (resets 00:00 UTC).
@@ -48,8 +50,20 @@ export type ChatErrorCode = (typeof CHAT_ERROR_CODES)[number];
  *   when the oldest admitted request leaves the rolling minute, or 00:00 UTC. A retry at that
  *   time can still be rejected by the other limit or lose to a concurrent request.
  */
-export type ChatErrorResponse = {
-  error: string;
-  code?: ChatErrorCode;
-  retryAfterSeconds?: number;
+export type ChatErrorResponse =
+  | { error: string; code?: ChatErrorCode; retryAfterSeconds?: number }
+  | InputBudgetExceededResponse;
+
+/**
+ * 413 body when the provider-calculated preflight input count (server instructions + whole
+ * conversation) exceeds the visitor's tier budget. `maxInputTokens` is that server-selected
+ * budget; the actual count is never returned. No Retry-After: waiting doesn't help, a shorter
+ * message or a cleared chat does. The browser treats any 413 as "too long" (message restored
+ * to the composer, no Retry) and needs no field from this body.
+ */
+export const INPUT_BUDGET_EXCEEDED_CODE = 'input_budget_exceeded' as const;
+export type InputBudgetExceededResponse = {
+  error: 'Conversation too long';
+  code: typeof INPUT_BUDGET_EXCEEDED_CODE;
+  maxInputTokens: number;
 };

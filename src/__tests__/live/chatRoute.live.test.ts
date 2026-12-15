@@ -8,7 +8,9 @@
  *            Redis time; `verifyIdentity` → real Supabase Auth for every request that is not
  *            a simulated user (anonymous requests and forged tokens).
  * Mocked:    the model (a deterministic AI SDK mock — no Gemini call, no cost; any request to
- *            Google is blocked); the key namespace (pinned to `nicode:test`).
+ *            Google is blocked); the key namespace (pinned to `nicode:test`); token counting
+ *            (SIMULATED by `fakeTokenCount`: a fixed in-budget count in ~0 ms, so the
+ *            timings here exclude real `countTokens` latency — measured live in Task 3.4.5).
  * Simulated: the client IP (`x-real-ip` with VERCEL=1/VERCEL_ENV=preview stubbed in-process,
  *            restored after each test); authenticated identities (a sentinel bearer token maps
  *            to a random user ID — no Supabase test account is configured, so the
@@ -35,6 +37,14 @@ import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { toRateLimitSubject } from '@/library/rateLimit/clientIp';
 import { getKeyNamespace, pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
 import { getRedisClient } from '@/library/redis/client';
+import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
+
+// SIMULATED token counting (no Gemini traffic): every request counts as a fixed in-budget
+// number unless a test overrides `fakeTokenCount.handler`.
+vi.mock('@/library/ai/tokenCount', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/library/ai/tokenCount')>()),
+  countChatTokens: (await import('@/__tests__/helpers/fakeTokenCount')).fakeCountChatTokens,
+}));
 
 const TEST_NAMESPACE = 'nicode:test';
 const shared = vi.hoisted(() => ({
@@ -396,6 +406,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  resetFakeTokenCount();
   // Restored after every test (`unstubEnvs`). The production guard in the route is unchanged:
   // NODE_ENV must be `development` for it to answer at all.
   vi.stubEnv('NODE_ENV', 'development');

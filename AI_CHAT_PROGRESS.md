@@ -7,10 +7,118 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**.
-- **In review:** Task 3.4.3, the Gemini `countTokens` client (Sessions 23–24, branch `feature/ai-chat-token-count-client`, **PR #72**). The review approved the production client; the Session 24 live-test follow-ups are done locally and not yet committed. **Not used by `/api/chat` yet**, so no route behaviour changed.
-- **Next:** review of the Session 24 follow-ups, then merge PR #72. Task 3.4.4 (route integration) waits for approval. `/api/chat` stays **development only**.
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**.
+- **Done (pending review):** Task 3.4.4, token-budget enforcement in `/api/chat` (Session 25, branch `feature/ai-chat-token-budget-enforcement`, local and uncommitted).
+- **Next:** independent review of Task 3.4.4. Task 3.4.5 (live token-budget verification and latency measurement) waits for approval. `/api/chat` stays **development only**.
 - **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-14 — Session 25 (Task 3.4.4: token-budget enforcement in `/api/chat`)
+
+### Scope
+
+`/api/chat` now counts every admitted request with `countChatTokens` and enforces the tier's input budget before reserving quota, and generates with the tier's output cap and no SDK retries. Still **development only**. No frontend, Redis, Lua, auth, quota-policy, character-limit or body-limit change; no new dependency. Also fixed: the intermittent `auth.route.test.ts` failure from Session 24 (root cause below).
+
+### 1. Request lifecycle (`src/pages/api/chat.ts`)
+
+1. Development-only guard (404) → 2. method guard (405) → 3. disconnect listener (`res.on('close')` → route `AbortController`)
+2. IP limiter (429 `rate_limited` / 500 / 503)
+3. Validation (400; character limits and the 64 KB body limit unchanged)
+4. `verifyIdentity` (401 / 500 / 503) → disconnect check ("before generation")
+5. **Tier = `identity.outcome`** (a Supabase anonymous sign-in is `anonymous`); **token limits = `CHAT_TOKEN_POLICY.tiers[tier]`**
+6. `getChatModel()` + `convertToModelMessages()` (500 on failure) → disconnect check ("before generation")
+7. **`countChatTokens(messages, { signal })` — exactly once**, with the route's abort signal
+8. **Result and connection check:** aborted → stop silently; unavailable → 500/503 (unless the client already left); counted → log, then disconnect check ("after token count")
+9. **Budget:** `inputTokens <= maxInputTokens` passes (exactly equal is allowed); more → **413**
+10. Quota reservation (`identity.outcome` keys the subject — the same source as the tier) → 429 / 500 / 503
+11. Disconnect check ("after quota reservation"; the attempt stays consumed — no refunds)
+12. `streamText` with the tier's `maxOutputTokens` and `maxRetries: 0` → unchanged SSE handling and completion log
+
+Nothing billable happens for a request rejected earlier: no count before identity and conversion, no reservation before a successful budget check, no provider call for any rejection, and no count or generation after a known disconnect.
+
+### 2. Policy enforcement
+
+| Tier                                          | Max input tokens (preflight) | Max output tokens (`streamText`) |
+| --------------------------------------------- | ---------------------------: | -------------------------------: |
+| anonymous (incl. Supabase anonymous sign-ins) |                        4,000 |                              500 |
+| authenticated                                 |                        8,000 |                            1,000 |
+
+- The tier comes only from `verifyIdentity`; body fields (`tier`, `maxInputTokens`, `maxOutputTokens`, `model`, `system`, `userId`) and headers are ignored (validation strips them; a test sends them).
+- Counted and generated messages are the same `ModelMessage[]` array; no trimming or summarizing.
+- `maxOutputTokens: tokenLimits.maxOutputTokens` is set **after** `...CHAT_CALL_SETTINGS`, so the default (500) can't overwrite it.
+- The input limit is a **provider-calculated preflight limit**, not a guaranteed billing cap.
+
+### 3. Error contract (`src/library/ai/chatContract.ts`)
+
+- `CHAT_ERROR_CODES` / `ChatErrorCode` stay **429-only** (the browser's rate-limit parser and the route's 429 messages are unchanged).
+- New: `INPUT_BUDGET_EXCEEDED_CODE` and `InputBudgetExceededResponse`; `ChatErrorResponse` is now a union of the existing shape and the 413 shape.
+- **413:** `{ "error": "Conversation too long", "code": "input_budget_exceeded", "maxInputTokens": 4000 | 8000 }` — the server-selected budget only; never the count, provider reply or content; no `Retry-After`.
+- **Counting failures** (`{ error }` only, no `code`, no `Retry-After`):
+
+| `errorKind`                                                            | Status                          | Why                                                                                                      |
+| ---------------------------------------------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `timeout`, `network`, `redirect`, `provider-error`, `invalid-response` | **503** `Service unavailable`   | provider or network trouble                                                                              |
+| `rate-limited` (Gemini's 429)                                          | **503**                         | the project's provider limit, not the visitor's quota                                                    |
+| `configuration`                                                        | **500** `Internal server error` | our key is missing (in practice `getChatModel()` already returns 500 "Server configuration error" first) |
+| `unsupported-request`, `unexpected`                                    | **500** `Internal server error` | a defect: validated messages should always be countable; retrying won't help                             |
+
+- Existing 400, 401, 404, 405 and 429 responses are unchanged. The browser already treats any 413 as "too long" (message restored, removed from history, no Retry) — now covered by a hook test against the real route.
+
+### 4. Generation retries
+
+`maxRetries: 0` (was 1): one reservation → one provider call from our side. A test with a retryable `APICallError` (503, `isRetryable: true`) sees exactly one provider call. This does not guarantee the provider never bills a failed call, and is not a hard billing cap.
+
+### 5. Cancellation
+
+- A disconnect before counting (e.g. during conversion) → no count.
+- During counting → the route's signal aborts the count (`aborted`) → stop, nothing written.
+- A count (or failure) that completes after the disconnect → ignored: no response, no reservation, no generation.
+- During reservation / generation → unchanged (Sessions 15–16).
+
+### 6. Observability and privacy
+
+New log lines (allowlisted fields only):
+
+- `[chat] token count` (info): `tier`, `inputTokens`, `maxInputTokens`, `durationMs`
+- `[chat] input budget exceeded` (info): same fields
+- `[chat] token count unavailable` (error): `tier`, `errorKind`, `httpStatus` (when present), `durationMs`
+- `[chat] client disconnected during token count` (info): `tier`, `durationMs`; and `[chat] client disconnected after token count`
+- `[chat] completion` gains `preflightInputTokens` and `maxOutputTokens`, next to the reported `inputTokens`, for later cost accounting (not implemented).
+
+Never logged or returned: content, instructions, keys, user IDs, IPs, tokens, provider bodies, raw exceptions or abort reasons (sentinel test).
+
+### 7. Tests
+
+- **Existing suites that run the route** (`chat.test.ts`, `auth.route`, `rateLimit.route`, `quota.route`, `chatClient`, `ModelChat`, `useChatSession`, and the live `chatRoute` suite): token counting is replaced by `helpers/fakeTokenCount.ts` (SIMULATED: a fixed in-budget count, no Gemini traffic; state on `globalThis` so suites using `vi.resetModules()` share it). **No existing assertion was changed.** The live route suite's fetch guard still refuses any Gemini URL as an isolation violation, and its timings now explicitly exclude real counting latency.
+- **New `tokenBudget.route.test.ts` (36):** admission order (count after identity + conversion, before quota and provider; no count on 404, 405, IP 429, 400, 401, Auth 503, model-configuration 500, conversion 500; a quota-limited request is still counted — the documented abuse surface); boundaries 3,999 / 4,000 / 4,001 and 7,999 / 8,000 / 8,001; output caps 500 / 1,000; Supabase anonymous sign-in → anonymous policy; spoofed body and headers ignored; all 9 counting failure kinds (10 cases); cancellation before, during and after counting; same messages counted and generated; no retry; completion log fields; privacy sentinels.
+- **New hook test:** a real-route 413 restores the message, keeps earlier turns, offers no Retry, no resend, no provider call.
+- **Mutation checks (route): 16/16 caught** — counting skipped; counting before authentication; quota reserved before counting; `<` instead of `<=`; budget off by one; always-authenticated policy; always-anonymous policy; counting failure ignored; cancellation during count ignored; disconnect after count ignored; signal not passed; output cap not tier-specific; retries restored; generation after a 413; count leaked in the 413 body; Gemini 429 mapped to 500.
+
+### 8. Intermittent `auth.route.test.ts` failure — root cause and fix
+
+- **Failing assertion (Session 24):** `expected 401 to be 429` — the 11th request in "checks the rate limit first and validation second" was admitted by the IP limiter, reached Auth (fake token → 401).
+- **Root cause:** `@upstash/ratelimit`'s sliding window keys each request by the fixed bucket `Math.floor(Date.now() / 60_000)`. The test reads the real wall clock, so when its 11 sequential requests straddle a minute boundary the count starts over: `fakeUpstash` ignores the previous window entirely, and even the real script would admit extra requests right after a boundary (it floors the previous window's weighted count). Machine load only changes how long the sequence takes, i.e. how often it crosses.
+- **Reproduced deterministically on the unchanged code:** moving the clock forward one window after the 6th request fails the test with exactly `expected 401 to be 429`; without the move it passes.
+- **Fix (test-only, assertions unchanged):** `pinClockToWindowMiddle()` in `fakeUpstash.ts` freezes `Date` (only; real timers keep running) in the middle of the current window. Applied in `auth.route`, `rateLimit.route` and `quota.route` (the suites that count sequential limiter requests; `quota.route`'s "one IP, 10 users" test had the same exposure) and the new suite. The fake's documentation now states the limitation.
+- **After the fix:** the three suites passed 15 consecutive runs, and the full suite passed 3 consecutive runs.
+
+### Results
+
+| Check                                           | Result                                                                                            |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `yarn test`                                     | **614/614** (577 + 36 + 1)                                                                        |
+| `yarn tsc --noEmit` / `tsc -p scripts/research` | pass / pass                                                                                       |
+| `next build`                                    | pass                                                                                              |
+| `yarn test:live` (Gemini disabled)              | **50 passed, 3 skipped** (Auth test-account skip + 2 opt-in Gemini tests); 0 isolation violations |
+| Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json`                                        |
+| ESLint                                          | not run (pre-existing breakage)                                                                   |
+
+### Limitations
+
+- Real counting latency in the route is not measured yet (the live route suite simulates counting) — Task 3.4.5.
+- **Still mandatory before public deployment:** aggregate protection for counting, which precedes quota reservation (a quota-exhausted client can still cause counts, bounded per IP by the limiter only).
+- Still pending: manual browser auth smoke tests; no dedicated Supabase test account.
 
 ---
 
@@ -61,7 +169,7 @@ Repeated once, to prove the real SDK's request URLs pass the new allowlist: **4 
 | Gemini live check (opted in)                    | 2/2, 4 counts + 2 generations                              |
 | Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json` |
 
-**Intermittent existing test (not changed):** `auth.route.test.ts` › "checks the rate limit first and validation second" failed once in 10 full runs and passed alone and in the other 9. It sends 10 sequential requests through the local HTTP adapter; neither it nor the route was touched, and the new tests share no state with it. Recorded for a later look; not investigated further here.
+**Intermittent existing test (not changed here; root cause found and fixed in Session 25):** `auth.route.test.ts` › "checks the rate limit first and validation second" failed once in 10 full runs and passed alone and in the other 9. It sends 10 sequential requests through the local HTTP adapter; neither it nor the route was touched, and the new tests share no state with it. Recorded for a later look; not investigated further here.
 
 ### Limitations
 
@@ -1931,8 +2039,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Review of Session 24 (PR #72 live-test follow-ups), then merge PR #72.
-2. **After approval only:** Task 3.4.4, route integration: count with `countChatTokens` after identity and before quota reservation, reject over the tier's `maxInputTokens` with 413 `input_budget_exceeded`, 503 when counting is unavailable, the tier's `maxOutputTokens`, `maxRetries: 0`, logs and route tests (Session 20 §6, revised by Sessions 21 and 23). Later: 3.4.5 frontend copy and live measurement.
+1. Independent review of Session 25 (Task 3.4.4: token-budget enforcement in `/api/chat`).
+2. **After approval only:** Task 3.4.5, live verification of the integrated route with real `countTokens` (opt-in, bounded) and latency measurement of the counting step; optional code-specific frontend copy for `input_budget_exceeded`.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 
@@ -1947,8 +2055,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 **Phase 3**
 
 - ~~**Token-based context budgets:** replace character limits (24k chars ≈ 6k tokens) with token budgets per tier, and decide between trimming history and rejecting. Account for the system prompt overhead (~120 input tokens per turn).~~ **Researched in Sessions 20–21:** count every request with `countTokens` and reject over budget (no trimming); the character limits stay as infrastructure safeguards; 24k characters can be 18k+ tokens, not 6k. Implementation: Task 3.4.2 onward, after approval.
-- **Counting before quota reservation (before public deployment):** a client with an exhausted generation quota can still cause one `countTokens` call per request that passes the IP limiter. Needs aggregate protection (global limits, or a cheap quota pre-check before counting). See Session 21 §3.
-- **Provider retries in the future global spend limit:** `streamText` runs with `maxRetries: 1`, so one admitted attempt (one quota reservation) can make **up to 2 billable provider calls** when the first call fails with a retryable error. The tier quotas count attempts, not provider calls. A global spend limit must count, or bound, each provider call and its tokens, including failed calls billed before they error, and must not assume one call per reservation. Session 21 recommends `maxRetries: 0` at route integration (Task 3.4.4).
+- **Counting before quota reservation (before public deployment; now live in the route, Session 25):** a client with an exhausted generation quota can still cause one `countTokens` call per request that passes the IP limiter (a route test documents this). Needs aggregate protection (global limits, or a cheap quota pre-check before counting). See Session 21 §3.
+- **Provider retries in the future global spend limit:** ~~`streamText` runs with `maxRetries: 1`~~ (Session 25: now `maxRetries: 0`; the points below still apply to provider-side billing of failed calls), so one admitted attempt (one quota reservation) can make **up to 2 billable provider calls** when the first call fails with a retryable error. The tier quotas count attempts, not provider calls. A global spend limit must count, or bound, each provider call and its tokens, including failed calls billed before they error, and must not assume one call per reservation. Session 21 recommends `maxRetries: 0` at route integration (Task 3.4.4).
 - **Cost accounting for aborted and timed-out generations:** no usage is reported (the provider never sends a final `finish`), yet generated tokens are billed. Estimate them, e.g. from streamed text length plus input size, and flag the entries as estimates.
 - Supabase server-side verification (Bearer token planned), rate limiting, spend cap, correlation IDs in logs.
 - ~~**Redis failure policy**~~: **resolved in Session 8.** Fail closed (503) with a 1 s operation budget. Keys use HMAC-SHA256 pseudonyms.

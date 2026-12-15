@@ -25,6 +25,14 @@ import {
   resetBrowserAuth,
   textReply,
 } from '@/__tests__/chat/testUtils';
+import { fakeTokenCount, resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
+
+// SIMULATED token counting (no Gemini traffic): every request counts as a fixed in-budget
+// number unless a test overrides `fakeTokenCount.handler`.
+vi.mock('@/library/ai/tokenCount', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/library/ai/tokenCount')>()),
+  countChatTokens: (await import('@/__tests__/helpers/fakeTokenCount')).fakeCountChatTokens,
+}));
 
 // The limiter itself is covered by rateLimit.route.test.ts. Here its decision is set per test
 // (allowed by default) so the real route produces genuine 429/503 responses for the UI.
@@ -91,6 +99,7 @@ async function start(customHandler: NextApiHandler = handler) {
 }
 
 beforeEach(() => {
+  resetFakeTokenCount();
   vi.stubEnv('NODE_ENV', 'development');
   rateLimit.decision = ALLOWED;
   quota.decision = undefined;
@@ -371,6 +380,37 @@ describe('useChatSession quota rejections from the real route', () => {
       expect(model.doStreamCalls).toHaveLength(2);
     },
   );
+});
+
+describe('useChatSession input-budget rejection from the real route', () => {
+  it('on a 413 input_budget_exceeded, restores the message, keeps earlier turns, offers no Retry', async () => {
+    const model = scriptedModel([fixed(textReply('First answer.'))]);
+    vi.mocked(getChatModel).mockReturnValue(model);
+    await start();
+    const { result } = renderHook(() => useChatSession());
+    act(() => result.current.setDraft('First question'));
+    await act(() => result.current.send());
+
+    // SIMULATED preflight count over the anonymous budget (4,000).
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_001, durationMs: 1 });
+    act(() => result.current.setDraft('A very long follow-up'));
+    await act(() => result.current.send());
+
+    await waitFor(() =>
+      expect(texts(result.current.messages)).toEqual([
+        'user:First question',
+        'assistant:First answer.',
+      ]),
+    );
+    expect(result.current.errorMessage).toBe(
+      'Your message could not be sent because it or the conversation is too long. Shorten it or clear the chat.',
+    );
+    expect(result.current.draft).toBe('A very long follow-up');
+    expect(result.current.canRetry).toBe(false);
+    await act(() => sleep(200)); // no automatic resend
+    expect(backend.requests).toHaveLength(2);
+    expect(model.doStreamCalls).toHaveLength(1); // no provider call for the rejected turn
+  });
 });
 
 describe('useChatSession authentication', () => {

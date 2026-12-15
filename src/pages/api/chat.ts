@@ -1,13 +1,15 @@
 /**
  * Streaming chat endpoint.
  *
- * DEVELOPMENT ONLY until the remaining Phase 3 cost controls (token budgets, a global spend
- * cap) and deployment work are done.
+ * DEVELOPMENT ONLY until the remaining Phase 3 cost controls (aggregate protection for token
+ * counting, a global spend cap) and deployment work are done.
  *
  * Flow: rate limit (per IP, fail closed) → validate → verify identity (Bearer, optional) →
- * resolve model and convert messages (non-billable) → reserve the visitor's quota (per tier,
- * atomic, fail closed) → streamText (server-controlled settings) → UI message stream piped to
- * the Node response as SSE (the format `useChat` consumes).
+ * tier → token policy → resolve model and convert messages (non-billable) → count input
+ * tokens with Gemini `countTokens` (fail closed) → enforce the tier's input budget (413) →
+ * reserve the visitor's quota (per tier, atomic, fail closed) → streamText with the tier's
+ * output cap (server-controlled settings, no SDK retries) → UI message stream piped to the
+ * Node response as SSE (the format `useChat` consumes).
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
 import {
@@ -28,13 +30,22 @@ import { CHAT_CALL_SETTINGS, CHAT_TIMEOUT, getChatModel } from '@/library/ai/mod
 import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
 import { parseChatRequest } from '@/library/ai/validation';
 import { classifyAiError, logAiError } from '@/library/ai/errors';
-import { CHAT_STREAM_ERROR_MESSAGE, CHAT_TIMEOUT_MESSAGE } from '@/library/ai/chatContract';
+import {
+  CHAT_STREAM_ERROR_MESSAGE,
+  CHAT_TIMEOUT_MESSAGE,
+  INPUT_BUDGET_EXCEEDED_CODE,
+} from '@/library/ai/chatContract';
 import type { ChatErrorCode, ChatErrorResponse } from '@/library/ai/chatContract';
+import { CHAT_TOKEN_POLICY } from '@/library/ai/tokenPolicy';
+import type { ChatTokenLimits } from '@/library/ai/tokenPolicy';
+import { countChatTokens } from '@/library/ai/tokenCount';
+import type { TokenCountUnavailableKind } from '@/library/ai/tokenCount';
 import { resolveRateLimitSubject } from '@/library/rateLimit/clientIp';
 import { checkChatRateLimit } from '@/library/rateLimit/chatRateLimit';
 import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
 import { reserveChatQuota } from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
+import type { ChatQuotaTier } from '@/library/rateLimit/policy';
 import { verifyIdentity } from '@/library/auth/verifyIdentity';
 import type { IdentityResult } from '@/library/auth/verifyIdentity';
 
@@ -90,8 +101,14 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
   // The client may have left while the rate-limit or identity check was pending.
   if (clientLeft(abortController.signal, 'before generation')) return;
 
+  // The tier comes only from server-side verification (a Supabase anonymous sign-in is
+  // 'anonymous'), never from the request. The same tier selects the token budgets below and
+  // keys the quota reservation.
+  const tier: ChatQuotaTier = identity.outcome;
+  const tokenLimits: ChatTokenLimits = CHAT_TOKEN_POLICY.tiers[tier];
+
   // Everything that can fail without cost happens before the quota is reserved, so a
-  // configuration or conversion error never uses up a visitor's attempt.
+  // configuration, conversion, counting or budget failure never uses up a visitor's attempt.
   let model: LanguageModel;
   let messages: ModelMessage[];
   try {
@@ -103,7 +120,19 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
   }
   if (clientLeft(abortController.signal, 'before generation')) return;
 
-  // The tier and subject come only from server-side verification, never from the request.
+  // Exactly one provider-calculated preflight count of the request generation will send
+  // (instructions + every converted message), before any quota is reserved. The route's
+  // signal cancels it on disconnect. Over budget → 413; counting unavailable → fail closed.
+  const preflight = await enforceInputBudget(
+    messages,
+    tier,
+    tokenLimits,
+    abortController.signal,
+    res,
+  );
+  if (preflight === undefined) return;
+
+  // Keyed on the same `identity.outcome` as `tier` (the token policy), so both always agree.
   // `ipSubject` is defined here: `enforceRateLimit` fails closed without one (and '' would
   // fail closed again in the quota store as `invalid-subject`).
   const quotaSubject: QuotaSubject =
@@ -122,16 +151,23 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     startedAt: Date.now(),
     hasError: false,
     aborted: false,
-    identity: identity.outcome,
+    identity: tier,
+    preflightInputTokens: preflight.inputTokens,
+    maxOutputTokens: tokenLimits.maxOutputTokens,
   };
 
   try {
     const result = streamText({
       model,
-      ...CHAT_CALL_SETTINGS, // reasoning + maxOutputTokens: server-controlled only
+      ...CHAT_CALL_SETTINGS, // reasoning: server-controlled only
+      // After the spread, so the tier's cap always wins over the default. Covers reasoning and
+      // answer tokens; enforced by the provider.
+      maxOutputTokens: tokenLimits.maxOutputTokens,
       instructions: CHAT_INSTRUCTIONS,
-      messages,
-      maxRetries: 1,
+      messages, // the same messages that were counted
+      // No SDK retries: one reservation → one provider call from us. (Not a hard billing cap:
+      // the provider may still bill a failed call, and its own internals are out of our view.)
+      maxRetries: 0,
       timeout: CHAT_TIMEOUT,
       abortSignal: abortController.signal,
       // Must be overridden: the SDK default is `console.error(error)`, which would log the
@@ -261,6 +297,89 @@ async function enforceQuota(
   return false;
 }
 
+/**
+ * Counts the conversation once and enforces the tier's input budget. Returns the preflight
+ * result if generation may proceed; otherwise `undefined`, with the response already sent —
+ * or deliberately not sent when the client has disconnected (there is no one to send it to).
+ * Logs allowlisted fields only: tier, outcome, counts, budget, fixed kinds, status, duration.
+ */
+async function enforceInputBudget(
+  messages: ModelMessage[],
+  tier: ChatQuotaTier,
+  limits: ChatTokenLimits,
+  signal: AbortSignal,
+  res: NextApiResponse<ErrorResponse>,
+): Promise<{ inputTokens: number } | undefined> {
+  const { maxInputTokens } = limits;
+  const count = await countChatTokens(messages, { signal });
+
+  if (count.outcome === 'aborted') {
+    console.info('[chat] client disconnected during token count', {
+      tier,
+      durationMs: count.durationMs,
+    });
+    return undefined;
+  }
+
+  if (count.outcome === 'unavailable') {
+    console.error('[chat] token count unavailable', {
+      tier,
+      errorKind: count.errorKind,
+      ...(count.httpStatus !== undefined && { httpStatus: count.httpStatus }),
+      durationMs: count.durationMs,
+    });
+    // The client may have left meanwhile; then there is nobody to answer.
+    if (signal.aborted) return undefined;
+    const status = TOKEN_COUNT_FAILURE_STATUS[count.errorKind];
+    res.status(status).json({ error: TOKEN_COUNT_FAILURE_MESSAGES[status] });
+    return undefined;
+  }
+
+  const { inputTokens } = count;
+  // Exactly the budget is allowed; one token more is not.
+  const withinBudget = inputTokens <= maxInputTokens;
+  console.info(withinBudget ? '[chat] token count' : '[chat] input budget exceeded', {
+    tier,
+    inputTokens,
+    maxInputTokens,
+    durationMs: count.durationMs,
+  });
+  if (clientLeft(signal, 'after token count')) return undefined;
+  if (!withinBudget) {
+    // The budget only — never the count, the provider reply or any submitted content.
+    res.status(413).json({
+      error: 'Conversation too long',
+      code: INPUT_BUDGET_EXCEEDED_CODE,
+      maxInputTokens,
+    });
+    return undefined;
+  }
+  return { inputTokens };
+}
+
+/**
+ * Counting failures fail closed. 503: the provider or network (including an upstream Gemini
+ * 429 — the project's limit, not the visitor's, so no Retry-After and no rate-limit code).
+ * 500: our own configuration (missing key) or a defect (a message shape the builder can't
+ * count after validation, or a bug in the client); retrying won't help.
+ */
+const TOKEN_COUNT_FAILURE_STATUS: Record<TokenCountUnavailableKind, 500 | 503> = {
+  configuration: 500,
+  'unsupported-request': 500,
+  unexpected: 500,
+  timeout: 503,
+  network: 503,
+  redirect: 503,
+  'rate-limited': 503,
+  'provider-error': 503,
+  'invalid-response': 503,
+};
+
+const TOKEN_COUNT_FAILURE_MESSAGES = {
+  500: 'Internal server error',
+  503: 'Service unavailable',
+} as const;
+
 const TOO_MANY_REQUESTS_MESSAGES: Record<ChatErrorCode, string> = {
   rate_limited: 'Too many requests',
   daily_quota_exceeded: 'Daily message limit reached',
@@ -277,7 +396,10 @@ function sendTooManyRequests(
 }
 
 /** True (and logged) if the client has disconnected; the caller must then stop. */
-function clientLeft(signal: AbortSignal, stage: 'before generation' | 'after quota reservation') {
+function clientLeft(
+  signal: AbortSignal,
+  stage: 'before generation' | 'after token count' | 'after quota reservation',
+) {
   if (signal.aborted) console.info(`[chat] client disconnected ${stage}`);
   return signal.aborted;
 }
@@ -323,8 +445,11 @@ export type GenerationOutcome = 'completed' | 'failed' | 'timed-out' | 'aborted'
 
 type GenerationState = {
   startedAt: number;
-  /** Logged as the kind only — never the user ID. */
-  identity: 'anonymous' | 'authenticated';
+  /** The verified tier, logged as the kind only — never the user ID. */
+  identity: ChatQuotaTier;
+  /** Gemini's preflight count of this request, to compare with reported usage later. */
+  preflightInputTokens: number;
+  maxOutputTokens: number;
   hasError: boolean;
   error?: unknown;
   aborted: boolean;
@@ -400,6 +525,8 @@ function logCompletion(state: GenerationState, isCancelled: boolean) {
     ...(outcome === 'failed' && state.hasError && { errorKind: classifyAiError(state.error) }),
     finishReason: end?.finishReason,
     durationMs: Date.now() - state.startedAt,
+    preflightInputTokens: state.preflightInputTokens,
+    maxOutputTokens: state.maxOutputTokens,
     // Absent for aborted/timed-out streams: the provider never sent final usage (Phase 3 item).
     inputTokens: end?.usage.inputTokens,
     outputTokens: end?.usage.outputTokens, // includes reasoning tokens

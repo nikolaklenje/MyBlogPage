@@ -19,6 +19,14 @@ import {
   ModelConfigurationError,
   getChatModel,
 } from '@/library/ai/model';
+import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
+
+// SIMULATED token counting (no Gemini traffic): every request counts as a fixed in-budget
+// number unless a test overrides `fakeTokenCount.handler`.
+vi.mock('@/library/ai/tokenCount', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/library/ai/tokenCount')>()),
+  countChatTokens: (await import('@/__tests__/helpers/fakeTokenCount')).fakeCountChatTokens,
+}));
 
 // Mutable stand-in for CHAT_TIMEOUT so timeout tests can use millisecond budgets (no waiting
 // 15s, no live requests). The route reads the object at call time, so per-test changes apply.
@@ -87,6 +95,7 @@ let baseUrl = '';
 let server: TestApiServer;
 
 beforeEach(async () => {
+  resetFakeTokenCount();
   vi.stubEnv('NODE_ENV', 'development');
   Object.assign(testTimeout, PRODUCTION_TIMEOUT);
   quota.decision = undefined;

@@ -21,6 +21,14 @@ import {
 import type { ReplyEnding } from '@/library/chat/messages';
 import { startApiServer } from '@/__tests__/helpers/apiServer';
 import type { TestApiServer } from '@/__tests__/helpers/apiServer';
+import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
+
+// SIMULATED token counting (no Gemini traffic): every request counts as a fixed in-budget
+// number unless a test overrides `fakeTokenCount.handler`.
+vi.mock('@/library/ai/tokenCount', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/library/ai/tokenCount')>()),
+  countChatTokens: (await import('@/__tests__/helpers/fakeTokenCount')).fakeCountChatTokens,
+}));
 
 const testTimeout = vi.hoisted(() => ({ totalMs: 60_000, firstChunkMs: 15_000, chunkMs: 15_000 }));
 
@@ -110,6 +118,7 @@ function createChat(messages: UIMessage[] = []) {
 const lastText = (chat: Chat<UIMessage>) => getMessageText(chat.messages.at(-1)!);
 
 beforeEach(async () => {
+  resetFakeTokenCount();
   vi.stubEnv('NODE_ENV', 'development');
   Object.assign(testTimeout, { totalMs: 60_000, firstChunkMs: 15_000, chunkMs: 15_000 });
   vi.spyOn(console, 'info').mockImplementation(() => {});

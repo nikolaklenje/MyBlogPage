@@ -27,6 +27,15 @@ import type { FakeSupabaseAuth } from '@/__tests__/helpers/fakeSupabaseAuth';
 import { dayKey, getChatQuotaKeyBase, utcDay } from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
+import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
+import { pinClockToWindowMiddle } from '@/__tests__/helpers/fakeUpstash';
+
+// SIMULATED token counting (no Gemini traffic): every request counts as a fixed in-budget
+// number unless a test overrides `fakeTokenCount.handler`.
+vi.mock('@/library/ai/tokenCount', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/library/ai/tokenCount')>()),
+  countChatTokens: (await import('@/__tests__/helpers/fakeTokenCount')).fakeCountChatTokens,
+}));
 
 // The real conversion, optionally held open by a test (`conversion.gate`) so a disconnect can
 // be placed deterministically between conversion and reservation.
@@ -115,6 +124,8 @@ async function startServer() {
 }
 
 beforeEach(async () => {
+  resetFakeTokenCount();
+  pinClockToWindowMiddle(); // sequential limiter counts must not cross a minute boundary
   vi.stubEnv('NODE_ENV', 'development');
   // A simulated Vercel deployment: `x-real-ip` is the trusted client IP, so tests can vary it.
   vi.stubEnv('VERCEL', '1');
@@ -136,6 +147,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await server.close();
 });
 

@@ -17,6 +17,15 @@ import {
   json,
 } from '@/__tests__/helpers/fakeUpstash';
 import type { FakeUpstash } from '@/__tests__/helpers/fakeUpstash';
+import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
+import { pinClockToWindowMiddle } from '@/__tests__/helpers/fakeUpstash';
+
+// SIMULATED token counting (no Gemini traffic): every request counts as a fixed in-budget
+// number unless a test overrides `fakeTokenCount.handler`.
+vi.mock('@/library/ai/tokenCount', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/library/ai/tokenCount')>()),
+  countChatTokens: (await import('@/__tests__/helpers/fakeTokenCount')).fakeCountChatTokens,
+}));
 
 vi.mock('@/library/ai/model', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/ai/model')>();
@@ -73,6 +82,8 @@ async function startServer() {
 }
 
 beforeEach(async () => {
+  resetFakeTokenCount();
+  pinClockToWindowMiddle(); // sequential limiter counts must not cross a minute boundary
   vi.stubEnv('NODE_ENV', 'development');
   observeRequest = undefined;
   fake = installFakeUpstash();
@@ -87,6 +98,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await server.close();
 });
 
