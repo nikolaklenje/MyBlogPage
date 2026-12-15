@@ -7,9 +7,206 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**.
-- **Done (pending review):** Task 3.3.3, frontend quota handling (Session 17, branch `feature/ai-chat-quota-frontend`, local and uncommitted).
-- **Next:** review of 3.3.3, then 3.3.4 (live end-to-end measurement through the route). `/api/chat` stays **development only**.
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**.
+- **In review:** Task 3.3.4, live end-to-end quota verification and measurement (Session 18, **PR #69**). The review found the architecture, isolation, verification and measurement approach sound. Its follow-ups are addressed in Session 19 (local, uncommitted), and the PR waits to be merged.
+- **Next (proposed, pending review):** token-based context budgets and tier-specific output limits. `/api/chat` stays **development only**.
+
+---
+
+## 2026-12-14 — Session 19 (Task 3.3.4: PR #69 review follow-ups)
+
+The PR #69 review found the architecture, Redis isolation, quota verification and measurement approach sound, and asked for five focused fixes. Only `src/__tests__/live/chatRoute.live.test.ts` and this log changed. No production code, policy or dependency changed.
+
+### 1. The daily test no longer misjudges UTC midnight
+
+- **Before:** the expected Retry-After came from the seeding timestamp with a fixed ±5 s tolerance. A correct reply after a real midnight (≈ 86,400 s) would have failed against an expectation of ≈ 2 s.
+- **Now:** Redis `TIME` is read just before and just after **each** measured request (tagged `setup`, so excluded from metrics). The reply must lie in `dailyRetryRanges(before, after)`:
+  - **Same UTC day:** one exact interval, `[ceil((M − after)/1000), ceil((M − before)/1000)]`, where M is the next 00:00 UTC.
+  - **Across a midnight:** one interval per side (≈ 1 s before it, ≈ 86,400 s after it), with nothing in between. The crossing is logged.
+- Both seeded counters (today and tomorrow, 300 s TTL, so they survive 00:00) must still equal the limit, and the minute log must be empty.
+
+### 2. The admission count handles a midnight rollover
+
+- The counter and the minute log are read **between** two Redis `TIME` reads.
+- **Same day:** the daily count is exactly 1.
+- **Rollover:** the old day's key may already have expired at 00:00 (`EXAT`), so only `old + new ≤ 1` is asserted and the event is logged. This follows `chatQuota.live.test.ts`.
+- **Always:** the minute log `ZCARD` is exactly 1 (it doesn't depend on midnight).
+- The route path still uses Redis's own clock; nothing is simulated.
+
+### 3. Terminology
+
+The row is now **"first measured chat request (anonymous)"**. Redis setup calls (TIME) precede it, so it does not measure connection, DNS or TLS establishment. Session 18's wording is corrected above. Simulated authenticated identity and genuine Supabase verification are still reported separately.
+
+### 4. No credential exposure on failure
+
+- **Privacy test:** every sensitive value (IPs, `/64` subjects, IP and user pseudonyms, user IDs, tokens, the test key prefix, both HMAC secrets, the Upstash token and URL) gets a fixed label. The assertion compares only the list of leaked **labels**, so a failure prints `user ID #3`, never the value or the captured logs.
+- **Isolation test:** key-prefix and secret checks are now booleans with fixed messages.
+- **`afterAll`:** `vi.unstubAllGlobals()` now runs in `finally`, so the network instrumentation is removed even if cleanup or reporting throws. The final assertions use fixed messages.
+
+### 5. Concurrent measurements are aggregate only
+
+`send()` attributes network calls and the provider start by array offset, which is only valid for **sequential** requests. Concurrent requests now pass `{ concurrent: true }`, which leaves per-request calls empty and the provider start unset. The batch table reports only aggregate Upstash HTTP counts, EVAL fallbacks, provider calls (= the limit) and client-measured totals. Per-request network attribution under concurrency is a documented non-goal.
+
+### Deterministic boundary coverage (no network, no waiting for midnight)
+
+There are 4 new tests of `dailyRetryRanges` in the same file:
+
+- same-day intervals, including exactly 00:00 and 1 ms before it
+- a crossing of midnight that accepts 1 s and 86,400 s but rejects 0, 2, 43,200, 86,399 and 86,401
+- a wider crossing
+- a reproduction showing that the old ±5 s rule would reject a correct post-midnight reply
+- invalid intervals.
+
+### Results
+
+| Check                          | Result                                                                                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `chatRoute.live.test.ts` alone | **16/16**, 3 consecutive runs, plus the full live run; 162 keys recorded, **0 remaining**, **0 isolation violations** each time |
+| `yarn test:live`               | **50 passed, 1 skipped** (34 + 16; the skip is the existing Auth test-account case)                                             |
+| `yarn test`                    | **464/464**                                                                                                                     |
+| `yarn tsc --noEmit`            | Passed                                                                                                                          |
+| `prettier --check .`           | Only the pre-existing, untouched `scripts/jobscout/seen.json`                                                                   |
+
+**Corrected and current measurements:**
+
+- **First measured chat request:** run medians 81 / 70 / 67 / 66 ms total (the 3 standalone runs plus the full live run).
+- **Full category table, captured for the full live run only** (medians, n as in Session 18):
+  - anonymous admitted 55 ms (IP limiter 22, quota 21)
+  - authenticated admitted (simulated) 56 ms
+  - minute-limited 46 ms, daily-limited 45 ms
+  - IP-limited by Redis 24 ms, block cache 1 ms
+  - forged token → 401 with real Supabase 68 ms (Supabase 47 ms).
+- **Concurrent batches** (aggregate only): anonymous ×6 in 52–61 ms wall time, authenticated ×8 in 56–77 ms, across 4 runs.
+- All within the Session 18 ranges. Upstash HTTP per request, EVAL fallbacks (0) and the billable-command **estimates** are unchanged.
+
+**Remaining limitations** are unchanged from Session 18: a local adapter rather than Vercel, no genuine-session measurement without a Supabase test account, and small samples.
+
+---
+
+## 2026-12-14 — Session 18 (Task 3.3.4: live end-to-end quota verification and measurement)
+
+### Scope
+
+Testing and measurement only. No production code changed: the route, its development-only guard, the limiter, the quota store, Lua, the policy, authentication and the frontend are untouched. No new dependencies. New file: `src/__tests__/live/chatRoute.live.test.ts` (12 tests, part of `yarn test:live`; 16 after the Session 19 review fixes).
+
+### Test architecture
+
+The suite runs the real `/api/chat` handler on the local `node:http` adapter (`helpers/apiServer.ts`). That is **not** Next.js or a Vercel deployment: no Next middleware, body-parser limits or Vercel edge/network hops.
+
+| Dependency                                                          | Status                                                                                                         |
+| ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Route handler, its order of checks, error contract                  | **Real**                                                                                                       |
+| IP limiter (`@upstash/ratelimit`) and its in-memory block cache     | **Real**                                                                                                       |
+| Quota store and Lua script, `@upstash/redis` over HTTPS, Redis time | **Real** (live Upstash, us-east-1)                                                                             |
+| `verifyIdentity` → Supabase Auth                                    | **Real** for anonymous requests and forged tokens                                                              |
+| Authenticated identity                                              | **Simulated:** a sentinel bearer token maps to a random user ID (no Supabase test account is configured)       |
+| Client IP                                                           | **Simulated:** `x-real-ip` with `VERCEL=1` / `VERCEL_ENV=preview` stubbed in-process, restored after each test |
+| Model                                                               | **Mocked:** a deterministic AI SDK `MockLanguageModelV4`. No Gemini call; requests to Google are blocked       |
+| Key namespace                                                       | **Mocked:** `getKeyNamespace` pinned to `nicode:test` (see Isolation)                                          |
+
+**Authenticated coverage:** the authenticated _tier_ is exercised end to end against real Redis, but genuine Supabase sessions are not. Real Supabase coverage here is the 401 for well-formed forged tokens. The existing live Auth suite (and its documented skip) is unchanged.
+
+### Isolation and cleanup
+
+- **Namespace:** the route must run with `NODE_ENV=development` (its guard is kept), which would normally key everything under `nicode:development:`, where real development counters live. A test-only `vi.mock` of `getKeyNamespace` pins it to `nicode:test`.
+- **Temporary secret:** a random 32-byte HMAC secret for each run. No pseudonym can match a real visitor's, and the first test asserts that it is in use and differs from the configured one.
+- **Fetch guard, asserted before any route traffic:** every Upstash command passes a guard that **throws instead of forwarding** if:
+  - any key falls outside `nicode:test:`
+  - the command is not on a small allowlist
+  - a non-`TIME` command has no key.
+
+  A deliberate `nicode:development:` probe is refused with no request sent.
+
+- **Recording and cleanup:** only keys this suite actually sent are recorded. `afterAll` deletes exactly those (`DEL` in chunks; no SCAN, FLUSH or patterns), then checks `EXISTS` = 0. It runs even when a test failed. The guard's own violation counter must be 0.
+- **Measured traffic:** seeding, verification reads and cleanup are tagged `setup` and excluded from all measurements.
+- **Logs:** route logs are captured, and the last test checks that none contains an IP, `/64` subject, user ID, token, pseudonym, `nicode:test:` key, the temporary secret or the Upstash token. The suite prints only counts and timings.
+- **Results:** 162 keys recorded per run, **0 remaining** after cleanup, **0 isolation violations**, on all 4 runs (and the full live run).
+- **Bounded traffic:** about 75 route requests per run, about 135 request-path Upstash HTTP calls, and 29 setup commands.
+
+### Functional verification (all against live Redis, real Redis time)
+
+- **Admitted, anonymous (7) and authenticated (6):**
+  - 200 with streamed text.
+  - Exactly one IP-limiter `EVALSHA` and one quota `EVALSHA`, in that order, with both finished **before the provider started** (timestamps at the fetch boundary versus the mock's `doStream`).
+  - Exactly one reservation: the day counter equals 1, read on Redis's day; a real midnight in between is handled.
+  - Anonymous requests went through the real `verifyIdentity` path (no credentials).
+- **Minute limits:** anonymous → exactly 2, then `rate_limited` (minute log ZCARD = 2); authenticated → exactly 5, then `rate_limited` (ZCARD = 5). Retry-After header equals the body, within (0, 60].
+- **Daily quota:** Redis's current and next day were seeded at 5 (anonymous) or 30 (authenticated) with a 300 s TTL.
+  - The result is `daily_quota_exceeded`, with Retry-After equal to the body and within 5 s of Redis's next midnight.
+  - The counter is unchanged and the minute log is empty, so the rejections wrote nothing.
+- **Outer IP limiter:** 10 fresh simulated users from one IP → 10 admitted. The 11th gets `rate_limited` from the IP limiter: one limiter call, **no quota call**, no provider call. 3 more are served from the block cache with **0 Upstash calls**. The test waits if fewer than 15 s remain in the limiter's fixed window, so the window boundary can't blur the count.
+- **Concurrency:**
+  - 6 parallel anonymous requests → exactly 2 admitted, 4 `rate_limited`.
+  - 8 parallel requests from one user → exactly 5.
+  - In both, the minute ZCARD and the provider-call count equal the limit.
+- **Real Supabase:** a well-formed forged token → **401** with one Auth call and no reservation.
+- **No rejected request reached the provider.**
+
+### Latency (informational; no thresholds asserted)
+
+Local machine → Upstash us-east-1 and Supabase; local HTTP server, mock model with no artificial delay. The values below are **medians across 4 runs**; each cell gives the spread of the run medians, and within a run n per category is 1–7. **p95 isn't reported:** with n ≤ 7 per run it would just be the maximum.
+
+| Category (n per run)                       | Total HTTP ms | First text ms | IP limiter ms | Quota ms | Supabase ms | Upstash HTTP / request |
+| ------------------------------------------ | ------------- | ------------- | ------------- | -------- | ----------- | ---------------------- |
+| First measured chat request, anonymous (1) | 66–145        | 60–139        | 17–99         | 15–19    | —           | 2                      |
+| Anonymous admitted (6)                     | 46–54         | 43–51         | 16–21         | 20–22    | —           | 2                      |
+| Authenticated admitted, simulated (6)      | 51–58         | 48–56         | 20–23         | 20–23    | —           | 2                      |
+| Minute-limited (5)                         | 42–46         | —             | 18–21         | 21       | —           | 2                      |
+| Daily-limited, seeded (6)                  | 43–45         | —             | 19–20         | 19–21    | —           | 2                      |
+| IP-limited by Redis (1)                    | 22–28         | —             | 19–25         | —        | —           | 1                      |
+| IP-limited from block cache (3)            | 0.4–1.3       | —             | —             | —        | —           | **0**                  |
+| Forged token → 401, real Supabase (3)      | 76–178        | —             | 18–21         | —        | 54–154      | 1                      |
+| Concurrent anonymous ×6 (wall)             | 61–65         |               |               |          |             | 12 total               |
+| Concurrent authenticated ×8 (wall)         | 58–87         |               |               |          |             | 16 total               |
+
+- ~~**First vs. warm:** the first request in the process opens the Upstash connection…~~ **Corrected in Session 19:** this row is the _first measured chat request_. Redis setup calls (TIME) run before it, so it does **not** capture connection establishment, DNS or TLS. Its 99 ms IP-limiter outlier in one run is unexplained network variance.
+- **Overhead of admission:** two sequential Upstash round trips of about 20 ms each, so **≈ 40 ms** of the ≈ 50 ms admitted total, before the provider starts. Signed-in users will add a real Supabase `getUser` (≈ 35–230 ms observed for the forged-token rejections, which are network bound and highly variable).
+- **Concurrency:** parallel requests complete in about one request's time: the round trips overlap, and the script's atomicity gives exact counts without serializing the client.
+
+### Redis traffic: measured HTTP vs. estimated billing
+
+**Measured:** Upstash HTTP requests, at the fetch boundary, request path only.
+
+- 2 per admitted, minute-limited or daily-limited request.
+- 1 per Redis IP rejection or Auth rejection.
+- **0 for block-cache rejections.**
+- **EVAL fallbacks observed: 0** (both scripts were already cached on the server). A NOSCRIPT miss would add one HTTP request; it isn't forced, because that needs `SCRIPT FLUSH`, which would affect the shared database.
+
+**Estimated:** billable Redis commands. These are inferred from the scripts and **not measured**: Upstash's `INFO` counters were found unreliable in Session 8.
+
+| Outcome                     | IP limiter                                                                       | Quota                                 | Total (estimate) |
+| --------------------------- | -------------------------------------------------------------------------------- | ------------------------------------- | ---------------- |
+| Admitted                    | 4 (EVALSHA, GET, GET, INCRBY), +1 PEXPIRE on the first request of an IP's window | 8                                     | **12–13**        |
+| Minute-limited              | 4–5                                                                              | 4 (EVALSHA, TIME, GET, ZRANGEBYSCORE) | 8–9              |
+| Daily-limited               | 4–5                                                                              | 3 (EVALSHA, TIME, GET)                | 7–8              |
+| IP-limited by Redis         | 3 (EVALSHA, GET, GET)                                                            | —                                     | 3                |
+| IP-limited from block cache | 0                                                                                | —                                     | 0                |
+| 401 / invalid body          | 4–5                                                                              | —                                     | 4–5              |
+
+This confirms the earlier "~12 per admitted request" (13 for an IP's first request in a 60 s window).
+
+**To check real billing:** note the "Commands" counter on the Upstash database page, run `yarn test:live` with no other traffic, then read it again. Divide by the per-run counts above (about 75 route requests, 29 setup commands, plus the other live suites). Dashboard counters can lag by minutes.
+
+### Results
+
+| Check                          | Result                                                                              |
+| ------------------------------ | ----------------------------------------------------------------------------------- |
+| `yarn test`                    | **464/464** (unchanged; the new suite is live-only)                                 |
+| `chatRoute.live.test.ts` alone | **12/12**, 4 consecutive runs; 0 keys left; 0 isolation violations                  |
+| `yarn test:live`               | **46 passed, 1 skipped** (34 + 12; the skip is the existing Auth test-account case) |
+| `yarn tsc --noEmit`            | Passed                                                                              |
+| `next build`                   | Passed                                                                              |
+| `prettier --check .`           | Only the pre-existing, untouched `scripts/jobscout/seen.json`                       |
+| ESLint                         | Not run: still broken (pre-existing, see Tooling)                                   |
+
+No implementation defect was found.
+
+### Limitations and observations
+
+- **The local adapter isn't production:** no Vercel network hops, no cold serverless starts, no co-location. Deployed latency depends on Vercel-to-Upstash region placement. Choose the same region (us-east-1) for the function.
+- **Real-session authenticated latency isn't measured**, because there's no test account. The forged-token numbers show Supabase's cost (35–230 ms), which a signed-in request pays on top of the anonymous path. The deferred `getClaims()` idea (local JWT verification, Session 11) would remove most of it.
+- **Bottleneck:** two sequential Upstash round trips. They can't be merged: the identity is verified between them, and the outer limiter is meant to protect Auth. Overlapping the IP check with Auth would save about 20 ms for signed-in users, at the cost of an Auth call per IP-limited request. Not recommended now.
+- Timings are a handful of samples from one machine; treat them as orders of magnitude.
 
 ---
 
@@ -1225,9 +1422,10 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Session 17 (Task 3.3.3, frontend quota handling).
-2. **Task 3.3.4:** live end-to-end measurement through the route (latency, about 12 estimated billable commands per admitted request).
+1. User reviews Session 19 (PR #69 review follow-ups), then merge PR #69 (Task 3.3.4).
+2. **Proposed next (pending review):** token-based context budgets (replacing the character limits; see Open items → Phase 3) and tier-specific output-token limits. Plan first; nothing implemented.
 3. Still pending from 3.2: the manual browser auth smoke tests.
+4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 
 ### Open items / decisions deferred
 
