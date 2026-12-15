@@ -14,7 +14,8 @@ import type { ChatQuotaTier } from '@/library/rateLimit/policy';
  * - `maxOutputTokens`: passed to the model as its output cap; on Gemini it covers reasoning
  *   (thinking) tokens and answer tokens together, and is enforced by the provider.
  *
- * No local estimates or safety margins: counting is exact or the request fails closed.
+ * No local estimates or safety margins: input size is the provider-calculated preflight count
+ * (`countChatTokens`), and when that count is unavailable the request fails closed.
  */
 export type ChatTokenLimits = {
   readonly maxInputTokens: number;

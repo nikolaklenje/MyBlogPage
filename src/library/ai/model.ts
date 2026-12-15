@@ -57,12 +57,16 @@ export class ModelConfigurationError extends Error {
  * or the build.
  */
 export function getChatModel(): LanguageModel {
+  return createGoogle({ apiKey: getGoogleApiKey() })(CHAT_MODEL_ID);
+}
+
+/**
+ * The Gemini API key, read at call time. Throws `ModelConfigurationError` (naming the
+ * variable, never the value) when it is missing or blank. Shared by generation and token
+ * counting so both resolve credentials the same way.
+ */
+export function getGoogleApiKey(): string {
   const apiKey = process.env[API_KEY_ENV_VAR]?.trim();
-
-  if (!apiKey) {
-    // Name the variable, never the value.
-    throw new ModelConfigurationError(`${API_KEY_ENV_VAR} is not configured`);
-  }
-
-  return createGoogle({ apiKey })(CHAT_MODEL_ID);
+  if (!apiKey) throw new ModelConfigurationError(`${API_KEY_ENV_VAR} is not configured`);
+  return apiKey;
 }

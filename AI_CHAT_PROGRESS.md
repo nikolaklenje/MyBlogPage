@@ -7,10 +7,163 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70).**
-- **Done (pending review):** Task 3.4.2, token policy and Gemini count-request builder (Session 22, branch `feature/ai-chat-token-policy`, local and uncommitted). Pure server modules with tests; **not used by `/api/chat` yet**, so no route behaviour changed.
-- **Next:** independent review of Task 3.4.2. Task 3.4.3 (the `countTokens` client) waits for approval. `/api/chat` stays **development only**.
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**.
+- **In review:** Task 3.4.3, the Gemini `countTokens` client (Sessions 23–24, branch `feature/ai-chat-token-count-client`, **PR #72**). The review approved the production client; the Session 24 live-test follow-ups are done locally and not yet committed. **Not used by `/api/chat` yet**, so no route behaviour changed.
+- **Next:** review of the Session 24 follow-ups, then merge PR #72. Task 3.4.4 (route integration) waits for approval. `/api/chat` stays **development only**.
 - **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-14 — Session 24 (Task 3.4.3: PR #72 review follow-ups)
+
+The review of PR #72 approved the production client (`tokenCount.ts`, unchanged in this session). Two findings in the opt-in live test were fixed. Only test code and this log changed.
+
+### 1. The empty-turn live test can no longer pass on unrelated failures
+
+- **Before:** test B passed whenever counting and generation _agreed_, so if both failed for an unrelated reason (e.g. an invalid key giving HTTP 400 twice) it would still pass.
+- **Now:** both must succeed. The count must be `counted`, the generation must return a valid `promptTokenCount`, and the two must be equal. The check that the generation request really contained `{ role: 'model', parts: [] }` is kept.
+- **Failures are diagnosed, sanitized:** 401/403 → authentication; 429 → transient rate limit; 5xx → transient provider infrastructure; 400 → request rejected (e.g. invalid key); timeout and network → transient; plus the client's fixed `errorKind`. Error names are printed only from an allowlist; provider messages and bodies never are. Test A's generation and reference counts use the same rules.
+- **Verified with no network:** with an empty API key, both tests fail with `count failed: configuration` and the request counter shows 0 calls.
+
+### 2. Hardened live-test network wrapper (`src/__tests__/helpers/geminiLiveFetch.ts`)
+
+`createGeminiLiveFetch(budget, forward)` replaces the inline counting `fetch`. It forwards a call unchanged only if:
+
+- it is a URL string (or `URL`), not a `Request`
+- the origin is exactly `https://generativelanguage.googleapis.com`, with no user name, password, query (so no `?key=`) or fragment
+- the path is exactly `/v1beta/models/gemini-3.5-flash-lite:countTokens` or `:generateContent`
+- the method is POST
+- the per-endpoint budget (4 counts, 2 generations) is not used up.
+
+Redirects are never followed: the production client's `redirect: 'manual'` is kept, and anything else (the reference counts, the SDK's generation calls) becomes `redirect: 'error'`. Refused calls are never sent, don't use budget, and throw `LiveFetchRefusedError` with a fixed reason, never the URL, headers, body or key.
+
+**Network-free tests** (`geminiLiveFetch.test.ts`, 19): allowed calls forwarded with the right redirect mode; plain HTTP, other hosts, a look-alike host, a subdomain, another port, a user name, user info, `?key=`, a fragment; other models, a `-latest` alias, streaming, other methods, another API version, path traversal, the model list; non-POST, `Request` objects, invalid URLs; separate budgets, refusals not counted. **Mutation checks: 8/8 caught** (following redirects; any host; query, user name, path, method allowed; no budget; budget off by one). The first run missed "user name allowed" (the user-info case also failed on its password), so a user-name-only case was added.
+
+### Live re-run (opted in, within the same budget)
+
+Repeated once, to prove the real SDK's request URLs pass the new allowlist: **4 `countTokens` + 2 generations, both tests passed**, same answers as Session 23.
+
+| Measurement                                                                | Session 23            | Session 24            |
+| -------------------------------------------------------------------------- | --------------------- | --------------------- |
+| A: production count / with `generationConfig` 500 / 1,000 / reported input | 178 / 178 / 178 / 178 | 178 / 178 / 178 / 178 |
+| B: empty-turn count / reported input                                       | 128 / 128             | 128 / 128             |
+| Production `countChatTokens`                                               | 238 ms                | 207 ms                |
+| Reference counts (500 / 1,000)                                             | not captured          | 87 / 87 ms            |
+| Empty-turn `countChatTokens`                                               | not captured          | 84 ms                 |
+| 16-token generations (A / B)                                               | 502 / 465 ms          | 593 / 4,196 ms        |
+
+### Results
+
+| Check                                           | Result                                                     |
+| ----------------------------------------------- | ---------------------------------------------------------- |
+| `yarn test`                                     | **577/577** (558 + 19), in 9 of 10 full runs; see below    |
+| `yarn tsc --noEmit` / `tsc -p scripts/research` | pass / pass                                                |
+| Gemini live check (opted in)                    | 2/2, 4 counts + 2 generations                              |
+| Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json` |
+
+**Intermittent existing test (not changed):** `auth.route.test.ts` › "checks the rate limit first and validation second" failed once in 10 full runs and passed alone and in the other 9. It sends 10 sequential requests through the local HTTP adapter; neither it nor the route was touched, and the new tests share no state with it. Recorded for a later look; not investigated further here.
+
+### Limitations
+
+- Live evidence is still two runs on two synthetic conversations.
+- Still open: aggregate protection for counting before public deployment, manual browser auth smoke tests, and a dedicated Supabase test account.
+
+---
+
+## 2026-12-14 — Session 23 (Task 3.4.3: Gemini token-counting HTTP client)
+
+### Scope
+
+A server-only `countTokens` client, its unit tests, and an opt-in live check. **Not used by `/api/chat` yet**: no route, frontend, Redis, auth, quota, budget or retry change, no dependency. Also:
+
+- `model.ts`: a small `getGoogleApiKey()` accessor (call-time read, trimmed, `ModelConfigurationError` naming the variable, never the value). `getChatModel()` now uses it; its behaviour is unchanged.
+- `tokenPolicy.ts`: the comment no longer calls counting "exact"; it is the provider-calculated preflight count.
+
+### 1. Client contract (`src/library/ai/tokenCount.ts`)
+
+```ts
+countChatTokens(messages: readonly ModelMessage[], options?: { signal?: AbortSignal }): Promise<TokenCountResult>
+
+type TokenCountResult =
+  | { outcome: 'counted'; inputTokens: number; durationMs: number }
+  | { outcome: 'unavailable'; errorKind: TokenCountUnavailableKind; httpStatus?: number; durationMs: number }
+  | { outcome: 'aborted'; durationMs: number }; // the caller's signal (e.g. client disconnect)
+```
+
+- **Request:** `POST https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:countTokens` (official reference: https://ai.google.dev/api/tokens), body `JSON.stringify(buildGeminiCountRequest(messages))`, headers `content-type: application/json` and `x-goog-api-key` (never in the URL). Model and endpoint are server constants.
+- **Exactly one request, never retried.** `redirect: 'manual'`: a 3xx is a failure, so the key header can't be forwarded and no second request is made. `cache: 'no-store'`.
+- **Never throws, never logs.** Results contain only fixed kinds and numbers; the route decides how to log. Tier budgets are not applied here.
+
+### 2. Deadline and cancellation
+
+- **One overall deadline, `TOKEN_COUNT_TIMEOUT_MS` = 1,500 ms**, covering the request, reading the body and validation.
+- One `AbortController` per call is aborted by the deadline timer or by the caller's signal; it cancels the real `fetch` (and its body). A separate promise settles the moment it aborts, and the result is decided by racing it against the exchange, so a fetch or body read that ignores the abort still can't hold the result past the deadline.
+- **Caller vs timeout:** whichever fires first is recorded (`aborted` vs `unavailable: timeout`); later events don't change it. The abort **reason** is never read.
+- An already-aborted caller signal returns `aborted` with no request. Local failures (`unsupported-request`, `configuration`) also make no request.
+- A late success or failure after the result is ignored, and a late rejection is caught (never unhandled). The timer is cleared and the caller listener removed on every path. Each call has its own controller and timer, so concurrent counts are independent.
+- `withDeadline()` was not reused: it bounds waiting but can't cancel. `AbortSignal.timeout()` was not used: its internal timer can't be controlled by fake timers, and a plain `setTimeout` gives the same behaviour with deterministic tests.
+
+### 3. Response validation
+
+A 2xx body must parse as JSON and be an object (not null, not an array) whose `totalTokens` is a **positive safe integer**; other fields are ignored. Rejected as `invalid-response`: missing, numeric string, negative, **zero**, fractional, `1e400` (Infinity), unsafe integers, null/boolean/object values, null/array/primitive bodies, invalid, truncated or empty JSON.
+
+**Zero is rejected:** every request includes the non-empty system instructions (118 tokens with "Hi"), so zero means a broken reply, and accepting it would let any conversation pass a budget check. Nothing is defaulted to zero. **Non-2xx bodies are never read**, even if they contain a valid-looking `totalTokens`.
+
+### 4. Error classification (`TokenCountUnavailableKind`)
+
+| Kind                  | When                                                    | Request made |
+| --------------------- | ------------------------------------------------------- | ------------ |
+| `configuration`       | API key missing, empty or whitespace                    | no           |
+| `unsupported-request` | the builder rejects the messages (`GeminiRequestError`) | no           |
+| `timeout`             | the 1.5 s deadline elapsed (request cancelled)          | yes          |
+| `network`             | `fetch` rejected, or the body stream failed             | yes          |
+| `redirect`            | any 3xx (or an opaque redirect)                         | yes          |
+| `rate-limited`        | HTTP 429 (`httpStatus` 429)                             | yes          |
+| `provider-error`      | any other non-2xx (`httpStatus` 100–599)                | yes          |
+| `invalid-response`    | 2xx whose body fails validation                         | yes          |
+| `unexpected`          | a bug in the module                                     | maybe        |
+
+Exception messages, provider bodies, abort reasons, URLs, keys and content never appear in a result.
+
+### 5. Unit tests (`tokenCount.test.ts`, 57) and mutation checks
+
+- **Success:** exact URL, method, headers and `redirect: 'manual'`; the body equals the builder output (instructions + full conversation, no `generationConfig`); the key is only in the header; counts returned unchanged (1 … `MAX_SAFE_INTEGER`); the key is read at call time; one request.
+- **Failures:** missing/empty/whitespace key; unsupported shapes (no request); HTTP 400/401/403/404/429/500/503 (body never read, even with a valid-looking count); 301/302/307/308 and opaque redirects; fetch exceptions; failing body stream; a bug while handling the response; all 19 malformed-body cases. Every failure: exactly one request.
+- **Deadline and cancellation (fake timers, deferred promises, no real waiting):** timeout before headers (not at 1,499 ms, yes at 1,500 ms, fetch signal aborted, late success ignored); timeout while the body stalls; late rejection after timeout; caller already aborted; caller aborts during fetch and during the body; caller abort after a timeout changes nothing; listeners and timers cleaned up on every path; concurrent counts independent; each call has its own deadline.
+- **Privacy:** sentinel key, visitor text, provider body, exception message and abort reason must not appear in any result; assertions compare booleans with fixed labels, so a failure never prints them.
+- **Mutation checks: 19/19 caught**: no timeout; deadline not covering the body; fetch not cancelled; caller cancellation ignored; already-aborted caller ignored; timeout reported as aborted and vice versa; accepting zero, fractional/unsafe, numeric strings, arrays; retry on network failure; retry on 5xx; counting from an HTTP error body; following redirects; key in the URL; timer not cleared; caller listener not removed; unsupported requests sent anyway.
+
+### 6. Live verification (`src/__tests__/live/tokenCount.live.test.ts`, opt-in)
+
+Run with `RUN_GEMINI_LIVE_TESTS=1 yarn test:live src/__tests__/live/tokenCount.live.test.ts`; skipped otherwise (so `yarn test:live` doesn't call Gemini). A forwarding `fetch` counts Gemini calls and refuses to exceed 4 counts / 2 generations. Generations: 16 output tokens, minimal thinking, `maxRetries: 0`. Synthetic content only; only counts, statuses and timings are printed.
+
+**Measured (one run, 4 `countTokens` + 2 generations, all succeeded):**
+
+| Question                                                                                                        | Result                                                                                                                                                                                                                                         |
+| --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **A. Omitting `generationConfig`** (3-turn multipart conversation, Serbian Cyrillic, Spanish, CJK, emoji, code) | production client **178**; reference counts with `generationConfig` (500 and 1,000 output tokens, minimal thinking) **178** and **178**; reported `promptTokenCount` of a real generation **178**. **Resolved: no difference** for this shape. |
+| **B. A turn with `parts: []`** (an earlier empty assistant reply)                                               | `countTokens` **accepted** (128); generation **accepted** (reported 128), and the generation request really contained `{ role: 'model', parts: [] }`. **Resolved: consistent; no validation or normalization fix needed.**                     |
+
+Timings (informational): production `countChatTokens` 238 ms; 16-token generations 502 ms and 465 ms. The reference-count and empty-turn count timings were recorded but filtered out of my output; I did not re-run Gemini only for them (captured in Session 24's re-run). Equal counts here are evidence for this text-only shape, not a billing guarantee.
+
+### Results
+
+| Check                                           | Result                                                                            |
+| ----------------------------------------------- | --------------------------------------------------------------------------------- |
+| `yarn test`                                     | **558/558** (501 + 57)                                                            |
+| `yarn tsc --noEmit` / `tsc -p scripts/research` | pass / pass                                                                       |
+| `next build`                                    | pass                                                                              |
+| Research `SHAPE_ONLY=1`                         | 26/26 identical, `RESULT: OK`                                                     |
+| `yarn test:live` (infrastructure)               | **50 passed, 3 skipped** (the Auth test-account skip + the 2 opt-in Gemini tests) |
+| Gemini live check (opted in)                    | **2/2 passed**, 4 counts + 2 generations                                          |
+| Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json`                        |
+| ESLint                                          | not run (pre-existing breakage)                                                   |
+
+### Limitations
+
+- The live answers come from one run on two synthetic conversations.
+- `countTokens` pricing and rate limits remain undocumented; count failures will be visible as 503s once integrated.
+- **Still open before public deployment:** aggregate protection for counting (it precedes quota reservation). Also still pending: manual browser auth smoke tests and a dedicated Supabase test account.
 
 ---
 
@@ -64,7 +217,7 @@ Two pure, server-only modules and their tests. **Neither is imported by `/api/ch
 - For 8 route-shaped fixtures (through `parseChatRequest` → `convertToModelMessages`) and 2 direct `ModelMessage` cases (string contents, empty parts): `contents` and `systemInstruction` must **deep-equal** the captured request; the URL must be `…/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse`.
 - **Unexpected fields fail:** the request's top-level fields must be exactly `contents`, `generationConfig`, `systemInstruction`. A new one (`tools`, `cachedContent`, `safetySettings`, …) after an SDK upgrade fails the test instead of being ignored.
 - **Non-input settings, both tiers:** `generationConfig` must equal `{ maxOutputTokens: 500 | 1000, thinkingConfig: { thinkingLevel: 'minimal' } }`; apart from it (and the count body's `model`), the two bodies are identical.
-- **Assumption to verify in 3.4.3:** Session 20's live calibration counted a body that also contained `generationConfig`. The builder omits it, because the output settings carry no input tokens. The live opt-in check in 3.4.3 should confirm the count is unchanged.
+- ~~**Assumption to verify in 3.4.3:**~~ **Resolved in Session 23 (no difference).** Session 20's live calibration counted a body that also contained `generationConfig`. The builder omits it, because the output settings carry no input tokens. The live opt-in check in 3.4.3 should confirm the count is unchanged.
 
 ### 4. Tests and mutation checks
 
@@ -80,7 +233,7 @@ Two pure, server-only modules and their tests. **Neither is imported by `/api/ch
 
 - Text-only shapes only; tools, files, reasoning parts and thought signatures throw until a later phase supports them.
 - Compatibility is proven against the **installed** SDK versions; an upgrade that changes serialization fails these tests, which is the intent.
-- `parts: []` contents and counting without `generationConfig` are unverified against the live API (no calls in this task).
+- ~~`parts: []` contents and counting without `generationConfig` are unverified against the live API (no calls in this task).~~ **Both resolved in Session 23:** Gemini accepts them, and the counts are unchanged.
 - Still open: aggregate protection for counting before public deployment (Open items), the manual browser auth smoke tests, and no dedicated Supabase test account.
 
 ### Results
@@ -1778,8 +1931,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Independent review of Session 22 (Task 3.4.2: `tokenPolicy.ts`, `geminiRequest.ts`).
-2. **After approval only:** Task 3.4.3, the `countTokens` client (direct REST, bounded timeout, no retries, strict reply validation, sanitized errors) using `buildGeminiCountRequest`, plus one opt-in live check that also confirms counting without `generationConfig`. Later: 3.4.4 route integration (with `maxRetries: 0`), 3.4.5 frontend copy and live measurement (Session 20 §8, revised by Session 21).
+1. Review of Session 24 (PR #72 live-test follow-ups), then merge PR #72.
+2. **After approval only:** Task 3.4.4, route integration: count with `countChatTokens` after identity and before quota reservation, reject over the tier's `maxInputTokens` with 413 `input_budget_exceeded`, 503 when counting is unavailable, the tier's `maxOutputTokens`, `maxRetries: 0`, logs and route tests (Session 20 §6, revised by Sessions 21 and 23). Later: 3.4.5 frontend copy and live measurement.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 
