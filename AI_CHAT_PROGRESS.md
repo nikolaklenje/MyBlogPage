@@ -8,8 +8,81 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
 - **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete.
-- **Done (pending review):** Task 3.4.1, token-counting research and calibration (Session 20, branch `feature/ai-chat-token-budget-research`, local and uncommitted). Research and proposal only; no route behaviour changed.
-- **Next:** review of the Session 20 proposal. Token-budget enforcement waits for approval. `/api/chat` stays **development only**.
+- **In review:** Task 3.4.1, token-counting research and calibration (Sessions 20–21, branch `feature/ai-chat-token-budget-research`, **PR #70**). The Session 21 review follow-ups are done locally and not yet committed. Research and proposal only; no route behaviour changed.
+- **Next:** review of the revised proposal (Session 21), then merge PR #70. Task 3.4.2 (token policy and request builder) waits for approval. `/api/chat` stays **development only**.
+- **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-14 — Session 21 (Task 3.4.1: PR #70 review follow-ups)
+
+The review of PR #70 accepted the research and its scope, and asked for a revised recommendation and a hardened research script. **Research and documentation only:** no route, frontend, Redis, auth, quota or dependency change. Where this session revises Session 20, Session 20's text is struck through and marked.
+
+### 1. Revised counting strategy: `countTokens` for every valid generation request
+
+- **First release:** every request that passes the IP limiter, validation and identity is counted with Gemini's `countTokens` on the exact request body before quota reservation. **No local fast path.**
+- **Why not the hybrid (now a possible future optimization):** the fast path relied on "a UTF-8 byte never becomes more than one token". That held in every sample (max 0.77 tokens/byte), but it is an observation on 20 synthetic cases, not a documented property of Gemini's tokenizer. **There is no established upper bound on how far a local estimate can undercount**, so Session 20's claim that the excess would be small is withdrawn. If counting latency or the count quota becomes a problem, the hybrid can be revisited with that risk stated.
+- **What the count is, and isn't:**
+  - Measured: `countTokens` on the exact body equalled the reported `promptTokenCount` in 20/20 cases (Session 20) and again in this session's 2 live cases.
+  - It is a **provider preflight count** of the request we are about to send. Google does not document it as equal to billed usage, and it is not a hard billing limit. The tokens actually billed are what the generation reports (`usageMetadata`), plus every retry.
+  - The **input budget** therefore limits what we send, as measured by the provider before sending; the **output limit** (`maxOutputTokens`) is enforced by the provider during generation and includes reasoning tokens.
+
+### 2. Policy (retained)
+
+| Tier          | Max input tokens (instructions + history + new message) | Max output tokens (reasoning + answer) |
+| ------------- | ------------------------------------------------------- | -------------------------------------- |
+| Anonymous     | 4,000                                                   | 500 (today's default)                  |
+| Authenticated | 8,000                                                   | 1,000                                  |
+
+- **Existing character limits are retained initially** (4,000 per user message, 8,000 per assistant message, 24,000 total, 40 messages, 20 parts per message), together with the **64 KB request-body limit**. Session 20's proposal to raise them is withdrawn for the first release.
+- **Known consequence:** these infrastructure limits can stop ordinary English conversations before they reach the authenticated 8,000-token budget. Measured: 24k characters of English is about 4.4k tokens, and 32k characters about 5.5k. Dense content (code, JSON, CJK, random strings) can still reach or exceed the budget within the character limits (24k characters of random ASCII was 18,460 tokens), which is exactly what the token budget rejects. Raising the character limits can be decided later, with measurements.
+- **Oversized conversations are rejected, not trimmed or summarized.**
+
+### 3. Failure and retry policy
+
+- **Counting unavailable → fail closed with HTTP 503** (timeout, network error, non-2xx, or a reply that fails validation). No generation, no quota reservation.
+- **The future counting client (Task 3.4.3) must:**
+  - use a bounded timeout (proposed 1.5 s, to be confirmed with route measurements) and **no automatic retries**
+  - validate the reply strictly: a JSON object whose `totalTokens` is a non-negative safe integer; anything else is a failure
+  - sanitize errors: log only a fixed failure kind and HTTP status, never the provider's message, the request body or the key.
+- **Generation retries:** recommend **`maxRetries: 0`** for `streamText` in the route-integration task (3.4.4). Today `maxRetries: 1` lets one reservation cause up to two billable provider calls, and a retried request is no longer bounded by a single count. **Not changed now.**
+- **Remaining abuse risk (must be addressed before public deployment):** counting runs **before** quota reservation, so that an over-budget request never uses up an attempt. The consequence is that a client whose generation quota is exhausted can still cause a `countTokens` call on every request that passes the IP limiter (10/min per IP). Counting appears to be free, but it consumes the project's count rate limit, and many IPs together are bounded only by aggregate limits that don't exist yet. Aggregate protection (a global request/spend limit, or a cheap quota pre-check before counting) belongs to the global spending-control work.
+
+### 4. Research script hardening (`scripts/research/geminiTokenCalibration.mts`)
+
+- **Timeouts:** `countTokens` uses `AbortSignal.timeout` (default 10 s, `COUNT_TIMEOUT_MS`, also covering reading the reply); generation uses `timeout: { totalMs: 30_000 }`. Both already used `maxRetries: 0` / no retries.
+- **Strict validation:** `countTokens` replies must be JSON objects; `totalTokens` and the generation's raw `promptTokenCount` must be non-negative safe integers. Missing, non-numeric, negative, fractional or unsafe values fail the case with a fixed message.
+- **Exit status:** `0` = every case measured and matched; `1` = refused or incomplete (any case failed); `2` = completed, but `countTokens` ≠ reported usage or the request shapes differ. The run ends with a `RESULT:` line saying which.
+- **Guard:** the opt-in and production checks run before **and again after** `.env.local` loads (in case it sets `NODE_ENV`). A missing `.env.local` is no longer an exception; the key check reports it.
+- **Request shape vs the route:** every case's body is captured twice without sending anything, from the script's `generateText` call and from a `streamText` call with the route's exact settings (`CHAT_CALL_SETTINGS`, `CHAT_INSTRUCTIONS`, `CHAT_TIMEOUT`). The token-bearing fields (`contents`, `systemInstruction`, `tools`, `toolConfig`, `cachedContent`) must be identical; any other unexpected top-level field fails the case. Only `generationConfig` differs (16 vs 500 output tokens), which carries no input tokens.
+- **Representative requests:** 6 extra `useChat`-style bodies go through the route's own `parseChatRequest` and `convertToModelMessages`: a single message, a **multipart** user message (3 text parts), an assistant reply with `step-start` and two text parts, an aborted (empty) reply that the route drops, client extras (`metadata`, `system`, `model`, part `state`) that the route strips, and a mixed 9-message history. To load `validation.ts`, which uses the app's `@/` alias, the script registers a Node resolve hook (`module.registerHooks`, built into Node; no dependency).
+- **`SHAPE_ONLY=1`** runs the request-shape check with no network calls and no key.
+
+### Verification (measured this session)
+
+| Run                                                        | Provider requests                    | Result                                                                                             |
+| ---------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `SHAPE_ONLY=1` (all 26 cases)                              | 0                                    | token-bearing fields identical in 26/26; `RESULT: OK`, exit 0                                      |
+| Mutation: route call with altered instructions (temp copy) | 0                                    | `NO: systemInstruction` on every case; exit 2                                                      |
+| Forced timeout (`COUNT_TIMEOUT_MS=1`, 1 case)              | 1 count, aborted                     | case error `TimeoutError`, no generation; `RESULT: INCOMPLETE`, exit 1                             |
+| Guard: no opt-in / `NODE_ENV=production` / invalid timeout | 0                                    | refused, exit 1                                                                                    |
+| Live: "Instructions + Hi" and the 13-turn conversation     | 4 counts + 2 generations (16 tokens) | `countTokens` 118 and 914 = reported usage = Session 20's values; strict validation passed; exit 0 |
+
+Latency samples in these runs (informational, n = 4 counts): `countTokens` 79–232 ms. No new full calibration run was made; Session 20's table stands.
+
+### Unresolved decisions and uncertainties
+
+- Counting timeout value (1.5 s proposed) and the 503 retry guidance for the browser.
+- Whether and when to raise the character limits.
+- The aggregate protection for counting (above), before public deployment.
+- **Not documented by Google (still uncertain):** `countTokens` pricing and its rate limit, and whether its result always equals billed input. Check the billing console and the AI Studio rate-limit page after the first enforced week.
+- Node prints a harmless "Reparsing as ES module" warning when the script loads the app's `.ts` modules (the repo's `package.json` has no `"type": "module"`); not changed.
+
+### Results
+
+- `tsc -p scripts/research` 0 errors; app `yarn tsc --noEmit` passes.
+- `yarn test` 464/464; Prettier only flags the pre-existing `scripts/jobscout/seen.json`.
+- No route code changed, so the live suite and build were not re-run.
 
 ---
 
@@ -21,7 +94,7 @@ Research, a bounded live experiment and an architecture proposal. **No route, qu
 
 - It lives outside `src/`, is not imported anywhere, and is excluded from `tsc` (`.mts`) and from the Next build.
 - It refuses to run unless `RUN_GEMINI_TOKEN_CALIBRATION=1` is set and `NODE_ENV` is not `production`.
-- It can be deleted once this proposal is decided.
+- It can be deleted once this proposal is decided. (Hardened in Session 21.)
 - **Type checking:** the script loads the app's `prompts.ts` and `model.ts` dynamically, typed through extension-less type-only imports. Node needs the `.ts` extension, which TypeScript rejects without `allowImportingTsExtensions`. `scripts/research/tsconfig.json` extends the root config, so editors and `tsc -p scripts/research` check it with the project's strict settings (0 errors). A `/// <reference types="node" />` line also loads Node's types when an editor checks the file without any tsconfig. The app's `tsconfig` is unchanged.
 
 Installed versions: `ai` 7.0.181, `@ai-sdk/google` 4.0.125, `@ai-sdk/provider` 4.0.39. Model: `gemini-3.5-flash-lite`.
@@ -98,12 +171,14 @@ Both re-run successfully. Synthetic content only, and the estimated cost is unde
 
 ### 4. Recommended counting strategy
 
-**Hybrid: a local conservative bound first, an exact provider count only when needed.**
+> **Superseded by Session 21:** the first release counts every valid request with `countTokens`; the hybrid is only a possible future optimization.
+
+~~**Hybrid: a local conservative bound first, an exact provider count only when needed.**~~
 
 1. **Fast path (no network):** `bound = INSTRUCTION_TOKENS + utf8Bytes(conversation) + 8 × messages`.
    - `INSTRUCTION_TOKENS` is the instructions' own count, measured once and pinned with a test.
    - If `bound ≤ budget`, the request is accepted with no count. On all evidence this overestimates (≥ 1.3× here), but it rests on the unproven one-token-per-byte property, so it is called a **conservative estimate**, not a guarantee.
-   - The consequence of being wrong is bounded: at most the budget plus the small excess the bound missed, and never more than the infrastructure caps below.
+   - ~~The consequence of being wrong is bounded: at most the budget plus the small excess the bound missed, and never more than the infrastructure caps below.~~ (Withdrawn in Session 21: no established bound limits how far a local estimate can undercount.)
 2. **Otherwise, the exact path:** call `countTokens` on the request body we are about to send and reject if `totalTokens > budget`.
 3. **countTokens unavailable** (timeout 1.5 s, no retries, non-2xx, malformed reply): **fail closed, 503**. Requests that passed the fast path don't depend on it.
 
@@ -137,7 +212,7 @@ Both re-run successfully. Synthetic content only, and the estimated cost is unde
 **Character limits:**
 
 - **Today's 24k total characters stop authenticated users from reaching 8,000 tokens with ordinary English.** About 32k characters of English is only 5.5k tokens, and 8k tokens would take about 45k characters.
-- **Proposal:** keep character limits as **infrastructure safeguards only**, sized to bound work and payload, not cost: per user message 8,000; per assistant message 16,000; total 48,000; messages 40. The 64 KB body limit stays the outer cap, and the token budget becomes the semantic limit.
+- ~~**Proposal:** keep character limits as **infrastructure safeguards only**, sized to bound work and payload, not cost: per user message 8,000; per assistant message 16,000; total 48,000; messages 40.~~ (Superseded in Session 21: the existing limits are retained initially.) The 64 KB body limit stays the outer cap, and the token budget becomes the semantic limit.
 - The values are open for review. The client-side `checkCanSend` mirror changes with them.
 
 **No trimming or summarizing in the first release:** over-budget conversations are rejected, and the user clears the chat or shortens the message.
@@ -189,6 +264,8 @@ Counting happens before reservation, so an over-budget request never uses up a d
 - **3.4.5 — Frontend copy and live measurement:** optional code-specific copy, plus live route measurements of both paths.
 
 ### Unresolved decisions (for review)
+
+> **Resolved in Session 21 (PR #70 review):** count every request; 503 when counting is unavailable; keep the existing character limits; recommend `maxRetries: 0` at route integration. Decision 4 no longer applies (no local bound).
 
 1. Hybrid or count every request.
 2. On count failure: 503 (proposed) or accept when the byte bound passes (it already does by definition) and reject otherwise.
@@ -1618,8 +1695,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. User reviews Session 20 (Task 3.4.1, token-counting research) and decides the open questions listed there.
-2. **After approval only:** implement token budgets in the phases proposed in Session 20 (3.4.2 onward).
+1. User reviews Session 21 (the PR #70 review follow-ups to the Task 3.4.1 research), then PR #70 is merged.
+2. **After approval only:** Task 3.4.2, the token policy and the `ModelMessage[]` → request-body builder, with no route change. The later phases (3.4.3 count client, 3.4.4 route integration with `maxRetries: 0`, 3.4.5 frontend copy and live measurement) are listed in Session 20 §8 and revised by Session 21.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 
@@ -1633,8 +1710,9 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 **Phase 3**
 
-- **Token-based context budgets:** replace character limits (24k chars ≈ 6k tokens) with token budgets per tier, and decide between trimming history and rejecting. Account for the system prompt overhead (~120 input tokens per turn).
-- **Provider retries in the future global spend limit:** `streamText` runs with `maxRetries: 1`, so one admitted attempt (one quota reservation) can make **up to 2 billable provider calls** when the first call fails with a retryable error. The tier quotas count attempts, not provider calls. A global spend limit must count, or bound, each provider call and its tokens, including failed calls billed before they error, and must not assume one call per reservation.
+- ~~**Token-based context budgets:** replace character limits (24k chars ≈ 6k tokens) with token budgets per tier, and decide between trimming history and rejecting. Account for the system prompt overhead (~120 input tokens per turn).~~ **Researched in Sessions 20–21:** count every request with `countTokens` and reject over budget (no trimming); the character limits stay as infrastructure safeguards; 24k characters can be 18k+ tokens, not 6k. Implementation: Task 3.4.2 onward, after approval.
+- **Counting before quota reservation (before public deployment):** a client with an exhausted generation quota can still cause one `countTokens` call per request that passes the IP limiter. Needs aggregate protection (global limits, or a cheap quota pre-check before counting). See Session 21 §3.
+- **Provider retries in the future global spend limit:** `streamText` runs with `maxRetries: 1`, so one admitted attempt (one quota reservation) can make **up to 2 billable provider calls** when the first call fails with a retryable error. The tier quotas count attempts, not provider calls. A global spend limit must count, or bound, each provider call and its tokens, including failed calls billed before they error, and must not assume one call per reservation. Session 21 recommends `maxRetries: 0` at route integration (Task 3.4.4).
 - **Cost accounting for aborted and timed-out generations:** no usage is reported (the provider never sends a final `finish`), yet generated tokens are billed. Estimate them, e.g. from streamed text length plus input size, and flag the entries as estimates.
 - Supabase server-side verification (Bearer token planned), rate limiting, spend cap, correlation IDs in logs.
 - ~~**Redis failure policy**~~: **resolved in Session 8.** Fail closed (503) with a 1 s operation budget. Keys use HMAC-SHA256 pseudonyms.
