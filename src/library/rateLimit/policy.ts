@@ -65,3 +65,36 @@ export const CHAT_QUOTA_POLICY = {
   operationTimeoutMs: number;
   maxClockSkewMs: number;
 };
+
+export type ChatGlobalLimits = {
+  readonly requestsPerMinute: number;
+  readonly requestsPerDay: number;
+};
+
+/**
+ * Application-wide ceilings shared by every visitor and every runtime instance of one
+ * environment (Task 3.5). They sit ON TOP of the per-IP limit and the per-visitor quotas, which
+ * are unchanged, and bound what distributed traffic (many IPs or accounts) can make the app send
+ * to Gemini: Google applies its rate limits per project, so one abuser could otherwise exhaust
+ * the provider for everyone.
+ *
+ * - `counting`: `countTokens` calls. Reserved before counting (`chatAdmission.ts`, Task 3.5.2),
+ *   together with a read-only check of the visitor's own quota.
+ * - `generation`: generation attempts. To be reserved atomically with the visitor quota
+ *   (Task 3.5.3); not enforced yet.
+ *
+ * Same semantics as the visitor quotas: an exact rolling window of `CHAT_QUOTA_POLICY
+ * .minuteWindowMs` (60 s) on the Redis clock, a UTC-day count reset at 00:00 UTC, and no refunds.
+ *
+ * These are conservative application defaults, NOT verified provider quotas (Google publishes
+ * per-project limits only in AI Studio). Before launch, check them against the project's actual
+ * RPM / TPM / RPD. Google's RPD resets at midnight Pacific, ours at 00:00 UTC, so one Google day
+ * overlaps two of ours: a daily value here must be at most half the provider's RPD to stay
+ * under it. Worst-case generation cost at the standard Flash-Lite price ($0.30 / 1M input,
+ * $2.50 / 1M output incl. thinking): an authenticated attempt is at most 8,000 input + 1,000
+ * output tokens ≈ $0.0049, so 100 per day ≈ $0.49 per day.
+ */
+export const CHAT_GLOBAL_POLICY = {
+  counting: { requestsPerMinute: 20, requestsPerDay: 200 },
+  generation: { requestsPerMinute: 10, requestsPerDay: 100 },
+} as const satisfies Record<'counting' | 'generation', ChatGlobalLimits>;

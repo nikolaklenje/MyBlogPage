@@ -1,0 +1,351 @@
+import { randomUUID } from 'node:crypto';
+import { getRedisClient } from '@/library/redis/client';
+import { classifyRedisError } from '@/library/redis/errors';
+import { withDeadline } from '@/library/async/deadline';
+import {
+  RateLimitConfigurationError,
+  getKeyNamespace,
+  readPseudonymSecret,
+} from '@/library/rateLimit/keys';
+import { dayKey, getChatQuotaKeyBase, minuteKey, utcDay } from '@/library/rateLimit/chatQuota';
+import type { QuotaSubject, QuotaUnavailableKind } from '@/library/rateLimit/chatQuota';
+import { CHAT_GLOBAL_POLICY, CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
+import type { ChatQuotaTier } from '@/library/rateLimit/policy';
+
+/**
+ * Server-only: admission BEFORE token counting (Task 3.5.2; not yet called by `/api/chat`).
+ * One Lua script, so it is atomic (Redis runs it without interleaving other commands):
+ *
+ * 1. A READ-ONLY check of the visitor's own generation quota (the same keys and limits as
+ *    `reserveChatQuota`). A visitor who is already limited gets their own reason and exact
+ *    Retry-After, and no `countTokens` call is made for them. This check is ADVISORY: it writes
+ *    nothing, concurrent requests can all pass it, and `reserveChatQuota` remains the only
+ *    decision that admits a generation.
+ * 2. The application-wide counting limits (`CHAT_GLOBAL_POLICY.counting`): an exact rolling
+ *    60 s log and a UTC-day count, shared by every visitor and runtime instance of the
+ *    environment (keys depend only on the environment namespace).
+ * 3. Only if both allow it: reserve exactly one global counting attempt. Never refunded — not
+ *    for cancellation, a token-budget rejection (413) or a provider failure.
+ *
+ * Fail closed: anything that is not a validated reply is `unavailable`, never `admitted`.
+ */
+
+const DAY_MS = 86_400_000;
+
+export type CountAdmissionDecision =
+  | {
+      outcome: 'admitted';
+      tier: ChatQuotaTier;
+      /** Global counting attempts reserved today, including this one. */
+      globalUsedToday: number;
+      globalDailyLimit: number;
+      /** Redis clock − app clock (midpoint of the call), for observability. Approximate. */
+      clockSkewMs: number;
+      durationMs: number;
+    }
+  | {
+      /** The visitor's own quota is already exhausted (advisory; nothing was written). */
+      outcome: 'visitor-limited';
+      tier: ChatQuotaTier;
+      limit: 'minute' | 'daily';
+      retryAfterSeconds: number;
+      clockSkewMs: number;
+      durationMs: number;
+    }
+  | {
+      /** Application-wide counting capacity is exhausted (nothing was written). */
+      outcome: 'capacity-limited';
+      tier: ChatQuotaTier;
+      limit: 'minute' | 'daily';
+      retryAfterSeconds: number;
+      clockSkewMs: number;
+      durationMs: number;
+    }
+  | {
+      outcome: 'unavailable';
+      tier: ChatQuotaTier;
+      errorKind: QuotaUnavailableKind;
+      durationMs: number;
+    };
+
+/**
+ * KEYS[1]     the visitor's minute log (read only)
+ * KEYS[2..4]  the visitor's day counter for the app's UTC day − 1, day, day + 1 (read only)
+ * KEYS[5]     the global counting minute log (member: reservation ID, score: time in ms)
+ * KEYS[6..8]  the global counting day counter for the app's UTC day − 1, day, day + 1
+ * ARGV  visitorPerMinute, visitorPerDay, globalPerMinute, globalPerDay, windowMs, appStartMs,
+ *       reservationId, timeOverrideMs ('' = Redis TIME), maxClockSkewMs
+ *
+ * Returns integers only:
+ *   {1, nowMs, globalUsed}  admitted (one global counting attempt reserved)
+ *   {2, nowMs, oldestMs}    visitor minute limit      {3, nowMs, used}  visitor daily limit
+ *   {4, nowMs, oldestMs}    global minute limit       {5, nowMs, used}  global daily limit
+ *   {10} bad arguments | {11, nowMs} corrupt state | {12, nowMs} clock skew |
+ *   {13, nowMs} duplicate reservation ID
+ *
+ * Precedence (deterministic): visitor daily → visitor minute → global daily → global minute.
+ * The visitor's own reasons come first: such a request would be refused at reservation anyway,
+ * so it gets its own exact Retry-After and consumes no shared capacity. Daily before minute in
+ * each scope, so an exhausted day is reported even when the minute is also full.
+ *
+ * Time and skew: as in `chatQuota.ts` — Redis TIME is the only clock for windows and the UTC
+ * day; the app clock only selects the candidate day keys and is rejected beyond ±24 h (ms).
+ *
+ * A Lua runtime error does NOT roll back earlier writes, so every read and validation comes
+ * before the first write; GET/ZRANGEBYSCORE raise WRONGTYPE before any write. An ordinary
+ * rejection writes nothing. The first write is the global day counter (SET with EXAT), so a
+ * later failure can only over-count global usage, never under-count.
+ */
+/** Exported for the live suite (argument validation and duplicate-ID checks on real Redis). */
+export const ADMIT_SCRIPT = `
+local function int(value)
+  local n = tonumber(value)
+  if n == nil or n ~= n or n < 0 or n > 9007199254740991 or n ~= math.floor(n) then return nil end
+  return n
+end
+
+local vPerMinute, vPerDay = int(ARGV[1]), int(ARGV[2])
+local gPerMinute, gPerDay = int(ARGV[3]), int(ARGV[4])
+local windowMs, appStartMs = int(ARGV[5]), int(ARGV[6])
+local reservationId, maxSkewMs = ARGV[7], int(ARGV[9])
+if not vPerMinute or vPerMinute < 1 or not vPerDay or vPerDay < 1
+  or not gPerMinute or gPerMinute < 1 or not gPerDay or gPerDay < 1
+  or not windowMs or windowMs < 1 or not appStartMs
+  or type(reservationId) ~= 'string' or #reservationId < 1 or #reservationId > 64
+  or not maxSkewMs or maxSkewMs > 86400000 then
+  return {10}
+end
+
+local nowMs
+if ARGV[8] == '' then
+  local t = redis.call('TIME')
+  nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+else
+  nowMs = int(ARGV[8])
+  if not nowMs then return {10} end
+end
+
+if math.abs(nowMs - appStartMs) > maxSkewMs then return {12, nowMs} end
+local day = math.floor(nowMs / 86400000)
+local offset = day - math.floor(appStartMs / 86400000)
+if offset < -1 or offset > 1 then return {12, nowMs} end
+local windowStart = nowMs - windowMs
+
+local function counter(key)
+  local raw = redis.call('GET', key)
+  if not raw then return 0 end
+  return int(raw)
+end
+
+local function oldestRecent(key, limit)
+  local recent = redis.call('ZRANGEBYSCORE', key, '(' .. windowStart, '+inf',
+    'WITHSCORES', 'LIMIT', 0, limit)
+  if #recent / 2 < limit then return false end
+  return int(recent[2]) or -1
+end
+
+-- 1. The visitor's own quota: read only.
+local vUsed = counter(KEYS[3 + offset])
+if not vUsed then return {11, nowMs} end
+if vUsed >= vPerDay then return {3, nowMs, vUsed} end
+local vOldest = oldestRecent(KEYS[1], vPerMinute)
+if vOldest == -1 then return {11, nowMs} end
+if vOldest then return {2, nowMs, vOldest} end
+
+-- 2. Global counting capacity.
+local globalDayKey = KEYS[7 + offset]
+local gUsed = counter(globalDayKey)
+if not gUsed then return {11, nowMs} end
+if gUsed >= gPerDay then return {5, nowMs, gUsed} end
+local gOldest = oldestRecent(KEYS[5], gPerMinute)
+if gOldest == -1 then return {11, nowMs} end
+if gOldest then return {4, nowMs, gOldest} end
+
+-- 3. Reserve one global counting attempt.
+redis.call('SET', globalDayKey, gUsed + 1, 'EXAT', (day + 1) * 86400)
+if redis.call('ZADD', KEYS[5], 'NX', nowMs, reservationId) == 0 then return {13, nowMs} end
+redis.call('ZREMRANGEBYSCORE', KEYS[5], '-inf', windowStart)
+redis.call('PEXPIRE', KEYS[5], windowMs)
+return {1, nowMs, gUsed + 1}
+`;
+
+/**
+ * `{namespace}:quota:chat:global:count` — one per environment, shared by all instances. Never
+ * collides with a visitor base (`…:quota:chat:anon:…` / `…:quota:chat:user:…`).
+ */
+export function getGlobalCountKeyBase(): string {
+  return `${getKeyNamespace()}:quota:chat:global:count`;
+}
+
+type Script = ReturnType<ReturnType<typeof getRedisClient>['createScript']>;
+
+// One script handle per runtime instance (it caches the SHA-1 for EVALSHA). Lazy.
+let script: Script | undefined;
+
+export type AdmitOptions = {
+  /**
+   * TEST ONLY: run the script at this time instead of Redis's clock. Rejected (configuration
+   * error) outside NODE_ENV=test; the API route never passes it.
+   */
+  scriptTimeMs?: number;
+};
+
+/**
+ * Checks the visitor's quota (read only) and the global counting limits, and reserves one
+ * global counting attempt only if both allow it. Consumes no visitor quota. Never throws.
+ */
+export async function admitTokenCount(
+  subject: QuotaSubject,
+  options: AdmitOptions = {},
+): Promise<CountAdmissionDecision> {
+  const { tier } = subject;
+  const startedAt = performance.now();
+  const elapsed = () => Math.round(performance.now() - startedAt);
+  const unavailable = (errorKind: QuotaUnavailableKind): CountAdmissionDecision => ({
+    outcome: 'unavailable',
+    tier,
+    errorKind,
+    durationMs: elapsed(),
+  });
+
+  try {
+    if (options.scriptTimeMs !== undefined && process.env.NODE_ENV !== 'test') {
+      throw new RateLimitConfigurationError('scriptTimeMs is only allowed in tests');
+    }
+    const visitorBase = getChatQuotaKeyBase(subject, readPseudonymSecret());
+    if (!visitorBase) return unavailable('invalid-subject');
+    const globalBase = getGlobalCountKeyBase();
+
+    const visitor = CHAT_QUOTA_POLICY.tiers[tier];
+    const global = CHAT_GLOBAL_POLICY.counting;
+    const appStartMs = Date.now();
+    const appDay = utcDay(appStartMs);
+    const days = [appDay - 1, appDay, appDay + 1];
+    script ??= getRedisClient().createScript<unknown>(ADMIT_SCRIPT);
+
+    const result = await withDeadline(
+      script.exec(
+        [
+          minuteKey(visitorBase),
+          ...days.map((day) => dayKey(visitorBase, day)),
+          minuteKey(globalBase),
+          ...days.map((day) => dayKey(globalBase, day)),
+        ],
+        [
+          String(visitor.requestsPerMinute),
+          String(visitor.messagesPerDay),
+          String(global.requestsPerMinute),
+          String(global.requestsPerDay),
+          String(CHAT_QUOTA_POLICY.minuteWindowMs),
+          String(appStartMs),
+          randomUUID(),
+          options.scriptTimeMs === undefined ? '' : String(options.scriptTimeMs),
+          String(CHAT_QUOTA_POLICY.maxClockSkewMs),
+        ],
+      ),
+      CHAT_QUOTA_POLICY.operationTimeoutMs,
+      'Count admission timed out',
+    );
+    const appMidpointMs = (appStartMs + Date.now()) / 2;
+    return toAdmissionDecision(result, { tier, appStartMs, appMidpointMs, durationMs: elapsed() });
+  } catch (error) {
+    return unavailable(
+      error instanceof RateLimitConfigurationError ? 'configuration' : classifyRedisError(error),
+    );
+  }
+}
+
+// The deadline bounds the whole operation (EVALSHA, then EVAL after NOSCRIPT). A script that
+// completes after the deadline may still have reserved a counting attempt: over-counting,
+// never under-counting, the same trade as the quota store.
+
+type DecisionContext = {
+  tier: ChatQuotaTier;
+  appStartMs: number;
+  appMidpointMs: number;
+  durationMs: number;
+};
+
+const SCRIPT_ERRORS: Record<number, QuotaUnavailableKind> = {
+  10: 'invalid-arguments',
+  11: 'invalid-state',
+  12: 'clock-skew',
+  13: 'duplicate-reservation',
+};
+
+/** Exported for tests. Anything outside the script's contract is `unavailable`. */
+export function toAdmissionDecision(
+  result: unknown,
+  context: DecisionContext,
+): CountAdmissionDecision {
+  const { tier, appStartMs, appMidpointMs, durationMs } = context;
+  const unavailable = (errorKind: QuotaUnavailableKind): CountAdmissionDecision => ({
+    outcome: 'unavailable',
+    tier,
+    errorKind,
+    durationMs,
+  });
+
+  if (!Array.isArray(result) || result.length === 0 || !result.every(Number.isSafeInteger)) {
+    return unavailable('invalid-result');
+  }
+  const [code, nowMs, value] = result as number[];
+  if (code in SCRIPT_ERRORS) return unavailable(SCRIPT_ERRORS[code]);
+
+  // The script's own guards, re-checked on the reply.
+  const dayOffset = utcDay(nowMs) - utcDay(appStartMs);
+  if (
+    result.length !== 3 ||
+    nowMs <= 0 ||
+    Math.abs(nowMs - appStartMs) > CHAT_QUOTA_POLICY.maxClockSkewMs ||
+    dayOffset < -1 ||
+    dayOffset > 1
+  ) {
+    return unavailable('invalid-result');
+  }
+
+  const windowMs = CHAT_QUOTA_POLICY.minuteWindowMs;
+  const clockSkewMs = Math.round(nowMs - appMidpointMs);
+  const visitorDaily = CHAT_QUOTA_POLICY.tiers[tier].messagesPerDay;
+  const globalDaily = CHAT_GLOBAL_POLICY.counting.requestsPerDay;
+
+  /** When the oldest entry leaves the window; a Redis clock step back is capped at a window. */
+  const minuteRetry = (oldestMs: number): number | undefined => {
+    const retryMs = oldestMs + windowMs - nowMs;
+    if (retryMs <= 0 || retryMs > 2 * windowMs) return undefined;
+    return Math.min(Math.ceil(retryMs / 1000), windowMs / 1000);
+  };
+  /** Until 00:00 UTC on the Redis clock: in (0, 1 day]. */
+  const dailyRetry = () => Math.ceil(((utcDay(nowMs) + 1) * DAY_MS - nowMs) / 1000);
+  const limited = (
+    outcome: 'visitor-limited' | 'capacity-limited',
+    limit: 'minute' | 'daily',
+    retryAfterSeconds: number | undefined,
+  ): CountAdmissionDecision =>
+    retryAfterSeconds === undefined
+      ? unavailable('invalid-result')
+      : { outcome, tier, limit, retryAfterSeconds, clockSkewMs, durationMs };
+
+  switch (code) {
+    case 1:
+      if (value < 1 || value > globalDaily) return unavailable('invalid-result');
+      return {
+        outcome: 'admitted',
+        tier,
+        globalUsedToday: value,
+        globalDailyLimit: globalDaily,
+        clockSkewMs,
+        durationMs,
+      };
+    case 2:
+      return limited('visitor-limited', 'minute', minuteRetry(value));
+    case 3:
+      return limited('visitor-limited', 'daily', value >= visitorDaily ? dailyRetry() : undefined);
+    case 4:
+      return limited('capacity-limited', 'minute', minuteRetry(value));
+    case 5:
+      return limited('capacity-limited', 'daily', value >= globalDaily ? dailyRetry() : undefined);
+    default:
+      return unavailable('invalid-result');
+  }
+}

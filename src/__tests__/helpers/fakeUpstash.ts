@@ -14,6 +14,9 @@
  *   reservation script's contract (see `chatQuota.ts`): argument validation, the 24 h skew
  *   cutoff, the candidate-day key, daily precedence, an exact sliding minute log and the
  *   reply codes. It reads its clock from `quota.nowMs` (Redis time), so tests control it.
+ * - Count admission (8 declared keys, `chatAdmission.ts`): `admissionScript`, the same kind of
+ *   model of the pre-count script — a read-only visitor check, then the global counting limits
+ *   and one reservation — sharing `quota`'s state, so it sees what the reservation model wrote.
  * Handlers run synchronously per command, so the fake is atomic like Redis. The real
  * algorithms (Lua, atomicity under real concurrency, expiry) are covered by the live suite.
  */
@@ -137,8 +140,74 @@ export function installFakeUpstash() {
     return reply([1, nowMs, used + 1]);
   };
 
+  /** The pre-count admission script's contract, mirrored step by step (same order of checks). */
+  const admissionScript: Handler = (command) => {
+    // ["evalsha" | "eval", sha | script, 8, vMin, vDay−1, vDay, vDay+1, gMin, gDay−1..+1, ...ARGV(9)]
+    const keys = command.slice(3, 11).map(String);
+    const argv = command.slice(11);
+    const reply = (result: number[]) => json(200, { result });
+    const [vPerMinute, vPerDay, gPerMinute, gPerDay, windowMs, appStartMs] = argv
+      .slice(0, 6)
+      .map(toInt);
+    const reservationId = String(argv[6] ?? '');
+    const maxSkewMs = toInt(argv[8]);
+    if (
+      Number(command[2]) !== 8 ||
+      !vPerMinute ||
+      !vPerDay ||
+      !gPerMinute ||
+      !gPerDay ||
+      !windowMs ||
+      appStartMs === undefined ||
+      reservationId.length < 1 ||
+      reservationId.length > 64 ||
+      maxSkewMs === undefined ||
+      maxSkewMs > DAY_MS
+    ) {
+      return reply([10]);
+    }
+    const nowMs = argv[7] === '' ? quota.nowMs() : toInt(argv[7]);
+    if (nowMs === undefined) return reply([10]);
+
+    if (Math.abs(nowMs - appStartMs) > maxSkewMs) return reply([12, nowMs]);
+    const day = Math.floor(nowMs / DAY_MS);
+    const offset = day - Math.floor(appStartMs / DAY_MS);
+    if (offset < -1 || offset > 1) return reply([12, nowMs]);
+    const windowStart = nowMs - windowMs;
+    const recent = (key: string) =>
+      [...(quota.minutes.get(key) ?? new Map<string, number>()).values()]
+        .filter((t) => t > windowStart)
+        .sort((a, b) => a - b);
+
+    const vUsed = quota.days.get(keys[2 + offset]) ?? 0;
+    if (vUsed >= vPerDay) return reply([3, nowMs, vUsed]);
+    const vRecent = recent(keys[0]);
+    if (vRecent.length >= vPerMinute) return reply([2, nowMs, vRecent[0]]);
+
+    const globalDayKey = keys[6 + offset];
+    const gUsed = quota.days.get(globalDayKey) ?? 0;
+    if (gUsed >= gPerDay) return reply([5, nowMs, gUsed]);
+    const gRecent = recent(keys[4]);
+    if (gRecent.length >= gPerMinute) return reply([4, nowMs, gRecent[0]]);
+
+    quota.days.set(globalDayKey, gUsed + 1);
+    const log = quota.minutes.get(keys[4]) ?? new Map<string, number>();
+    if (log.has(reservationId)) return reply([13, nowMs]);
+    log.set(reservationId, nowMs);
+    for (const [id, t] of log) if (t <= windowStart) log.delete(id);
+    quota.minutes.set(keys[4], log);
+    return reply([1, nowMs, gUsed + 1]);
+  };
+
+  const isScriptCall = (command: RedisCommand) => /^eval/.test(String(command[0]));
+  const isAdmissionCall = (command: RedisCommand) =>
+    isScriptCall(command) &&
+    Number(command[2]) === 8 &&
+    String(command[3]).includes(':quota:chat:');
   const isQuotaCall = (command: RedisCommand) =>
-    /^eval/.test(String(command[0])) && String(command[3]).includes(':quota:chat:');
+    isScriptCall(command) &&
+    !isAdmissionCall(command) &&
+    String(command[3]).includes(':quota:chat:');
 
   const fake = {
     commands,
@@ -146,25 +215,37 @@ export function installFakeUpstash() {
     quota,
     /** Replace to script failures; receives every command sent to Upstash. */
     handler: ((command, signal) =>
-      isQuotaCall(command)
-        ? fake.quotaScript(command, signal)
-        : fake.slidingWindow(command, signal)) as Handler,
+      isAdmissionCall(command)
+        ? fake.admissionScript(command, signal)
+        : isQuotaCall(command)
+          ? fake.quotaScript(command, signal)
+          : fake.slidingWindow(command, signal)) as Handler,
     /** Replace to script the IP limiter only (the default handler routes to it). */
     slidingWindow,
     /** Replace to script the quota store only (the default handler routes to it). */
     quotaScript,
     /** The unmodified quota model, for tests that wrap it (e.g. to delay its reply). */
     quotaModel: quotaScript,
+    /** Replace to script the count admission only (the default handler routes to it). */
+    admissionScript,
+    /** The unmodified admission model, for tests that wrap it. */
+    admissionModel: admissionScript,
     /** Keys (KEYS[1]) of every IP rate-limit script call, in order. */
     scriptKeys: () =>
       commands
-        .filter((c) => /^eval/.test(String(c[0])) && !isQuotaCall(c))
+        .filter((c) => isScriptCall(c) && !isQuotaCall(c) && !isAdmissionCall(c))
         .map((c) => String(c[3])),
     /** Quota script calls, in order: their keys and arguments. */
     quotaCalls: () =>
       commands.filter(isQuotaCall).map((c) => ({
         keys: c.slice(3, 7).map(String),
         args: c.slice(7).map(String),
+      })),
+    /** Count admission script calls, in order: their keys and arguments. */
+    admissionCalls: () =>
+      commands.filter(isAdmissionCall).map((c) => ({
+        keys: c.slice(3, 11).map(String),
+        args: c.slice(11).map(String),
       })),
   };
 
