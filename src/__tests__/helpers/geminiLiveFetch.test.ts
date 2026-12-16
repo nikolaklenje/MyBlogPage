@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createGeminiLiveFetch,
   LiveFetchRefusedError,
+  MAX_LIVE_OUTPUT_TOKENS,
   type LiveFetchRefusal,
 } from '@/__tests__/helpers/geminiLiveFetch';
 
@@ -17,6 +18,9 @@ const post = (extra: RequestInit = {}): RequestInit => ({
   body: '{"contents":[]}',
   ...extra,
 });
+/** A generation request with a valid output cap (required for generate and stream). */
+const gen = (extra: RequestInit = {}, maxOutputTokens: unknown = 16): RequestInit =>
+  post({ body: JSON.stringify({ contents: [], generationConfig: { maxOutputTokens } }), ...extra });
 
 function setup(budget = { countTokens: 4, generate: 2, stream: 0 }) {
   const forward = vi.fn<typeof fetch>(async () => new Response('{}'));
@@ -39,7 +43,7 @@ describe('createGeminiLiveFetch', () => {
   it('forwards allowed calls unchanged, but never follows redirects', async () => {
     const { fetch, forward, traffic } = setup();
     await fetch(COUNT_URL, post());
-    await fetch(GENERATE_URL, post({ redirect: 'follow' }));
+    await fetch(GENERATE_URL, gen({ redirect: 'follow' }));
     await fetch(new URL(COUNT_URL), post({ redirect: 'manual' }));
 
     expect(forward).toHaveBeenCalledTimes(3);
@@ -137,8 +141,8 @@ describe('createGeminiLiveFetch', () => {
     await fetch(COUNT_URL, post());
     await fetch(COUNT_URL, post());
     await expectRefused(fetch(COUNT_URL, post()), 'budget-exceeded');
-    await fetch(GENERATE_URL, post());
-    await expectRefused(fetch(GENERATE_URL, post()), 'budget-exceeded');
+    await fetch(GENERATE_URL, gen());
+    await expectRefused(fetch(GENERATE_URL, gen()), 'budget-exceeded');
 
     expect(forward).toHaveBeenCalledTimes(3);
     expect(traffic).toEqual({ countTokens: 2, generate: 1, stream: 0 });
@@ -146,10 +150,10 @@ describe('createGeminiLiveFetch', () => {
 
   it('forwards streaming generation only with exactly ?alt=sse, within its own budget', async () => {
     const { fetch, forward, traffic } = setup({ countTokens: 1, generate: 0, stream: 1 });
-    await fetch(STREAM_URL, post());
-    await expectRefused(fetch(STREAM_URL, post()), 'budget-exceeded');
-    await expectRefused(fetch(GENERATE_URL, post()), 'budget-exceeded');
-    await expectRefused(fetch(STREAM_URL, post({ method: 'GET' })), 'unexpected-method');
+    await fetch(STREAM_URL, gen());
+    await expectRefused(fetch(STREAM_URL, gen()), 'budget-exceeded');
+    await expectRefused(fetch(GENERATE_URL, gen()), 'budget-exceeded');
+    await expectRefused(fetch(STREAM_URL, gen({ method: 'GET' })), 'unexpected-method');
 
     expect(forward).toHaveBeenCalledTimes(1);
     expect(forward.mock.calls[0][0]).toBe(STREAM_URL);
@@ -157,9 +161,53 @@ describe('createGeminiLiveFetch', () => {
     expect(traffic).toEqual({ countTokens: 0, generate: 0, stream: 1 });
   });
 
+  it.each([
+    ['no body', undefined],
+    ['a non-string body', new Uint8Array([123, 125])],
+    ['invalid JSON', '{"generationConfig":'],
+    ['a JSON array', '[]'],
+    ['JSON null', 'null'],
+    ['no generationConfig', '{"contents":[]}'],
+    ['generationConfig null', '{"generationConfig":null}'],
+    ['generationConfig an array', '{"generationConfig":[]}'],
+    ['no maxOutputTokens', '{"generationConfig":{}}'],
+    ['maxOutputTokens null', '{"generationConfig":{"maxOutputTokens":null}}'],
+    ['maxOutputTokens a string', '{"generationConfig":{"maxOutputTokens":"500"}}'],
+    ['maxOutputTokens 0', '{"generationConfig":{"maxOutputTokens":0}}'],
+    ['maxOutputTokens negative', '{"generationConfig":{"maxOutputTokens":-1}}'],
+    ['maxOutputTokens fractional', '{"generationConfig":{"maxOutputTokens":16.5}}'],
+    ['maxOutputTokens Infinity (1e400)', '{"generationConfig":{"maxOutputTokens":1e400}}'],
+    ['maxOutputTokens unsafe', `{"generationConfig":{"maxOutputTokens":${2 ** 53}}}`],
+    ['maxOutputTokens above 1,000', '{"generationConfig":{"maxOutputTokens":1001}}'],
+    ['maxOutputTokens far above', '{"generationConfig":{"maxOutputTokens":65536}}'],
+  ])('refuses generation with %s before sending it', async (_, body) => {
+    const { fetch, forward, traffic } = setup({ countTokens: 1, generate: 1, stream: 1 });
+    await expectRefused(fetch(STREAM_URL, post({ body })), 'invalid-output-limit');
+    await expectRefused(fetch(GENERATE_URL, post({ body })), 'invalid-output-limit');
+    expect(forward).not.toHaveBeenCalled();
+    expect(traffic).toEqual({ countTokens: 0, generate: 0, stream: 0 }); // no budget used
+  });
+
+  it('forwards generation with caps from 1 to 1,000 (both tier caps included)', async () => {
+    expect(MAX_LIVE_OUTPUT_TOKENS).toBe(1_000);
+    const { fetch, forward, traffic } = setup({ countTokens: 0, generate: 2, stream: 2 });
+    await fetch(GENERATE_URL, gen({}, 1));
+    await fetch(GENERATE_URL, gen({}, 16));
+    await fetch(STREAM_URL, gen({}, 500));
+    await fetch(STREAM_URL, gen({}, 1_000));
+    expect(forward).toHaveBeenCalledTimes(4);
+    expect(traffic).toEqual({ countTokens: 0, generate: 2, stream: 2 });
+  });
+
+  it('does not require an output cap for countTokens', async () => {
+    const { fetch, forward } = setup();
+    await fetch(COUNT_URL, post({ body: '{"contents":[]}' }));
+    expect(forward).toHaveBeenCalledTimes(1);
+  });
+
   it('refuses streaming when its budget is zero (the default for the 3.4.3 suite)', async () => {
     const { fetch, forward } = setup();
-    await expectRefused(fetch(STREAM_URL, post()), 'budget-exceeded');
+    await expectRefused(fetch(STREAM_URL, gen()), 'budget-exceeded');
     expect(forward).not.toHaveBeenCalled();
   });
 });

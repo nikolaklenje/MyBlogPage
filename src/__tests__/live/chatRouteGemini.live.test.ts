@@ -21,22 +21,34 @@
  *
  * Cost bound, enforced before anything is sent (a refused call is never forwarded):
  *   at most 4 `countTokens` + 2 streaming generations (`GEMINI_BUDGET`) — and 0 non-streaming
- *   generations. Admitted turns ask for a one-word answer; output stays under the tier cap
- *   (500 / 1,000). Fixtures are synthetic (`tokenBudgetFixtures.ts`), never visitor data.
- * Isolation: every outgoing request is classified; Gemini goes through `createGeminiLiveFetch`
- *   (exact endpoints of the pinned model, POST only, no redirects, budget); Upstash commands
- *   must stay inside `nicode:test:`; any other destination except the local test server is
- *   refused. Cleanup deletes exactly the keys this suite sent — never a pattern or FLUSH.
+ *   generations — and every generation request must carry a valid `maxOutputTokens` of at most
+ *   1,000 (`MAX_LIVE_OUTPUT_TOKENS`). Admitted turns ask for a one-word answer; the scenarios
+ *   also assert the exact tier cap (500 / 1,000) that was sent. Fixtures are synthetic
+ *   (`tokenBudgetFixtures.ts`), never visitor data.
+ * Isolation (`liveNetworkGuard.ts`, `geminiLiveFetch.ts`; both tested network-free): every
+ *   outgoing request is classified by exact parsed origin, and only URL strings or URL objects
+ *   are accepted (never a `Request`). Gemini: exact endpoints of the pinned model, POST only,
+ *   budget, output cap. Upstash: the configured database's exact origin and command path (no
+ *   /pipeline), POST, allowlisted commands, keys inside `nicode:test:`. Local: only the test
+ *   server's `/api/chat`. Redirects are never followed. Anything else is refused. Cleanup
+ *   deletes exactly the keys this suite sent — never a pattern or FLUSH.
  * Output: counts, statuses and timings only — never content, keys, IPs, IDs or provider text.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startApiServer } from '@/__tests__/helpers/apiServer';
 import type { TestApiServer } from '@/__tests__/helpers/apiServer';
-import { createGeminiLiveFetch } from '@/__tests__/helpers/geminiLiveFetch';
+import { isDeepStrictEqual } from 'node:util';
+import { createGeminiLiveFetch, LiveFetchRefusedError } from '@/__tests__/helpers/geminiLiveFetch';
+import {
+  classifyLiveDestination,
+  createUpstashLiveFetch,
+  LiveNetworkRefusedError,
+} from '@/__tests__/helpers/liveNetworkGuard';
 import { TOKEN_BUDGET_FIXTURES } from '@/__tests__/helpers/tokenBudgetFixtures';
 import type { TokenBudgetFixture } from '@/__tests__/helpers/tokenBudgetFixtures';
 import handler from '@/pages/api/chat';
+import { CHAT_MODEL_ID } from '@/library/ai/model';
 import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
 import { CHAT_TOKEN_POLICY } from '@/library/ai/tokenPolicy';
 import { dayKey, getChatQuotaKeyBase, minuteKey, utcDay } from '@/library/rateLimit/chatQuota';
@@ -100,23 +112,16 @@ const net = {
   calls: [] as NetCall[],
   phase: 'request' as NetCall['phase'],
   violations: 0,
-  keys: new Set<string>(),
 };
 let gemini: ReturnType<typeof createGeminiLiveFetch> | undefined;
+let upstash: ReturnType<typeof createUpstashLiveFetch> | undefined;
 
-class IsolationViolation extends Error {}
-
-function redisKeys(command: unknown[]): string[] {
-  const name = String(command[0]).toLowerCase();
-  if (name === 'evalsha' || name === 'eval') {
-    return command
-      .slice(3, 3 + Number(command[2]))
-      .map(String)
-      .filter((key) => key !== '');
-  }
-  if (name === 'time') return [];
-  return (name === 'del' || name === 'exists' ? command.slice(1) : command.slice(1, 2)).map(String);
-}
+const redisKind = (keys: string[]): NetCall['kind'] =>
+  keys.some((key) => key.includes(':quota:chat:'))
+    ? 'quota'
+    : keys.some((key) => key.includes(':rl:chat:ip'))
+      ? 'ip-limiter'
+      : 'other';
 
 /** Reads only the numeric output cap from a Gemini request body (the body is never kept). */
 function sentOutputCap(init?: RequestInit): number | undefined {
@@ -132,74 +137,74 @@ function sentOutputCap(init?: RequestInit): number | undefined {
 }
 
 function installNetworkGuard(serverOrigin: () => string) {
-  const upstashUrl = process.env.UPSTASH_REDIS_REST_URL ?? '';
-  if (!upstashUrl.startsWith('https://')) throw new Error('UPSTASH_REDIS_REST_URL is not set');
+  const upstashRestUrl = process.env.UPSTASH_REDIS_REST_URL?.trim() ?? '';
+  if (!upstashRestUrl.startsWith('https://')) throw new Error('UPSTASH_REDIS_REST_URL is not set');
   const realFetch = globalThis.fetch;
   gemini = createGeminiLiveFetch(GEMINI_BUDGET, realFetch);
+  upstash = createUpstashLiveFetch({
+    restUrl: upstashRestUrl,
+    namespace: TEST_NAMESPACE,
+    allowedCommands: ALLOWED_REDIS,
+    forward: realFetch,
+  });
   const geminiFetch = gemini.fetch;
+  const upstashSend = upstash.send;
 
-  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
-    const url = String(input instanceof Request ? input.url : input);
-
-    if (url.startsWith('https://generativelanguage.googleapis.com/')) {
-      const kind = url.includes(':countTokens') ? 'countTokens' : 'stream';
-      const call: NetCall = {
-        service: 'gemini',
-        name: kind,
-        kind,
-        start: performance.now(),
-        end: 0,
-        maxOutputTokens: kind === 'stream' ? sentOutputCap(init) : undefined,
-        phase: net.phase,
-      };
-      try {
-        // Destination, method, redirect and budget are enforced here; refusals throw.
-        const response = await geminiFetch(input instanceof Request ? url : input, init);
-        call.status = response.status;
-        return response;
-      } finally {
-        call.end = performance.now();
-        net.calls.push(call);
-      }
+  async function toGemini(input: string | URL, init?: RequestInit): Promise<Response> {
+    const kind = new URL(input).pathname.endsWith(':countTokens') ? 'countTokens' : 'stream';
+    const call: NetCall = {
+      service: 'gemini',
+      name: kind,
+      kind,
+      start: performance.now(),
+      end: 0,
+      maxOutputTokens: kind === 'stream' ? sentOutputCap(init) : undefined,
+      phase: net.phase,
+    };
+    try {
+      // Destination, method, output cap, redirect and budget are enforced before forwarding.
+      const response = await geminiFetch(input, init);
+      call.status = response.status;
+      return response;
+    } finally {
+      call.end = performance.now();
+      net.calls.push(call);
     }
+  }
 
-    if (url.startsWith(upstashUrl)) {
-      const command = JSON.parse(String(init?.body)) as unknown[];
-      const name = String(command[0]).toLowerCase();
-      const keys = redisKeys(command);
-      const isolated =
-        ALLOWED_REDIS.has(name) &&
-        (name === 'time' || keys.length > 0) &&
-        keys.every((key) => key.startsWith(`${TEST_NAMESPACE}:`));
-      if (!isolated) {
+  async function toUpstash(input: string | URL, init?: RequestInit): Promise<Response> {
+    const start = performance.now();
+    const phase = net.phase;
+    // Origin, path, method, command and namespace are enforced; keys are recorded for cleanup.
+    const { command, response } = await upstashSend(input, init);
+    net.calls.push({
+      service: 'upstash',
+      name: command.name,
+      kind: redisKind(command.keys),
+      start,
+      end: performance.now(),
+      phase,
+    });
+    return response;
+  }
+
+  vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+    try {
+      // Refuses Request objects, look-alike hosts and anything off the three exact origins.
+      const destination = classifyLiveDestination(input, {
+        upstashRestUrl,
+        localBaseUrl: serverOrigin(),
+      });
+      const url = input as string | URL; // only strings and URL objects pass classification
+      if (destination === 'gemini') return await toGemini(url, init);
+      if (destination === 'upstash') return await toUpstash(url, init);
+      return await realFetch(url, { ...init, redirect: 'error' }); // the local test server
+    } catch (error) {
+      if (error instanceof LiveNetworkRefusedError || error instanceof LiveFetchRefusedError) {
         net.violations++;
-        throw new IsolationViolation('Refused a Redis command outside the test namespace');
       }
-      for (const key of keys) net.keys.add(key);
-      const call: NetCall = {
-        service: 'upstash',
-        name,
-        kind: keys.some((key) => key.includes(':quota:chat:'))
-          ? 'quota'
-          : keys.some((key) => key.includes(':rl:chat:ip'))
-            ? 'ip-limiter'
-            : 'other',
-        start: performance.now(),
-        end: 0,
-        phase: net.phase,
-      };
-      try {
-        return await realFetch(input, init);
-      } finally {
-        call.end = performance.now();
-        net.calls.push(call);
-      }
+      throw error;
     }
-
-    if (url.startsWith(`${serverOrigin()}/`)) return realFetch(input, init); // local test server
-
-    net.violations++;
-    throw new IsolationViolation('Refused a request to an unexpected destination');
   });
 }
 
@@ -239,11 +244,17 @@ const subjectFor = (ip: string, userId?: string): QuotaSubject =>
   userId
     ? { tier: 'authenticated', userId }
     : { tier: 'anonymous', ipSubject: toRateLimitSubject(ip) ?? 'invalid' };
-const keyBase = (subject: QuotaSubject) => getChatQuotaKeyBase(subject, TEMP_SECRET) ?? 'invalid';
+function keyBase(subject: QuotaSubject): string {
+  const base = getChatQuotaKeyBase(subject, TEMP_SECRET) ?? 'invalid';
+  sensitive.add(base.split(':').at(-1) ?? base); // the HMAC pseudonym
+  return base;
+}
 
 type Sample = {
   scenario: string;
   status: number;
+  /** Response headers as `name: value` lines (privacy check only; never printed). */
+  headerText: string;
   body: string;
   totalMs: number;
   headersMs: number;
@@ -281,9 +292,10 @@ async function send(
       firstTextMs = performance.now() - startedAt;
     }
   }
-  return {
+  const sample: Sample = {
     scenario,
     status: res.status,
+    headerText: [...res.headers].map(([name, value]) => `${name}: ${value}`).join('\n'),
     body,
     totalMs: performance.now() - startedAt,
     headersMs,
@@ -292,6 +304,16 @@ async function send(
     calls: net.calls.slice(callsBefore).filter((call) => call.phase === 'request'),
     startedAt,
   };
+  samples.push(sample);
+  return sample;
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 }
 
 const logsSince = (index: number, label: string) =>
@@ -310,6 +332,7 @@ function diagnoseCount(entry: Record<string, unknown> | undefined): string {
   return `${transient ? 'TRANSIENT? ' : ''}token count unavailable: ${kind}${status}`;
 }
 
+const samples: Sample[] = [];
 const rows: Record<string, unknown>[] = [];
 const comparisons: Record<string, unknown>[] = [];
 
@@ -372,7 +395,7 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
 
   afterAll(async () => {
     let remaining = Number.NaN;
-    const keys = [...net.keys];
+    const keys = [...(upstash?.keys ?? [])];
     try {
       vi.restoreAllMocks(); // console spies would otherwise swallow the report
       await server?.close();
@@ -428,7 +451,7 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
     maxOutputTokens: number,
   ) {
     expect(sample.status).toBe(200);
-    expect(sample.body).toContain('"type":"text-delta"');
+    expect(sample.body.includes('"type":"text-delta"'), 'stream carried text').toBe(true);
     expect(sample.body.includes('"type":"error"'), 'stream reported an error').toBe(false);
     // Order on the wire: IP limiter → countTokens → one quota reservation → Gemini stream.
     const [limiter] = callsOf(sample, 'ip-limiter');
@@ -468,11 +491,13 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
 
   async function expectRejected(sample: Sample, subject: QuotaSubject, maxInputTokens: number) {
     expect(sample.status).toBe(413);
-    expect(JSON.parse(sample.body)).toEqual({
+    // A boolean, so a mismatch never prints the body.
+    const expected = {
       error: 'Conversation too long',
       code: 'input_budget_exceeded',
       maxInputTokens,
-    });
+    };
+    expect(isDeepStrictEqual(parseJson(sample.body), expected), 'exact 413 body').toBe(true);
     expect(callsOf(sample, 'quota')).toHaveLength(0); // no reservation attempted
     expect(callsOf(sample, 'stream')).toHaveLength(0); // no generation
     const state = await quotaState(subject);
@@ -543,21 +568,53 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
   });
 
   it('logged and returned nothing sensitive', () => {
-    // Booleans with fixed labels only, so a failure can never print a secret or the logs.
+    // Booleans with fixed labels only, so a failure can never print a secret, a log line or a
+    // response body.
     const output = rawLogLines.join('\n');
+    const responses = samples.map((sample) => `${sample.headerText}\n${sample.body}`).join('\n');
     const fixtureSnippets = Object.values(TOKEN_BUDGET_FIXTURES).flatMap((body) =>
       body.messages.map((message) => message.parts[0].text.slice(0, 40)),
     );
-    const checks: Record<string, boolean> = {
-      'IPs or user IDs or tokens': [...sensitive].some((value) => output.includes(value)),
-      'Google API key': output.includes(process.env.GOOGLE_GENERATIVE_AI_API_KEY ?? '\u0000'),
-      'Upstash token': output.includes(process.env.UPSTASH_REDIS_REST_TOKEN ?? '\u0000'),
-      'HMAC secret': output.includes(TEMP_SECRET.toString('base64')),
-      'conversation content': fixtureSnippets.some((snippet) => output.includes(snippet)),
-      instructions: output.includes(CHAT_INSTRUCTIONS.slice(0, 40)),
-      'key namespace': output.includes(`${TEST_NAMESPACE}:`),
-    };
+    const secrets = [
+      process.env.GOOGLE_GENERATIVE_AI_API_KEY ?? '\u0000',
+      process.env.UPSTASH_REDIS_REST_TOKEN ?? '\u0000',
+      TEMP_SECRET.toString('base64'),
+      TEMP_SECRET.toString('hex'),
+    ];
+    const upstashHost = new URL(process.env.UPSTASH_REDIS_REST_URL ?? 'https://unset.invalid').host;
+    const redisKeys = [...(upstash?.keys ?? [])];
+    const internal = (text: string) => ({
+      'credentials (Google key, Upstash token, HMAC secret)': secrets.some((v) => text.includes(v)),
+      'IPs, user IDs, bearer tokens or HMAC pseudonyms': [...sensitive].some((v) =>
+        text.includes(v),
+      ),
+      'Redis keys or key namespace':
+        redisKeys.some((key) => text.includes(key)) || text.includes(`${TEST_NAMESPACE}:`),
+      'Upstash host': text.includes(upstashHost),
+    });
+    const checks: Record<string, boolean> = {};
+    for (const [label, leaked] of Object.entries(internal(output)))
+      checks[`logs: ${label}`] = leaked;
+    checks['logs: conversation content'] = fixtureSnippets.some((v) => output.includes(v));
+    checks['logs: instructions'] = output.includes(CHAT_INSTRUCTIONS.slice(0, 40));
+    for (const [label, leaked] of Object.entries(internal(responses))) {
+      checks[`responses: ${label}`] = leaked;
+    }
+    // Internal provider details stripped by the route (never assistant text: the model may
+    // legitimately write any word, so content is not checked here).
+    checks['responses: provider metadata'] = [
+      'providerMetadata',
+      'usageMetadata',
+      'thoughtSignature',
+      'modelVersion',
+      'responseId',
+      'googleapis',
+      'generativelanguage',
+      'x-goog',
+    ].some((marker) => responses.toLowerCase().includes(marker.toLowerCase()));
+    checks['responses: model ID'] = responses.includes(CHAT_MODEL_ID);
     for (const [label, leaked] of Object.entries(checks)) expect(leaked, label).toBe(false);
     expect(rawLogLines.length > 0, 'route logs were captured').toBe(true);
+    expect(samples.length, 'responses were captured').toBe(4);
   });
 });
