@@ -205,15 +205,22 @@ describe('pre-count admission script (live Upstash)', () => {
       );
       const after = await t.redisNowMs();
 
+      // The rolling minute does not reset at midnight: exact either way.
       expect(tally(decisions)).toEqual({ admitted: 20, 'capacity-limited:minute': 10 });
       expect(await t.redis.zcard(t.global.minute)).toBe(20);
       if (t.utcDay(before) === t.utcDay(after)) {
         expect(Number(await t.redis.get(t.global.day(t.utcDay(after))))).toBe(20);
+        // One day counter, so every admission saw a distinct count, 1..20. Across midnight two
+        // counters each start at 1, so equal values are valid (simulated test below).
+        const used = decisions.flatMap((d) =>
+          d.outcome === 'admitted' ? [d.globalUsedToday] : [],
+        );
+        expect([...used].sort((a, b) => a - b)).toEqual(
+          Array.from({ length: 20 }, (_, i) => i + 1),
+        );
       } else {
-        console.info('[admission live] straddled 00:00 UTC; exact day count not asserted');
+        console.info('[admission live] straddled 00:00 UTC; day counts not asserted exactly');
       }
-      const used = decisions.flatMap((d) => (d.outcome === 'admitted' ? [d.globalUsedToday] : []));
-      expect(new Set(used).size).toBe(20); // each admission saw a distinct count
     });
 
     it('one visitor ×10 at once: all pass the advisory check, 10 counting slots, visitor untouched', async () => {
@@ -229,6 +236,30 @@ describe('pre-count admission script (live Upstash)', () => {
       expect(tally(decisions)).toEqual({ admitted: 10 });
       expect(await t.redis.exists(t.visitorKeys(subject).minute)).toBe(0);
       expect(await t.redis.exists(t.visitorKeys(subject).day(day))).toBe(0);
+    });
+
+    it('a concurrent burst straddling 00:00 UTC: distinct counts per day, shared rolling minute', async () => {
+      const t = await load();
+      const before = t.sim.start + DAY_MS - 10; // 23:59:59.990 on SIM_DAY
+      const after = t.sim.start + DAY_MS; // 00:00:00.000 the next day
+      const times = Array.from({ length: 24 }, (_, i) => (i % 2 === 0 ? before : after));
+      const decisions = await withAppClock(before, () =>
+        Promise.all(times.map((ms) => t.admitTokenCount(anon(), { scriptTimeMs: ms }))),
+      );
+
+      expect(tally(decisions)).toEqual({ admitted: 20, 'capacity-limited:minute': 4 });
+      const perDay = (ms: number) =>
+        decisions.flatMap((d, i) =>
+          d.outcome === 'admitted' && times[i] === ms ? [d.globalUsedToday] : [],
+        );
+      const [old, next] = [perDay(before), perDay(after)];
+      expect(old.length + next.length).toBe(20);
+      // Each day's counter is distinct 1..n; values repeat across the two days.
+      expect([...old].sort((a, b) => a - b)).toEqual(old.map((_, i) => i + 1));
+      expect([...next].sort((a, b) => a - b)).toEqual(next.map((_, i) => i + 1));
+      expect(old.some((v) => next.includes(v))).toBe(true);
+      expect(Number(await t.redis.get(t.global.day(t.sim.day)))).toBe(old.length);
+      expect(Number(await t.redis.get(t.global.day(t.sim.day + 1)))).toBe(next.length);
     });
 
     it('global day at 195 of 200: 20 concurrent distinct visitors admit exactly 5', async () => {
@@ -380,6 +411,44 @@ describe('pre-count admission script (live Upstash)', () => {
       expect((await t.simAdmit(anon(), t0 + 61_000)).outcome).toBe('admitted');
       // Old entries are trimmed on admission: the log stays bounded by the limit.
       expect(await t.redis.zcard(t.global.minute)).toBe(20);
+    });
+
+    it('Retry-After stays exact when the log holds more entries than the limit (limit lowered)', async () => {
+      const t = await load();
+      const t0 = t.sim.noon;
+      // 25 live entries, 1 s apart, against today's limit of 20 (as after lowering 25 → 20):
+      // 6 must leave the window before one more fits, so the 6th oldest (t0 + 5 s) decides.
+      for (let i = 0; i < 25; i++) {
+        await t.redis.zadd(t.global.minute, { score: t0 + i * 1_000, member: `seed-${i}` });
+      }
+      const now = t0 + 25_000;
+      expect(await t.simAdmit(anon(), now)).toMatchObject({
+        outcome: 'capacity-limited',
+        limit: 'minute',
+        retryAfterSeconds: 40, // (t0 + 5 s + 60 s) − now; the oldest entry would say 35
+      });
+      expect((await t.simAdmit(anon(), t0 + 64_999)).outcome).toBe('capacity-limited');
+      expect((await t.simAdmit(anon(), t0 + 65_000)).outcome).toBe('admitted');
+    });
+
+    it('the visitor minute log too: 4 live entries against the anonymous limit of 2', async () => {
+      const t = await load();
+      const subject = anon();
+      const t0 = t.sim.noon;
+      for (let i = 0; i < 4; i++) {
+        await t.redis.zadd(t.visitorKeys(subject).minute, {
+          score: t0 + i * 10_000,
+          member: `s${i}`,
+        });
+      }
+      // 3 must leave: the 3rd oldest (t0 + 20 s) frees a slot at t0 + 80 s.
+      expect(await t.simAdmit(subject, t0 + 30_000)).toMatchObject({
+        outcome: 'visitor-limited',
+        limit: 'minute',
+        retryAfterSeconds: 50,
+      });
+      expect((await t.simAdmit(subject, t0 + 79_999)).outcome).toBe('visitor-limited');
+      expect((await t.simAdmit(subject, t0 + 80_000)).outcome).toBe('admitted');
     });
 
     it('is rolling across fixed-minute boundaries (no reset at :00)', async () => {

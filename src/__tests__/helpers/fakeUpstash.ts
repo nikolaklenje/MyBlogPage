@@ -182,13 +182,16 @@ export function installFakeUpstash() {
     const vUsed = quota.days.get(keys[2 + offset]) ?? 0;
     if (vUsed >= vPerDay) return reply([3, nowMs, vUsed]);
     const vRecent = recent(keys[0]);
-    if (vRecent.length >= vPerMinute) return reply([2, nowMs, vRecent[0]]);
+    // The entry whose expiry frees a slot (the oldest unless the log exceeds the limit).
+    if (vRecent.length >= vPerMinute)
+      return reply([2, nowMs, vRecent[vRecent.length - vPerMinute]]);
 
     const globalDayKey = keys[6 + offset];
     const gUsed = quota.days.get(globalDayKey) ?? 0;
     if (gUsed >= gPerDay) return reply([5, nowMs, gUsed]);
     const gRecent = recent(keys[4]);
-    if (gRecent.length >= gPerMinute) return reply([4, nowMs, gRecent[0]]);
+    if (gRecent.length >= gPerMinute)
+      return reply([4, nowMs, gRecent[gRecent.length - gPerMinute]]);
 
     quota.days.set(globalDayKey, gUsed + 1);
     const log = quota.minutes.get(keys[4]) ?? new Map<string, number>();

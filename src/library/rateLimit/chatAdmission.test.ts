@@ -379,6 +379,20 @@ describe('fake Upstash admission model (contract)', () => {
     expect(fake.quota.days.get(`${GLOBAL_BASE}:day:2026-11-29`)).toBeUndefined();
   });
 
+  it('reports the entry that frees a slot when the log exceeds the limit (limit lowered)', async () => {
+    const { admitTokenCount } = await load();
+    const log = new Map(
+      Array.from({ length: 25 }, (_, i) => [`seed-${i}`, NOW - 25_000 + i * 1_000]),
+    );
+    fake.quota.minutes.set(`${GLOBAL_BASE}:min`, log);
+    // 6 of 25 must expire before the 21st fits: the 6th oldest (NOW − 20 s) → 40 s.
+    expect(await admitTokenCount(ANON)).toMatchObject({
+      outcome: 'capacity-limited',
+      limit: 'minute',
+      retryAfterSeconds: 40,
+    });
+  });
+
   it('admits exactly 20 per rolling minute and 200 per UTC day, shared by all visitors', async () => {
     const { admitTokenCount } = await load();
     const visitor = (i: number): QuotaSubject => ({ tier: 'anonymous', ipSubject: `10.0.0.${i}` });

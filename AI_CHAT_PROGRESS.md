@@ -8,9 +8,43 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
 - **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**, **3.4.4 token-budget enforcement in `/api/chat` (Session 25; reviewed, approved and merged into `dev` through PR #73)**, **3.4.5 frontend token-budget verification and opt-in live Gemini verification (Sessions 26–27; reviewed, approved and merged into `dev` through PR #74)**. Task 3.4 is complete. **3.5.1 aggregate abuse protection research and architecture (Session 28; reviewed and approved with adjustments)**.
-- **Done (pending review):** Task 3.5.2, global counting policy and atomic pre-count admission (Session 29, branch `feature/ai-chat-global-count-admission`, local and uncommitted). Not called by `/api/chat` yet; no production behaviour changed.
-- **Next:** review of Task 3.5.2. Then Task 3.5.3 (global generation limits inside the visitor reservation script) waits for approval. `/api/chat` stays **development only**.
+- **In review:** Task 3.5.2, global counting policy and atomic pre-count admission (Session 29), is in **PR #75** (branch `feature/ai-chat-global-count-admission`). The review accepted it subject to two findings; those are fixed locally in Session 30 and await follow-up review. Not called by `/api/chat` yet; no production behaviour changed.
+- **Next:** follow-up review of PR #75. Then Task 3.5.3 (global generation limits inside the visitor reservation script) waits for approval. `/api/chat` stays **development only**.
 - **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-15 — Session 30 (PR #75 review follow-ups)
+
+### Scope
+
+The two PR #75 findings. Script, fake model, tests and docs only: no route integration, no change to the approved limits, the visitor reservation script or any dependency. No Gemini requests.
+
+### 1. The concurrency test across UTC midnight
+
+- **Before:** the 30-visitor live test protected its day-counter assertion against a straddled 00:00 UTC, but asserted unconditionally that all 20 admissions reported distinct `globalUsedToday` values. Across midnight two day counters each start at 1, so equal values are valid.
+- **Now:** the uniqueness check runs only when the burst stayed within one Redis UTC day, and is stricter there (exactly 1..20). The rolling-minute assertions (20 admitted, 10 rejected, 20 log entries) stay unconditional, because the minute log does not reset at midnight.
+- **Deterministic regression (simulated time):** 24 concurrent admissions alternating between 23:59:59.990 and 00:00:00.000. Exactly 20 admitted and 4 minute-limited; each day's values are distinct 1..n; at least one value repeats across the two days; each day counter equals its own admissions.
+
+### 2. Minute Retry-After after a policy reduction
+
+- **Problem:** the minute rejection returned the oldest active entry. That is exact when the log holds exactly the limit, but if the limit is lowered while entries are live (n active > limit L), n − L + 1 entries must expire before one more fits. Example: 25 live against 20 → the 6th oldest decides; the oldest under-reports the wait.
+- **Fix (exact, no extra round trip):** inside the same script, `ZCOUNT` the active entries; when n ≥ L, read the entry at offset n − L (`ZRANGEBYSCORE … LIMIT n−L 1`). Applied to both the visitor and the global minute logs. Admission enforcement is unchanged (n ≥ L still rejects); precedence, atomicity and the no-write rejection are unchanged. Commands: admitted path unchanged (ZCOUNT replaces ZRANGEBYSCORE: still 10); a minute rejection costs one more command (visitor 5, global 7).
+- The fake model mirrors it. Reply contract: codes 2 and 4 now carry "the entry whose expiry frees a slot" (the oldest in the normal case).
+- **Regression tests:** live, 25 global entries 1 s apart against 20 → Retry-After 40 s (the oldest would say 35 s), still limited at +64.999 s, admitted at +65 s; live, 4 visitor entries against the anonymous limit of 2 → 50 s, limited at +79.999 s, admitted at +80 s; unit, the same 25-entry case on the fake model. Reverting to the oldest entry fails the live suite (Lua) and the unit suite (fake): **2 of 2 caught**.
+- **For Task 3.5.3:** the existing visitor reservation script (`chatQuota.ts`) still returns the oldest entry, so its minute Retry-After under-reports after a lowered visitor limit. The global generation limit must use the same blocking-entry calculation, and 3.5.3 should apply it to the visitor log in that script too.
+
+### Results
+
+| Check                                           | Result                                                                                   |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `yarn test`                                     | **741/741** (740 + 1)                                                                    |
+| Admission live suite alone                      | **37/37** on 3 consecutive runs (34 + 3); 1,004 keys recorded, 0 remaining, 0 violations |
+| `yarn test:live` (Gemini disabled)              | **87 passed, 8 skipped** (the Auth test-account skip and 7 opt-in Gemini tests)          |
+| `yarn tsc --noEmit` / `tsc -p scripts/research` | pass / pass                                                                              |
+| Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json`                               |
+
+`next build` was not re-run (no route or page change).
 
 ---
 
@@ -2334,8 +2368,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Review of Session 29 (Task 3.5.2: global counting policy and atomic pre-count admission).
-2. **After approval only:** Task 3.5.3 — add the global generation limits (10 / min, 100 / day) to the visitor reservation script, reserved atomically together. Then 3.5.4: route integration (admission before `countTokens`, 503 `capacity_exhausted`), and 3.5.5: optional frontend copy and live route verification. Task 3.6: spend control and the emergency disable switch.
+1. Follow-up review of PR #75 (Task 3.5.2, Session 29) with the Session 30 review fixes.
+2. **After approval only:** Task 3.5.3 — add the global generation limits (10 / min, 100 / day) to the visitor reservation script, reserved atomically together, using the blocking-entry Retry-After from Session 30 for both minute logs. Then 3.5.4: route integration (admission before `countTokens`, 503 `capacity_exhausted`), and 3.5.5: optional frontend copy and live route verification. Task 3.6: spend control and the emergency disable switch.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 

@@ -78,8 +78,11 @@ export type CountAdmissionDecision =
  *
  * Returns integers only:
  *   {1, nowMs, globalUsed}  admitted (one global counting attempt reserved)
- *   {2, nowMs, oldestMs}    visitor minute limit      {3, nowMs, used}  visitor daily limit
- *   {4, nowMs, oldestMs}    global minute limit       {5, nowMs, used}  global daily limit
+ *   {2, nowMs, entryMs}     visitor minute limit      {3, nowMs, used}  visitor daily limit
+ *   {4, nowMs, entryMs}     global minute limit       {5, nowMs, used}  global daily limit
+ *   entryMs: the entry whose expiry frees a slot — the oldest when the log holds exactly the
+ *   limit; with n > L active entries (the limit was lowered while entries were live) the
+ *   (n − L + 1)-th oldest, so Retry-After stays exact during a policy reduction.
  *   {10} bad arguments | {11, nowMs} corrupt state | {12, nowMs} clock skew |
  *   {13, nowMs} duplicate reservation ID
  *
@@ -92,7 +95,7 @@ export type CountAdmissionDecision =
  * day; the app clock only selects the candidate day keys and is rejected beyond ±24 h (ms).
  *
  * A Lua runtime error does NOT roll back earlier writes, so every read and validation comes
- * before the first write; GET/ZRANGEBYSCORE raise WRONGTYPE before any write. An ordinary
+ * before the first write; GET/ZCOUNT/ZRANGEBYSCORE raise WRONGTYPE before any write. An ordinary
  * rejection writes nothing. The first write is the global day counter (SET with EXAT), so a
  * later failure can only over-count global usage, never under-count.
  */
@@ -137,29 +140,33 @@ local function counter(key)
   return int(raw)
 end
 
-local function oldestRecent(key, limit)
-  local recent = redis.call('ZRANGEBYSCORE', key, '(' .. windowStart, '+inf',
-    'WITHSCORES', 'LIMIT', 0, limit)
-  if #recent / 2 < limit then return false end
-  return int(recent[2]) or -1
+-- false while the log has room; otherwise the time of the entry whose expiry frees a slot.
+-- With n active entries and a limit L (n > L after the limit was lowered), n − L + 1 must
+-- leave the window: the (n − L + 1)-th oldest, at offset n − L. -1 = corrupt score.
+local function blockingEntry(key, limit)
+  local active = redis.call('ZCOUNT', key, '(' .. windowStart, '+inf')
+  if active < limit then return false end
+  local entry = redis.call('ZRANGEBYSCORE', key, '(' .. windowStart, '+inf',
+    'WITHSCORES', 'LIMIT', active - limit, 1)
+  return int(entry[2]) or -1
 end
 
 -- 1. The visitor's own quota: read only.
 local vUsed = counter(KEYS[3 + offset])
 if not vUsed then return {11, nowMs} end
 if vUsed >= vPerDay then return {3, nowMs, vUsed} end
-local vOldest = oldestRecent(KEYS[1], vPerMinute)
-if vOldest == -1 then return {11, nowMs} end
-if vOldest then return {2, nowMs, vOldest} end
+local vBlocking = blockingEntry(KEYS[1], vPerMinute)
+if vBlocking == -1 then return {11, nowMs} end
+if vBlocking then return {2, nowMs, vBlocking} end
 
 -- 2. Global counting capacity.
 local globalDayKey = KEYS[7 + offset]
 local gUsed = counter(globalDayKey)
 if not gUsed then return {11, nowMs} end
 if gUsed >= gPerDay then return {5, nowMs, gUsed} end
-local gOldest = oldestRecent(KEYS[5], gPerMinute)
-if gOldest == -1 then return {11, nowMs} end
-if gOldest then return {4, nowMs, gOldest} end
+local gBlocking = blockingEntry(KEYS[5], gPerMinute)
+if gBlocking == -1 then return {11, nowMs} end
+if gBlocking then return {4, nowMs, gBlocking} end
 
 -- 3. Reserve one global counting attempt.
 redis.call('SET', globalDayKey, gUsed + 1, 'EXAT', (day + 1) * 86400)
@@ -309,9 +316,9 @@ export function toAdmissionDecision(
   const visitorDaily = CHAT_QUOTA_POLICY.tiers[tier].messagesPerDay;
   const globalDaily = CHAT_GLOBAL_POLICY.counting.requestsPerDay;
 
-  /** When the oldest entry leaves the window; a Redis clock step back is capped at a window. */
-  const minuteRetry = (oldestMs: number): number | undefined => {
-    const retryMs = oldestMs + windowMs - nowMs;
+  /** When the blocking entry leaves the window; a Redis clock step back is capped at a window. */
+  const minuteRetry = (entryMs: number): number | undefined => {
+    const retryMs = entryMs + windowMs - nowMs;
     if (retryMs <= 0 || retryMs > 2 * windowMs) return undefined;
     return Math.min(Math.ceil(retryMs / 1000), windowMs / 1000);
   };
