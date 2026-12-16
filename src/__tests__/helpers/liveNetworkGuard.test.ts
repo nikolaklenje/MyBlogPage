@@ -1,0 +1,206 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  classifyLiveDestination,
+  createUpstashLiveFetch,
+  LiveNetworkRefusedError,
+  type LiveNetworkRefusal,
+} from '@/__tests__/helpers/liveNetworkGuard';
+
+// Network-free: `forward` is a fake, so nothing here can reach a real host.
+const TOKEN = 'SENTINEL-UPSTASH-TOKEN-7d2e';
+const REST = 'https://sentinel-db.upstash.io';
+const LOCAL = 'http://127.0.0.1:49152';
+const ORIGINS = { upstashRestUrl: REST, localBaseUrl: LOCAL };
+const NS = 'nicode:test';
+const ALLOWED = new Set(['evalsha', 'eval', 'time', 'get', 'zcard', 'del', 'exists']);
+
+const command = (body: unknown, extra: RequestInit = {}): RequestInit => ({
+  method: 'POST',
+  headers: { authorization: `Bearer ${TOKEN}` },
+  body: typeof body === 'string' ? body : JSON.stringify(body),
+  ...extra,
+});
+
+function setup(restUrl = REST) {
+  const forward = vi.fn<typeof fetch>(async () => new Response('{"result":1}'));
+  return {
+    forward,
+    ...createUpstashLiveFetch({ restUrl, namespace: NS, allowedCommands: ALLOWED, forward }),
+  };
+}
+
+async function refusal(work: () => unknown): Promise<LiveNetworkRefusal | undefined> {
+  let error: unknown;
+  try {
+    await work();
+  } catch (caught) {
+    error = caught;
+  }
+  expect(error instanceof LiveNetworkRefusedError, 'refused with LiveNetworkRefusedError').toBe(
+    true,
+  );
+  const message = (error as Error).message;
+  // Booleans only: a failure here must not print the token or URL.
+  expect(message.includes(TOKEN), 'refusal must not contain the token').toBe(false);
+  expect(message.includes('http'), 'refusal must not contain a URL').toBe(false);
+  expect(message.includes(NS), 'refusal must not contain a key').toBe(false);
+  return (error as LiveNetworkRefusedError).refusal;
+}
+
+describe('classifyLiveDestination', () => {
+  it('classifies by exact origin', () => {
+    const gemini =
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:countTokens';
+    expect(classifyLiveDestination(gemini, ORIGINS)).toBe('gemini');
+    expect(classifyLiveDestination(new URL(gemini), ORIGINS)).toBe('gemini');
+    expect(classifyLiveDestination(REST, ORIGINS)).toBe('upstash');
+    expect(classifyLiveDestination(`${REST}:443`, ORIGINS)).toBe('upstash'); // default port
+    expect(classifyLiveDestination(`${LOCAL}/api/chat`, ORIGINS)).toBe('local');
+  });
+
+  it.each([
+    ['an Upstash look-alike host', 'https://sentinel-db.upstash.io.attacker.example'],
+    ['an Upstash host as a path prefix', 'https://attacker.example/sentinel-db.upstash.io'],
+    ['an Upstash subdomain', 'https://x.sentinel-db.upstash.io'],
+    ['an Upstash suffix host', 'https://evilsentinel-db.upstash.io'],
+    ['Upstash over plain HTTP', 'http://sentinel-db.upstash.io'],
+    ['Upstash on another port', 'https://sentinel-db.upstash.io:8443'],
+    ['Upstash with user info', 'https://user:pass@sentinel-db.upstash.io'],
+    ['Upstash with a user name only', 'https://user@sentinel-db.upstash.io'],
+    ['Upstash with a fragment', `${REST}#x`],
+    [
+      'a Gemini look-alike host',
+      'https://generativelanguage.googleapis.com.attacker.example/v1beta',
+    ],
+    ['Gemini over plain HTTP', 'http://generativelanguage.googleapis.com/v1beta'],
+    ['another local port', 'http://127.0.0.1:49153/api/chat'],
+    ['localhost instead of 127.0.0.1', 'http://localhost:49152/api/chat'],
+    ['an unrelated host', 'https://example.com/'],
+  ])('refuses %s', async (_, url) => {
+    expect(await refusal(() => classifyLiveDestination(url, ORIGINS))).toBe(
+      'unexpected-destination',
+    );
+  });
+
+  it('allows only /api/chat on the local test server', async () => {
+    for (const path of ['/', '/api/other', '/api/chat/', '/api/chat?x=1']) {
+      expect(await refusal(() => classifyLiveDestination(`${LOCAL}${path}`, ORIGINS))).toBe(
+        'unexpected-endpoint',
+      );
+    }
+  });
+
+  it('refuses Request objects and other inputs rather than converting them', async () => {
+    const request = new Request(REST, command(['get', `${NS}:k`]));
+    expect(await refusal(() => classifyLiveDestination(request, ORIGINS))).toBe(
+      'unsupported-input',
+    );
+    expect(await refusal(() => classifyLiveDestination({ href: REST }, ORIGINS))).toBe(
+      'unsupported-input',
+    );
+    expect(await refusal(() => classifyLiveDestination('not a url', ORIGINS))).toBe('invalid-url');
+  });
+});
+
+describe('createUpstashLiveFetch', () => {
+  it('forwards an allowed command to the exact base URL with redirects disabled', async () => {
+    const { send, forward, keys } = setup();
+    const init = command(['evalsha', 'sha', '2', `${NS}:a`, '', 'arg']);
+    const { command: sent } = await send(REST, { ...init, redirect: 'follow' });
+    await send(REST, command(['time']));
+
+    expect(forward).toHaveBeenCalledTimes(2);
+    expect(forward.mock.calls[0][0]).toBe(`${REST}/`);
+    expect(forward.mock.calls[0][1]).toEqual({ ...init, redirect: 'error' }); // 'follow' replaced
+    expect(forward.mock.calls[1][1]?.redirect).toBe('error');
+    expect(sent).toEqual({ name: 'evalsha', keys: [`${NS}:a`] });
+    expect([...keys]).toEqual([`${NS}:a`]);
+  });
+
+  it('uses the base URL path exactly when the REST URL has one', async () => {
+    const { send, forward } = setup('https://sentinel-db.upstash.io/v2/');
+    await send('https://sentinel-db.upstash.io/v2', command(['get', `${NS}:k`]));
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect(
+      await refusal(() => send('https://sentinel-db.upstash.io/', command(['get', `${NS}:k`]))),
+    ).toBe('unexpected-endpoint');
+  });
+
+  it.each([
+    ['the pipeline endpoint', `${REST}/pipeline`],
+    ['the transaction endpoint', `${REST}/multi-exec`],
+    ['a path-style command', `${REST}/get/${NS}:k`],
+    ['a subscribe endpoint', `${REST}/subscribe/x`],
+    ['a query', `${REST}/?_token=${TOKEN}`],
+    ['an empty query marker followed by a path', `${REST}/x?`],
+  ])('refuses %s', async (_, url) => {
+    const { send, forward } = setup();
+    expect(await refusal(() => send(url, command(['get', `${NS}:k`])))).toBe('unexpected-endpoint');
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'a look-alike host',
+      'https://sentinel-db.upstash.io.attacker.example',
+      'unexpected-destination',
+    ],
+    ['plain HTTP', 'http://sentinel-db.upstash.io', 'unexpected-destination'],
+    ['user info', 'https://u:p@sentinel-db.upstash.io', 'unexpected-destination'],
+    ['a Request object', new Request(REST, command(['get', `${NS}:k`])), 'unsupported-input'],
+    ['an invalid URL', 'not a url', 'invalid-url'],
+  ])('refuses %s', async (_, input, expected) => {
+    const { send, forward } = setup();
+    expect(await refusal(() => send(input, command(['get', `${NS}:k`])))).toBe(expected);
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, RequestInit | undefined, LiveNetworkRefusal]>([
+    ['no init', undefined, 'unexpected-method'],
+    ['GET', command(['get', `${NS}:k`], { method: 'GET' }), 'unexpected-method'],
+    ['a non-string body', { method: 'POST', body: new Uint8Array([91, 93]) }, 'invalid-command'],
+    ['invalid JSON', command('["get",'), 'invalid-command'],
+    ['a JSON object', command({ cmd: 'get' }), 'invalid-command'],
+    ['an empty array', command([]), 'invalid-command'],
+    ['a non-string command name', command([1, `${NS}:k`]), 'invalid-command'],
+    ['a disallowed command', command(['flushdb']), 'command-not-allowed'],
+    ['FLUSHALL in upper case', command(['FLUSHALL']), 'command-not-allowed'],
+    ['KEYS', command(['keys', `${NS}:*`]), 'command-not-allowed'],
+    ['SET', command(['set', `${NS}:k`, '1']), 'command-not-allowed'],
+    [
+      'a key outside the namespace',
+      command(['get', 'nicode:development:k']),
+      'key-outside-namespace',
+    ],
+    ['a namespace look-alike key', command(['get', `${NS}x:k`]), 'key-outside-namespace'],
+    ['DEL with one key outside', command(['del', `${NS}:a`, 'other:b']), 'key-outside-namespace'],
+    ['a command with no key', command(['get']), 'invalid-command'],
+    [
+      'EVALSHA with an invalid key count',
+      command(['evalsha', 'sha', 'x', `${NS}:a`]),
+      'invalid-command',
+    ],
+    [
+      'EVALSHA declaring more keys than sent',
+      command(['evalsha', 'sha', '3', `${NS}:a`]),
+      'invalid-command',
+    ],
+    [
+      'EVALSHA with a key outside',
+      command(['evalsha', 'sha', '1', 'prod:k']),
+      'key-outside-namespace',
+    ],
+    ['EVALSHA with no keys', command(['evalsha', 'sha', '0']), 'invalid-command'],
+  ])('refuses %s without forwarding or recording keys', async (_, init, expected) => {
+    const { send, forward, keys } = setup();
+    expect(await refusal(() => send(REST, init))).toBe(expected);
+    expect(forward).not.toHaveBeenCalled();
+    expect(keys.size).toBe(0);
+  });
+
+  it('rejects a REST URL that is not plain https at creation', () => {
+    for (const url of ['http://sentinel-db.upstash.io', `${REST}?x=1`, `${REST}#x`]) {
+      expect(() => setup(url)).toThrow('must be a plain https:// URL');
+    }
+  });
+});

@@ -7,10 +7,168 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**.
-- **Done (pending review):** Task 3.4.4, token-budget enforcement in `/api/chat` (Session 25, branch `feature/ai-chat-token-budget-enforcement`, local and uncommitted).
-- **Next:** independent review of Task 3.4.4. Task 3.4.5 (live token-budget verification and latency measurement) waits for approval. `/api/chat` stays **development only**.
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**, **3.4.4 token-budget enforcement in `/api/chat` (Session 25; reviewed, approved and merged into `dev` through PR #73)**.
+- **In review:** Task 3.4.5, frontend token-budget verification and opt-in live end-to-end verification with real Gemini counting (Session 26), is in **PR #74** (branch `feature/ai-chat-token-budget-live`). The review accepted it subject to focused fixes; those are done locally in Session 27 and await final review. No production behaviour changed.
+- **Next:** final review of PR #74. Then the next Phase 3 step (aggregate counting/spend protection is required before any public deployment) waits for approval. `/api/chat` stays **development only**.
 - **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-15 — Session 27 (PR #74 review follow-ups)
+
+### Scope
+
+The four findings from the PR #74 review. Test code and documentation only: no production behaviour, policy, model setting, dependency or frontend change. `/api/chat` stays development-only.
+
+### 1. Live network isolation (`src/__tests__/helpers/liveNetworkGuard.ts`, new, test-only)
+
+- **Before:** the live suite routed requests by string prefix (`url.startsWith(UPSTASH_REDIS_REST_URL)`), accepted any Upstash path, forwarded Upstash calls with the caller's redirect mode, and converted a `Request` into its URL string before handing it to the Gemini helper.
+- **`classifyLiveDestination`** routes by **exact parsed origin**: Gemini, the configured Upstash database, or the local test server (`/api/chat` only, no query). Only URL strings and `URL` objects are accepted; a `Request` is refused, not converted, and the Gemini helper's own `unsupported-input` check still stands behind it. User info and fragments are refused.
+- **`createUpstashLiveFetch`** forwards only single REST commands: exact origin, and exactly the client's command path (`@upstash/redis` 1.41.1 posts single commands to its base URL with the trailing slash removed; `/pipeline` and `/multi-exec` are refused, and auto-pipelining is off in `redis/client.ts`); POST; a JSON array command; the existing allowlist (`evalsha`, `eval`, `time`, `get`, `zcard`, `del`, `exists`); every key inside `nicode:test:`; EVAL/EVALSHA key counts validated. **Redirects are forced to `'error'`**, so the token header can't follow a 3xx. Keys are recorded before forwarding, and cleanup still deletes exactly those keys.
+- Local test-server requests also go out with `redirect: 'error'`. Every refusal (either helper) counts as an isolation violation, and `afterAll` requires 0.
+- **Tests:** `liveNetworkGuard.test.ts`, network-free (fake `forward`): look-alike, suffix, subdomain, path-prefix, HTTP, port and user-info hosts for Upstash and Gemini; another local port or `localhost`; `/pipeline`, `/multi-exec`, path-style commands, subscribe and queries; a base URL with its own path; `Request` objects; non-POST, malformed and non-array bodies; disallowed commands (`FLUSHDB`, `FLUSHALL`, `KEYS`, `SET`); keys outside or look-alike to the namespace; malformed EVALSHA key counts. Each refusal checks that nothing was forwarded or recorded and that the message contains no token, URL or key (boolean assertions).
+
+### 2. Output cap enforced before sending (`src/__tests__/helpers/geminiLiveFetch.ts`)
+
+- Generation requests (`:generateContent` and `:streamGenerateContent`) must have a JSON string body whose `generationConfig.maxOutputTokens` is a positive safe integer **≤ 1,000** (`MAX_LIVE_OUTPUT_TOKENS`, the largest tier cap). Anything else is refused as `invalid-output-limit` **before forwarding and without using budget**. `countTokens` needs no cap.
+- The request-count budgets are unchanged and independent. The scenario assertions for the exact 500 and 1,000 caps are kept (they check the value actually sent).
+- **Tests:** 18 refused bodies (none, non-string, invalid JSON, array, null, no or null or array `generationConfig`, missing, null, string, 0, negative, fractional, `1e400`, 2^53, 1,001, 65,536) on both generation endpoints with `forward` never called; caps 1, 16, 500 and 1,000 forwarded. Existing generation tests now send a valid cap (16, the 3.4.3 suite's value).
+- No production model setting or token policy changed.
+
+### 3. Privacy check covers responses
+
+- The suite now keeps every response's headers and body (never printed). "logged and returned nothing sensitive" checks logs **and** responses for: credentials (Google key, Upstash token, HMAC secret in base64 and hex); IPs, user IDs, bearer tokens and **HMAC pseudonyms** (new); every Redis key the suite sent and the key namespace; the Upstash host. Responses are also checked for provider internals (`providerMetadata`, `usageMetadata`, `thoughtSignature`, `modelVersion`, `responseId`, Google API hostnames, `x-goog` headers) and the model ID. Logs are still checked for conversation snippets and instructions; **responses are not checked for fixture words**, since the model may legitimately write anything.
+- All results are booleans with fixed labels. The admitted-stream check and the exact 413-body check were also converted to booleans, so a failure can't print a response body.
+
+### 4. Documentation
+
+- `tokenPolicy.ts`: the header now says the policy is enforced by `/api/chat` since Task 3.4.4.
+- This log: PR #74 status corrected; the English token-density statements in Sessions 20 and 26 now read as empirical measurements of our test passages, not universal upper bounds.
+
+### Results
+
+| Check                                           | Result                                                                                                                                                                                                                   |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Guard tests (`src/__tests__/helpers/`)          | **102/102**                                                                                                                                                                                                              |
+| `yarn test`                                     | **698/698** (628 + 70 new guard tests)                                                                                                                                                                                   |
+| Guard mutation checks                           | **11/11 caught** (prefix origin ×2, path check removed, redirect not forced, `Request` converted, namespace check removed, local path check removed, cap check removed, no upper bound, fractional caps, budget removed) |
+| `yarn tsc --noEmit` / `tsc -p scripts/research` | pass / pass                                                                                                                                                                                                              |
+| Opt-in Gemini route suite, **one run**          | **5/5**; Gemini forwarded exactly 4 counts + 2 streams + 0 generate (the budget)                                                                                                                                         |
+| Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json`                                                                                                                                                               |
+
+Live run (one sample per scenario, local machine; not a benchmark): counts 129 / 6,593 / 6,593 / 12,555, identical to Session 26; preflight = reported input for both admitted requests (129 = 129, 6,593 = 6,593; output 1 token, reasoning 0, finish `stop`). Counting 93–191 ms; 413 rejections 120–133 ms total; anonymous SMALL first text 3,498 ms (first request of the run; Gemini stream headers 2,830 ms), authenticated MEDIUM 889 ms. Upstash: 8 request-path calls (2 EVAL fallbacks on a script-cache miss), 14 setup and cleanup calls; 20 keys recorded, **0 remaining**, **0 isolation violations**.
+
+The default `yarn test:live` and `next build` were not re-run: no production code changed, and the opt-in suites stay skipped without the flag.
+
+### Limitations
+
+- The guards are test infrastructure; they bound this suite's traffic, not production traffic. Aggregate counting and spend protection is still mandatory before public deployment.
+- Authenticated coverage is still simulated (no Supabase test account). Manual browser auth smoke tests are still pending.
+
+---
+
+## 2026-12-15 — Session 26 (Task 3.4.5: frontend token-budget handling and live end-to-end verification)
+
+### Scope
+
+Task 3.4.4 was reviewed, approved and merged into `dev` through **PR #73**. This session verifies the integrated token budgets with **real Gemini counting**, measures the counting step's latency, and reviews the frontend's 413 handling. **No production code changed**: route, admission order, quotas, token budgets, model settings, frontend, Redis and auth are untouched. No new dependency. `/api/chat` stays development only.
+
+### 1. Frontend review: no change needed
+
+- **Behaviour (already in `messages.ts` / `useChatSession.ts`):** any 413 is a "rejected" request. The message is removed from the conversation and restored to the composer, earlier turns stay, nothing is resent, and no Retry is offered. The banner is fixed text: "Your message could not be sent because it or the conversation is too long. Shorten it or clear the chat." The 413 body is never read, so nothing the server or an attacker puts in it is shown.
+- **Decision: no code-specific copy for `input_budget_exceeded`.** The existing message already gives the right action for both causes of a 413 (the 64 KB body limit and the token budget). A token number would mean nothing to a visitor, and "sign in for a longer conversation" is a product decision (like the daily-quota wording, still deferred). No client-side estimation, no duplicated enforcement.
+- **Tests:** a new `ModelChat` component test sends a real-route 413 (`input_budget_exceeded`, from a SIMULATED count of 4,001) after a successful turn. It checks the banner text, the message back in the composer and out of the conversation, earlier turns intact, no Retry, no resend, and no provider call. This adds to the hook-level test from Session 25.
+
+### 2. Live suite: `src/__tests__/live/chatRouteGemini.live.test.ts` (opt-in)
+
+Run with: `RUN_GEMINI_LIVE_TESTS=1 yarn test:live src/__tests__/live/chatRouteGemini.live.test.ts`. Skipped otherwise, so `yarn test` and the default `yarn test:live` still make **no Gemini calls** (the existing route suite still refuses any Gemini URL as an isolation violation).
+
+|               |                                                                                                                                                                                                                                                                                                                                                  |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Real**      | the route handler and its order of checks (on the local `node:http` adapter, not Next.js or Vercel); `countChatTokens` → Gemini `countTokens`; `streamText` → Gemini `streamGenerateContent` with the route's own settings (tier output cap, minimal thinking, `maxRetries: 0`); the IP limiter and quota script on real Upstash                 |
+| **Simulated** | the client IP (`x-real-ip`, VERCEL env stubbed in-process); the **authenticated identity** (a sentinel bearer token → random user ID). No Supabase test account is configured, so **genuine signed-in sessions are not covered**. Anonymous requests run the real `verifyIdentity`, which makes no network call without an Authorization header. |
+| **Pinned**    | Redis namespace `nicode:test`; a random HMAC secret per run                                                                                                                                                                                                                                                                                      |
+
+**Cost bound, enforced before sending:** at most **4 `countTokens` + 2 streaming generations, 0 non-streaming generations** per run. Every outgoing request is classified: Gemini goes through `createGeminiLiveFetch`, Upstash commands must stay in `nicode:test:`, and anything else except the local test server is refused.
+
+**Fixtures (`src/__tests__/helpers/tokenBudgetFixtures.ts`):** deterministic, synthetic printable ASCII from a fixed-seed generator (no personal data), sized from Session 20's measured density (~0.71 tokens/char for random ASCII; our English test passages measured ~0.17–0.21 tokens/char, at which 24,000 characters is about 4,400 tokens — well short of 8,000. That is an empirical measurement of those passages, not an upper bound for all English text). The last user turn asks for a one-word answer. A network-free test (`tokenBudgetFixtures.test.ts`, in `yarn test`) checks that every fixture passes `parseChatRequest`, the 24,000-character limit and the 64 KB body limit, so no Gemini call can be wasted on a 400.
+
+**Scenarios (all passed, 2 runs):**
+
+| Scenario                           | Preflight count | Result                          | Verified                                                                                                                                                                                                              |
+| ---------------------------------- | --------------: | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| anonymous · SMALL                  |             129 | 200, streamed                   | order on the wire: IP limiter → `countTokens` → one quota EVALSHA → Gemini stream; one minute-log entry; `maxOutputTokens: 500` in the request sent to Gemini; completion log `preflightInputTokens` = reported input |
+| anonymous · MEDIUM                 |           6,593 | **413**, `maxInputTokens: 4000` | no quota command, no generation; minute log and day counter both 0                                                                                                                                                    |
+| authenticated (simulated) · MEDIUM |           6,593 | 200, streamed                   | **the same content that was rejected for anonymous is admitted**, with an identical count; `maxOutputTokens: 1000` sent to Gemini; one reservation; preflight = reported                                              |
+| authenticated (simulated) · LARGE  |          12,555 | **413**, `maxInputTokens: 8000` | no quota command, no generation, counters 0                                                                                                                                                                           |
+| privacy                            |               — | pass                            | no IPs, user IDs, tokens, Google key, Upstash token, HMAC secret, fixture content, instructions or key namespace in the captured logs (boolean checks with fixed labels)                                              |
+
+Counts were identical in both runs.
+
+### 3. Preflight vs reported input (measured)
+
+| Scenario               | `countTokens` | Reported input | Difference | Output (incl. reasoning) | Reasoning | Finish |
+| ---------------------- | ------------: | -------------: | ---------: | -----------------------: | --------: | ------ |
+| anonymous · SMALL      |           129 |            129 |          0 |                        1 |         0 | stop   |
+| authenticated · MEDIUM |         6,593 |          6,593 |          0 |                        1 |         0 | stop   |
+
+Same in both runs. Together with Sessions 20, 23 and 24 this is consistent evidence for the current text-only shape, **not a billing guarantee**.
+
+### 4. Latency (ms; one sample per scenario per run, local machine → Gemini and Upstash; not a benchmark)
+
+| Scenario                    | Run                  | `countTokens` (route log) | IP limiter |   Quota | Admission (request start → Gemini stream request) | Gemini stream headers |  First text |       Total |
+| --------------------------- | -------------------- | ------------------------: | ---------: | ------: | ------------------------------------------------: | --------------------: | ----------: | ----------: |
+| anonymous · SMALL           | 1 (first of the run) |                       170 |        318 |      44 |                                               578 |                 4,683 |       5,284 |       5,285 |
+| anonymous · SMALL           | 2                    |                       130 |         80 |      19 |                                               264 |                   604 |         893 |         893 |
+| anonymous · MEDIUM (413)    | 1 / 2                |                  100 / 80 |    21 / 20 |       — |                                                 — |                     — |           — |   128 / 106 |
+| authenticated · MEDIUM      | 1 / 2                |                   83 / 79 |    18 / 18 | 19 / 21 |                                         124 / 125 |           1,052 / 788 | 1,183 / 920 | 1,183 / 920 |
+| authenticated · LARGE (413) | 1 / 2                |                  101 / 85 |    20 / 20 |       — |                                                 — |                     — |           — |   125 / 110 |
+
+- **Counting adds ~80–130 ms** per request once connections are warm (170 ms on the first call of run 1). That is roughly 4× the IP limiter or the quota reservation, and it sits on every admitted request's path before generation starts.
+- **A 413 costs ~105–130 ms end to end**: one limiter call plus one count, no reservation, no generation.
+- **The first request of run 1 was much slower** (limiter 318 ms, Gemini stream headers 4.7 s). It came first in a new process, so it plausibly includes connection setup, but that isn't established. It wasn't repeated in run 2.
+- Time to first text is dominated by Gemini's generation (0.6–1.1 s warm), not by admission (~125–265 ms).
+
+### 5. Network usage (measured at the fetch boundary)
+
+|                                                           |  Run 1 |  Run 2 |
+| --------------------------------------------------------- | -----: | -----: |
+| Gemini `countTokens` forwarded                            |      4 |      4 |
+| Gemini streaming generations forwarded                    |      2 |      2 |
+| Gemini non-streaming generations                          |      0 |      0 |
+| Upstash HTTP on the request path                          |      8 |      6 |
+| — of which EVAL fallbacks (NOSCRIPT)                      |      2 |      0 |
+| Upstash HTTP for the suite's own verification and cleanup |     14 |     14 |
+| Keys recorded / remaining after exact delete              | 20 / 0 | 20 / 0 |
+| Isolation violations                                      |      0 |      0 |
+
+Per request: an admitted request made 1 limiter + 1 quota Upstash call (+1 each on a script-cache miss), 1 `countTokens` and 1 stream. A 413 made 1 limiter call and 1 `countTokens`. Billable Redis commands per request are still the Session 18 estimates, not measured.
+
+### 6. Guard change (`src/__tests__/helpers/geminiLiveFetch.ts`)
+
+- New endpoint kind `stream`: `/v1beta/models/<CHAT_MODEL_ID>:streamGenerateContent` (what `@ai-sdk/google` 4.0.125 calls for `streamText`), with its own budget.
+- **The query must be exactly `?alt=sse` for `stream`, and empty for the other two endpoints**, so `?alt=sse` on `countTokens`, `?alt=json`, an extra `&key=` or a repeated parameter are all refused. Host, method, redirect and budget rules are unchanged.
+- The 3.4.3 suite now states `stream: 0` in its budget. One existing guard-test case changed intentionally: streaming without `?alt=sse` used to be refused as an unknown endpoint and is now refused as a wrong destination. 8 new guard tests; **mutation checks 4/4 caught** (query check removed, prefix-only query match, `?alt=sse` allowed everywhere, stream sharing the generate budget).
+
+### Results
+
+| Check                                           | Result                                                                                                                |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `yarn test`                                     | **628/628** (614 + 1 ModelChat + 8 guard + 5 fixture)                                                                 |
+| Opt-in Gemini route suite                       | **5/5** on 2 runs (4 counts + 2 streams each)                                                                         |
+| `yarn test:live` (default, Gemini disabled)     | **50 passed, 8 skipped** (Auth test-account skip, 2 opt-in 3.4.3 tests, 5 opt-in 3.4.5 tests); 0 isolation violations |
+| `yarn tsc --noEmit` / `tsc -p scripts/research` | pass / pass                                                                                                           |
+| `next build`                                    | pass                                                                                                                  |
+| Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json`                                                            |
+| ESLint                                          | not run (pre-existing breakage)                                                                                       |
+
+### Limitations
+
+- Two runs, one sample per scenario per run, from a local machine: orders of magnitude, not production latency. A Vercel function in Upstash's region would see different numbers.
+- Authenticated coverage is a **simulated** identity; a genuine Supabase session still needs a dedicated test account.
+- The equality of preflight and reported input is evidence for the current text-only shape, not a billing guarantee.
+- **Still mandatory before public deployment:** aggregate protection for counting, which precedes quota reservation, and a global spend limit.
+- Still pending: manual browser auth smoke tests.
 
 ---
 
@@ -116,7 +274,7 @@ Never logged or returned: content, instructions, keys, user IDs, IPs, tokens, pr
 
 ### Limitations
 
-- Real counting latency in the route is not measured yet (the live route suite simulates counting) — Task 3.4.5.
+- Real counting latency in the route is not measured yet (the live route suite simulates counting) — Task 3.4.5. (Measured in Session 26.)
 - **Still mandatory before public deployment:** aggregate protection for counting, which precedes quota reservation (a quota-exhausted client can still cause counts, bounded per IP by the limiter only).
 - Still pending: manual browser auth smoke tests; no dedicated Supabase test account.
 
@@ -555,7 +713,7 @@ Both re-run successfully. Synthetic content only, and the estimated cost is unde
 
 **Character limits:**
 
-- **Today's 24k total characters stop authenticated users from reaching 8,000 tokens with ordinary English.** About 32k characters of English is only 5.5k tokens, and 8k tokens would take about 45k characters.
+- **Today's 24k total characters will usually stop authenticated users from reaching 8,000 tokens with ordinary English.** Measured on our English test passages: about 32k characters was 5.5k tokens, so 8k tokens would take roughly 45k characters. These are empirical densities (~0.17–0.21 tokens/char) for those passages, not an upper bound: other English text, such as text with many numbers, names or rare words, can be denser.
 - ~~**Proposal:** keep character limits as **infrastructure safeguards only**, sized to bound work and payload, not cost: per user message 8,000; per assistant message 16,000; total 48,000; messages 40.~~ (Superseded in Session 21: the existing limits are retained initially.) The 64 KB body limit stays the outer cap, and the token budget becomes the semantic limit.
 - The values are open for review. The client-side `checkCanSend` mirror changes with them.
 
@@ -2039,8 +2197,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Independent review of Session 25 (Task 3.4.4: token-budget enforcement in `/api/chat`).
-2. **After approval only:** Task 3.4.5, live verification of the integrated route with real `countTokens` (opt-in, bounded) and latency measurement of the counting step; optional code-specific frontend copy for `input_budget_exceeded`.
+1. Final review of PR #74 (Task 3.4.5, Session 26) with the Session 27 review follow-ups.
+2. **After approval only:** the next Phase 3 task. Recommended: aggregate protection for counting and generation (a global per-minute/day ceiling on `countTokens` and generation calls, and a cheap quota pre-check before counting), which is mandatory before public deployment.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 
