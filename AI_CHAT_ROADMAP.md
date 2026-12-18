@@ -1,14 +1,16 @@
 # AI Chat Integration — Implementation & Learning Plan
 
+> **Current status lives in [AI_CHAT_PROGRESS.md](AI_CHAT_PROGRESS.md)** (as of Session 37: Phases 1–2 complete; Phase 3 Tasks 3.1–3.5 complete; Task 3.6 next). This file is the plan: phases, tasks and learning objectives. How the implementation works: [docs/ai-chat/ARCHITECTURE.md](docs/ai-chat/ARCHITECTURE.md). Why: [docs/ai-chat/DECISIONS.md](docs/ai-chat/DECISIONS.md). History: [docs/ai-chat/archive/](docs/ai-chat/archive/phase-1.md).
+
 ## 1. Project Overview
 
-I have an existing personal blog built with:
+When this plan was written, I had an existing personal blog built with:
 
 - Next.js 16 (Pages Router)
 - React + TypeScript
 - Tailwind CSS
 - Supabase Authentication
-- An existing chat page with UI only
+- An existing chat page with UI only (now the AI chat; see the status note above)
 
 **Goal:** Transform the existing chat page into a fully functional AI chatbot similar to ChatGPT or Claude.
 
@@ -55,10 +57,11 @@ Next.js Chat UI
    v
 POST /api/chat
    |
+   +-- Apply per-IP rate limit
    +-- Validate request
    +-- Verify Supabase session (if logged in)
-   +-- Apply rate limits
-   +-- Enforce context / token limits
+   +-- Enforce quotas and context / token limits
+   (actual order and details: docs/ai-chat/ARCHITECTURE.md)
    |
    v
 Vercel AI SDK
@@ -189,9 +192,9 @@ The chatbot can be publicly deployed with enforceable usage quotas and monitored
 2. Store conversations and messages for authenticated users.
 3. Restore previous conversations.
 4. Support creating and deleting conversations.
-5. Add a clear-chat option.
+5. Add a clear-chat option. _(Implemented early, in Phase 2.)_
 6. Improve scrolling and streaming UX.
-7. Add Markdown and code-block rendering.
+7. Add Markdown and code-block rendering. _(Implemented early, in Phase 2.)_
 8. Handle reconnects, cancelled requests, and partial responses.
 9. Enforce database row-level security and verify conversation ownership.
 
@@ -340,7 +343,7 @@ At least one reliable, measurable multi-step AI workflow is running in productio
 
 # 5. Suggested Project Structure
 
-Adapt to the existing repository rather than unnecessarily restructuring working code.
+Adapt to the existing repository rather than unnecessarily restructuring working code. (The structure actually built differs — e.g. `src/library/ai`, `src/library/chat`, `src/library/rateLimit`, `src/components/layout/modelChat`; see [ARCHITECTURE.md](docs/ai-chat/ARCHITECTURE.md).)
 
 ```text
 src/
@@ -417,19 +420,10 @@ Follow these rules:
 13. At the end of each task, summarize what I learned, what was completed, and the next task.
 14. Do not proceed to the next major phase without reviewing the current implementation.
 
-## First assignment
+## Current assignment
 
-Review my existing Next.js project and chat UI.
+The first assignment (repository audit and the first small task) was completed in Session 1; see the [Phase 1 archive](docs/ai-chat/archive/phase-1.md).
 
-Identify:
-
-- What can be reused.
-- Which dependencies are needed.
-- Where the chat API should live.
-- How to integrate streaming with my current UI.
-- Any compatibility issues with Next.js 16 Pages Router.
-- Which environment variables must be configured.
-
-Then give me the **first small implementation task**, explain why it matters, and guide me through writing it.
+The current assignment is always the "Next session — exact starting point" in [AI_CHAT_PROGRESS.md](AI_CHAT_PROGRESS.md).
 
 Do not implement all phases at once.

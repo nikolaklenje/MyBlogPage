@@ -11,7 +11,7 @@ This repository is my personal blog and portfolio website.
 - TypeScript
 - Tailwind CSS
 - Supabase Authentication
-- Existing chat page (UI only)
+- AI chat: the `/chat` page and a streaming `/api/chat` route (Vercel AI SDK, Gemini, Upstash Redis). Current status and capabilities: `AI_CHAT_PROGRESS.md`.
 
 Always inspect the actual repository before assuming its structure, dependencies, or implementation details.
 
@@ -48,17 +48,39 @@ Do not introduce LangChain, LangGraph, Python, FastAPI, or a vector database dur
 
 These technologies belong to later phases.
 
-## Roadmap
+## Roadmap and documentation
 
-The implementation roadmap is documented in:
-
-`AI_CHAT_ROADMAP.md`
-
-Read this file before planning or implementing new AI features.
+| Document                       | Contains                                                      |
+| ------------------------------ | ------------------------------------------------------------- |
+| `AI_CHAT_PROGRESS.md`          | Current status, outstanding work, next task (the working doc) |
+| `AI_CHAT_ROADMAP.md`           | Phases, tasks and learning objectives                         |
+| `docs/ai-chat/ARCHITECTURE.md` | How the current implementation works                          |
+| `docs/ai-chat/DECISIONS.md`    | Decision records: why, alternatives, trade-offs               |
+| `docs/ai-chat/archive/`        | Verbatim historical session reports, by phase                 |
 
 Work through the roadmap incrementally.
 
 Do not implement future phases unless explicitly requested.
+
+### Reading strategy
+
+Load only what the task needs; do not read every document at the start of every task.
+
+1. Read `AI_CHAT_PROGRESS.md`.
+2. Read the relevant roadmap sections.
+3. Inspect the relevant implementation.
+4. Consult `ARCHITECTURE.md` when architectural context is needed.
+5. Consult `DECISIONS.md` when revisiting an existing decision.
+6. Read archived sessions only when historical details are relevant.
+
+### Maintaining the documentation
+
+- Keep `AI_CHAT_PROGRESS.md` concise; move completed session reports verbatim to the matching archive file.
+- Update `ARCHITECTURE.md` when the architecture changes.
+- Add or supersede a record in `DECISIONS.md` when a significant decision is made.
+- Preserve historical reports in the appropriate archive; never rewrite them to match today's code.
+- Record detailed test results once (in the session report); don't duplicate them across documents.
+- Always verify the current repository before assuming project state: the code is the source of truth.
 
 ## My Engineering Background
 
@@ -172,10 +194,8 @@ A task is complete only when:
 - The implementation is understandable and maintainable.
 - I understand the important AI engineering concepts involved.
 
-## First Priority
+## Starting a Task
 
-Read `AI_CHAT_ROADMAP.md`, inspect the existing chat UI and Supabase integration, and help me implement Phase 1.
+Start from "Next session — exact starting point" in `AI_CHAT_PROGRESS.md`, after checking the actual Git state and code.
 
-Begin with a repository audit and a small implementation task.
-
-Do not modify files until we have reviewed the proposed approach.
+Propose the approach and have it reviewed before modifying files for a new task or an architectural change.
