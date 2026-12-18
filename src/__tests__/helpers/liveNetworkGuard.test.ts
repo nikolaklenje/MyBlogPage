@@ -1,10 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  checkScriptOperation,
   classifyLiveDestination,
+  createLiveTestScope,
   createUpstashLiveFetch,
   LiveNetworkRefusedError,
   type LiveNetworkRefusal,
 } from '@/__tests__/helpers/liveNetworkGuard';
+import { installFakeUpstash, noScriptResponse } from '@/__tests__/helpers/fakeUpstash';
+import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
+
+// The live suites mock the key namespace the same way; here it selects a scope per check.
+const namespace = vi.hoisted(() => ({ current: 'nicode:test' }));
+vi.mock('@/library/rateLimit/keys', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/library/rateLimit/keys')>();
+  return { ...actual, getKeyNamespace: () => namespace.current };
+});
 
 // Network-free: `forward` is a fake, so nothing here can reach a real host.
 const TOKEN = 'SENTINEL-UPSTASH-TOKEN-7d2e';
@@ -202,5 +213,129 @@ describe('createUpstashLiveFetch', () => {
     for (const url of ['http://sentinel-db.upstash.io', `${REST}?x=1`, `${REST}#x`]) {
       expect(() => setup(url)).toThrow('must be a plain https:// URL');
     }
+  });
+});
+
+describe('createLiveTestScope: separate executions never share global quota keys', () => {
+  /** The application-wide quota keys the route would use under `scope` (production code). */
+  async function globalKeys(scope: string) {
+    namespace.current = scope;
+    vi.resetModules();
+    const { getGlobalCountKeyBase } = await import('@/library/rateLimit/chatAdmission');
+    const { getGlobalGenerationKeyBase, minuteKey, dayKey } =
+      await import('@/library/rateLimit/chatQuota');
+    return [getGlobalCountKeyBase(), getGlobalGenerationKeyBase()].flatMap((base) => [
+      minuteKey(base),
+      dayKey(base, 20_000),
+    ]);
+  }
+
+  const guardFor = (scope: string) => {
+    const forward = vi.fn<typeof fetch>(async () => new Response('{"result":1}'));
+    return {
+      forward,
+      ...createUpstashLiveFetch({
+        restUrl: REST,
+        namespace: scope,
+        allowedCommands: ALLOWED,
+        forward,
+      }),
+    };
+  };
+
+  it('creates distinct scopes inside nicode:test:, none a prefix of another', () => {
+    const scopes = Array.from({ length: 50 }, () => createLiveTestScope('gem'));
+    expect(new Set(scopes).size).toBe(50);
+    for (const scope of scopes) {
+      expect(scope).toMatch(/^nicode:test:gem[0-9a-f]{12}$/);
+      for (const other of scopes) {
+        if (other !== scope) expect(other.startsWith(`${scope}:`)).toBe(false);
+      }
+    }
+    expect(() => createLiveTestScope('Bad-Label')).toThrow();
+  });
+
+  it('gives two executions disjoint global counting and generation keys', async () => {
+    const a = await globalKeys(createLiveTestScope('gem'));
+    const b = await globalKeys(createLiveTestScope('gem'));
+    expect(a.some((key) => key.includes(':quota:chat:global:count:'))).toBe(true);
+    expect(a.some((key) => key.includes(':quota:chat:global:gen:'))).toBe(true);
+    expect(a.filter((key) => b.includes(key))).toEqual([]);
+  });
+
+  it("refuses (never forwards) a script, read or DEL on another execution's global keys", async () => {
+    const scopeA = createLiveTestScope('gem');
+    const scopeB = createLiveTestScope('gem');
+    const [keysA, keysB] = [await globalKeys(scopeA), await globalKeys(scopeB)];
+    const guardA = guardFor(scopeA);
+
+    for (const body of [
+      ['evalsha', 'sha', 4, ...keysB],
+      ['get', keysB[1]],
+      ['del', ...keysB],
+      ['del', keysA[0], keysB[0]], // one foreign key is enough to refuse the whole command
+    ]) {
+      expect(await refusal(() => guardA.send(REST, command(body)))).toBe('key-outside-namespace');
+    }
+    expect(guardA.forward).not.toHaveBeenCalled();
+
+    // Its own keys pass, and only they are recorded for exact cleanup.
+    await guardA.send(REST, command(['del', ...keysA]));
+    expect([...guardA.keys].sort()).toEqual([...keysA].sort());
+    expect([...guardA.keys].some((key) => key.startsWith(`${scopeB}:`))).toBe(false);
+  });
+
+  it('refuses keys in the general test namespace outside the scope', async () => {
+    const guard = guardFor(createLiveTestScope('gem'));
+    expect(
+      await refusal(() =>
+        guard.send(REST, command(['get', 'nicode:test:quota:chat:global:gen:min'])),
+      ),
+    ).toBe('key-outside-namespace');
+  });
+});
+
+describe('checkScriptOperation: one quota stage = one EVALSHA (+ one EVAL after NOSCRIPT)', () => {
+  it.each([
+    ['warm script cache', ['evalsha'], true, 'ok'],
+    ['cold script cache (NOSCRIPT → EVAL)', ['evalsha', 'eval'], true, 'ok'],
+    ['stage not reached', [], false, 'ok'],
+    ['missing operation', [], true, 'missing'],
+    ['a call from a stage that must not run', ['evalsha'], false, 'not-expected'],
+    ['a fallback from a stage that must not run', ['eval'], false, 'not-expected'],
+    ['a duplicate operation', ['evalsha', 'evalsha'], true, 'duplicate-evalsha'],
+    ['a duplicate after a fallback', ['evalsha', 'eval', 'evalsha'], true, 'duplicate-evalsha'],
+    ['two fallbacks', ['evalsha', 'eval', 'eval'], true, 'too-many-eval'],
+    ['EVAL without EVALSHA', ['eval'], true, 'eval-without-evalsha'],
+    ['EVAL before EVALSHA', ['eval', 'evalsha'], true, 'eval-without-evalsha'],
+    ['an unexpected command', ['evalsha', 'get'], true, 'unexpected-command'],
+  ] as const)('%s → %s', (_label, commands, reached, verdict) => {
+    expect(checkScriptOperation(commands, reached)).toBe(verdict);
+  });
+
+  it('accepts the real SDK sequences for a cold then warm cache (fake Upstash, no shared cache)', async () => {
+    namespace.current = 'nicode:test';
+    const fake = installFakeUpstash();
+    let cold = true;
+    fake.admissionScript = (cmd, signal) => {
+      if (cold && cmd[0] === 'evalsha') {
+        cold = false;
+        return noScriptResponse(); // as if Redis had never seen the script
+      }
+      return fake.admissionModel(cmd, signal);
+    };
+    vi.resetModules();
+    const { admitTokenCount } = await import('@/library/rateLimit/chatAdmission');
+    const subject: QuotaSubject = { tier: 'anonymous', ipSubject: '203.0.113.9' };
+
+    expect((await admitTokenCount(subject)).outcome).toBe('admitted');
+    const first = fake.commands.map((c) => String(c[0]));
+    expect(first).toEqual(['evalsha', 'eval']);
+    expect(checkScriptOperation(first, true)).toBe('ok');
+
+    expect((await admitTokenCount(subject)).outcome).toBe('admitted');
+    const second = fake.commands.slice(first.length).map((c) => String(c[0]));
+    expect(second).toEqual(['evalsha']);
+    expect(checkScriptOperation(second, true)).toBe('ok');
   });
 });

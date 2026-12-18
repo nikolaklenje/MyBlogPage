@@ -8,9 +8,54 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
 - **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**, **3.4.4 token-budget enforcement in `/api/chat` (Session 25; reviewed, approved and merged into `dev` through PR #73)**, **3.4.5 frontend token-budget verification and opt-in live Gemini verification (Sessions 26–27; reviewed, approved and merged into `dev` through PR #74)**. Task 3.4 is complete. **3.5.1 aggregate abuse protection research and architecture (Session 28; reviewed and approved with adjustments)**, **3.5.2 global counting policy and atomic pre-count admission (Sessions 29–30; reviewed, approved and merged into `dev` through PR #75)**, **3.5.3 atomic global generation quota reservation (Sessions 31–32; reviewed, approved and merged into `dev` through PR #76)**.
-- **Done (pending review):** Task 3.5.4, global abuse protection integrated into `/api/chat` (Session 33, branch `feature/ai-chat-global-quota-integration`, local and uncommitted). The route now enforces the count admission and the combined generation reservation; the compatibility path is removed.
-- **Next:** review of Task 3.5.4. Then Task 3.5.5 waits for approval. `/api/chat` stays **development only**.
+- **In review:** Task 3.5.4, global abuse protection integrated into `/api/chat` (Session 33), is in **PR #77** (branch `feature/ai-chat-global-quota-integration`). The review approved the production implementation and architecture subject to two live-test reliability findings; both are fixed in Session 34 and await follow-up review.
+- **Next:** follow-up review of PR #77. Then Task 3.5.5 waits for approval. `/api/chat` stays **development only**.
 - **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-18 — Session 34 (PR #77 review follow-ups)
+
+The review approved the production implementation and architecture of Task 3.5.4 subject to two live-test reliability findings. Test and documentation changes only: no production behaviour, policy or dependency change; no Gemini traffic (`RUN_GEMINI_LIVE_TESTS` unset throughout).
+
+### 1. The opt-in Gemini suite gets its own key scope per execution
+
+`chatRouteGemini.live.test.ts` still pinned `getKeyNamespace()` to `nicode:test`. Since Task 3.5.4 the route's global counting and generation counters live under the namespace, so two concurrent executions would have shared them (and either one's exact-key cleanup could have deleted counters the other was using); random identities and HMAC secrets alone no longer isolate runs.
+
+- New test helper `createLiveTestScope(label)` (`liveNetworkGuard.ts`): `nicode:test:<label><12 random hex>`, fixed length, so no scope is a string prefix of another.
+- The suite creates ONE scope per execution (`nicode:test:gem…`), shared by all its scenarios; the mocked `getKeyNamespace` returns it (and throws if read before it is set), and the Upstash guard is created with it, so a key of any other scope — or of the bare `nicode:test:` namespace — is refused before sending. Exact-key cleanup, the Gemini budget (4 counts, 2 streams, 0 non-streaming), destination checks, the ≤ 1,000 output cap and the privacy checks (including detection of any `nicode:test:` string in logs and responses) are unchanged.
+- **Network-free regression tests** (`liveNetworkGuard.test.ts`, run by `yarn test`): 50 scopes are distinct, well-formed and never prefixes of each other; two executions' global counting and generation keys (derived from the production `getGlobalCountKeyBase` / `getGlobalGenerationKeyBase`) are disjoint; a guard for scope A refuses — never forwards — an EVALSHA, a GET and a DEL on scope B's global keys (even one foreign key in a multi-key DEL), records only its own keys for cleanup, and refuses bare-namespace keys.
+- The suite still loads and skips cleanly with Gemini disabled; it was not run against Gemini.
+
+### 2. NOSCRIPT-tolerant stage assertions in the live capacity tests
+
+The two seeded 503 tests in `chatRoute.live.test.ts` required exactly one HTTP request per quota stage, but a cold Redis script cache legitimately produces EVALSHA → NOSCRIPT → EVAL for one logical operation.
+
+- New pure helper `checkScriptOperation(commands, reached)` (`liveNetworkGuard.ts`): a reached stage must be exactly one EVALSHA optionally followed by exactly one EVAL; a stage that must not run must send nothing. Verdicts: `ok`, `missing`, `not-expected`, `unexpected-command`, `eval-without-evalsha`, `duplicate-evalsha`, `too-many-eval`.
+- `expectQuotaStages(sample, { admission, reservation })` in the live suite applies it per stage, rejects any other Redis command in the request path, and asserts the order IP limiter → admission → reservation. The counting-capacity test requires the reservation to send nothing; the generation-capacity test requires both stages.
+- **Deterministic regression tests** (`yarn test`, no shared script cache touched): 12 table cases (warm `[evalsha]`, cold `[evalsha, eval]`, not reached, missing, a call or fallback from a stage that must not run, duplicate EVALSHA, duplicate after a fallback, two fallbacks, EVAL alone, EVAL before EVALSHA, an unexpected command), plus the real SDK's sequences through the fake Upstash: a forced NOSCRIPT gives `[evalsha, eval]` (ok), the next call `[evalsha]` (ok).
+- Mutation check on the live assertions: declaring the generation test's reservation "not reached" fails (`not-expected`); declaring the counting test's reservation "reached" fails (`missing`).
+
+### 3. Documentation
+
+- `chatContract.ts`: the per-visitor Retry-After comment now says _blocking entry_ (the oldest unless the log holds more entries than the limit), not "the oldest admitted request"; the capacity comment states one schema and message for every stage and window, byte-identical bodies when `retryAfterSeconds` match, with only the retry timing differing by window. The route's handler comment says the same.
+- Session 33's claim that the 503 body is "identical whichever stage or window ran out" is corrected accordingly.
+
+### Results
+
+| Check                                           | Result                                                                       |
+| ----------------------------------------------- | ---------------------------------------------------------------------------- |
+| `liveNetworkGuard.test.ts`                      | 67/67 (17 new)                                                               |
+| `chatRoute.live` + Gemini suite (disabled)      | 18 passed, Gemini suite skipped (loads with its scope)                       |
+| `yarn test`                                     | **820/820** (29 files)                                                       |
+| `yarn test:live` (Gemini disabled)              | **118 passed, 8 skipped**; every cleanup 0 remaining, 0 isolation violations |
+| `yarn tsc --noEmit` / `tsc -p scripts/research` | pass / pass                                                                  |
+| Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json`                   |
+
+### Remaining limitations
+
+- The Gemini suite's scope change is verified by the network-free tests and by loading the suite, not by a live Gemini run (deferred to Task 3.5.5, within its existing budget).
+- `expectAdmitted` in the live route suite still counts EVALSHA per stage without the full duplicate/unexpected-command check; it already tolerates a fallback EVAL, so it is not flaky, and was left unchanged to keep this follow-up focused.
 
 ---
 
@@ -38,7 +83,7 @@ dev guard (404) → method (405) → close listener → **IP limiter** (429) →
 | `unavailable`, anything else | 503 `Service unavailable` (no Retry-After)                                                                                   |
 
 - `chatContract.ts`: `CAPACITY_EXHAUSTED_CODE`, `CAPACITY_EXHAUSTED_MESSAGE`, `CapacityExhaustedResponse` (added to `ChatErrorResponse`). `CHAT_ERROR_CODES` (the browser's 429 allowlist) is unchanged: `rate_limited`, `daily_quota_exceeded` only.
-- The 503 body is identical whichever stage or window ran out (asserted byte for byte): no counter, limit, key, stage or provider detail.
+- Every capacity rejection has the same schema and message whichever stage or window ran out, with no counter, limit, key, stage or provider detail; two bodies are byte-identical when their `retryAfterSeconds` match (asserted). Only the retry timing differs by window (wording corrected in Session 34).
 - Browser: no code change. Any 503 already returns the message to the composer with the generic "temporarily unavailable" text and ignores the body; a real-route UI test now covers `capacity_exhausted`. Dedicated copy is optional work for 3.5.5.
 
 ### 3. Cancellation and consumption (no refunds)
@@ -2599,7 +2644,7 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Review of Session 33 (Task 3.5.4: global abuse protection integrated into `/api/chat`).
+1. Follow-up review of PR #77 (Task 3.5.4, Session 33) with the Session 34 review fixes.
 2. **After approval only:** Task 3.5.5 — optional dedicated frontend copy for `capacity_exhausted` (today the generic 503 text) and the opt-in live Gemini route verification of the two-stage lifecycle (its fixture is already updated). Then Task 3.6: spend control and the emergency disable switch.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.

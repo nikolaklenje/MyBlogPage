@@ -33,6 +33,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { startApiServer } from '@/__tests__/helpers/apiServer';
 import type { TestApiServer } from '@/__tests__/helpers/apiServer';
 import { makeToken } from '@/__tests__/helpers/fakeSupabaseAuth';
+import { checkScriptOperation } from '@/__tests__/helpers/liveNetworkGuard';
 import handler from '@/pages/api/chat';
 import { getChatModel } from '@/library/ai/model';
 import { dayKey, getChatQuotaKeyBase, minuteKey, utcDay } from '@/library/rateLimit/chatQuota';
@@ -529,6 +530,31 @@ function expectAdmitted(sample: Sample) {
   expect(lastEnd(quota)).toBeLessThanOrEqual(sample.providerStartedAt ?? 0);
 }
 
+/**
+ * The quota stages a sequential request reached, as seen on the wire. Each reached stage is
+ * exactly one EVALSHA plus at most one EVAL fallback (NOSCRIPT on a cold script cache);
+ * a stage that must not run sent nothing; nothing but the IP limiter and the two quota
+ * scripts was sent; and the stages ran in order (limiter → admission → reservation).
+ */
+function expectQuotaStages(sample: Sample, reached: { admission: boolean; reservation: boolean }) {
+  const inOrder = (kind: Kind) => [...upstashCalls(sample, kind)].sort((a, b) => a.start - b.start);
+  const stages = { admission: inOrder('admission'), reservation: inOrder('quota') };
+  for (const [stage, calls] of Object.entries(stages) as [keyof typeof stages, NetCall[]][]) {
+    const verdict = checkScriptOperation(
+      calls.map((c) => c.command),
+      reached[stage],
+    );
+    expect(verdict, `${stage} stage commands`).toBe('ok');
+  }
+  expect(upstashCalls(sample, 'other'), 'no unexpected Redis commands').toHaveLength(0);
+  const limiter = inOrder('ip-limiter');
+  const sequence = [limiter, stages.admission, stages.reservation].filter((c) => c.length > 0);
+  for (let i = 1; i < sequence.length; i++) {
+    const previousEnd = Math.max(...sequence[i - 1].map((c) => c.end));
+    expect(previousEnd, 'quota stages run in order').toBeLessThanOrEqual(sequence[i][0].start);
+  }
+}
+
 function expectRejectedBeforeProvider(sample: Sample) {
   expect(sample.providerStartedAt).toBeUndefined();
 }
@@ -756,11 +782,11 @@ describe('/api/chat live: limits', () => {
 
 describe('/api/chat live: application-wide capacity (seeded counters)', () => {
   it.each([
-    ['counting', 'count', 200, 0],
-    ['generation', 'gen', 100, 1],
+    ['counting', 'count', 200, false],
+    ['generation', 'gen', 100, true],
   ] as const)(
     'exhausted %s capacity → 503 capacity_exhausted with an exact Retry-After',
-    async (_label, segment, limit, countsUsed) => {
+    async (_label, segment, limit, reachesReservation) => {
       // Seed today and tomorrow (plain TTL, so a real midnight still finds them exhausted).
       const seededAt = await redisNowMs();
       const base = `${getKeyNamespace()}:quota:chat:global`;
@@ -786,8 +812,8 @@ describe('/api/chat live: application-wide capacity (seeded counters)', () => {
       expect(sample.retryAfter).toBe(String(body.retryAfterSeconds));
       expect(inRanges(body.retryAfterSeconds, dailyRetryRanges(before, after))).toBe(true);
       expectRejectedBeforeProvider(sample);
-      expect(upstashCalls(sample, 'admission')).toHaveLength(1);
-      expect(upstashCalls(sample, 'quota')).toHaveLength(countsUsed); // reached the reservation?
+      // One logical operation per reached stage (EVALSHA, plus EVAL only after NOSCRIPT).
+      expectQuotaStages(sample, { admission: true, reservation: reachesReservation });
       const [visitorDay, countingDay] = await setup(() =>
         Promise.all([
           getRedisClient().get<number>(dayKey(keyBase(anonSubject(ip)), utcDay(after))),

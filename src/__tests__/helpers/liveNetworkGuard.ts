@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { GEMINI_ORIGIN } from '@/__tests__/helpers/geminiLiveFetch';
 
 /**
@@ -154,4 +155,46 @@ export function createUpstashLiveFetch(options: {
   }
 
   return { send, keys: keys as ReadonlySet<string> };
+}
+
+/**
+ * A fresh Redis key scope for one live-suite execution: `nicode:test:<label><12 hex>`. The
+ * application-wide quota counters live under the namespace, so two executions (or two tests)
+ * that share one would share — and could delete — each other's global counters. Pass the scope
+ * to both the mocked `getKeyNamespace` and `createUpstashLiveFetch`, so the guard refuses (never
+ * forwards) any key of another scope, and exact cleanup only ever sees this scope's keys. The
+ * fixed-length suffix keeps one scope from being a string prefix of another.
+ */
+export function createLiveTestScope(label: string, parent = 'nicode:test'): string {
+  if (!/^[a-z]{1,8}$/.test(label)) throw new Error('scope label: 1–8 lowercase letters');
+  return `${parent}:${label}${randomBytes(6).toString('hex')}`;
+}
+
+export type ScriptOperationVerdict =
+  | 'ok'
+  | 'missing'
+  | 'not-expected'
+  | 'unexpected-command'
+  | 'eval-without-evalsha'
+  | 'duplicate-evalsha'
+  | 'too-many-eval';
+
+/**
+ * Checks the Upstash commands one logical script operation (a quota stage) sent: exactly one
+ * EVALSHA, optionally followed by exactly one EVAL — the SDK's fallback after NOSCRIPT, which a
+ * cold script cache legitimately causes. `reached: false` means the stage must send nothing.
+ * Pure (command names in send order), so warm, cold and duplicate cases are testable without
+ * touching the shared Redis script cache.
+ */
+export function checkScriptOperation(
+  commands: readonly string[],
+  reached: boolean,
+): ScriptOperationVerdict {
+  if (!reached) return commands.length === 0 ? 'ok' : 'not-expected';
+  if (commands.length === 0) return 'missing';
+  if (commands.some((name) => name !== 'evalsha' && name !== 'eval')) return 'unexpected-command';
+  if (commands[0] !== 'evalsha') return 'eval-without-evalsha';
+  if (commands.filter((name) => name === 'evalsha').length > 1) return 'duplicate-evalsha';
+  if (commands.length > 2) return 'too-many-eval';
+  return 'ok';
 }

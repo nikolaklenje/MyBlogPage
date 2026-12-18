@@ -279,7 +279,7 @@ type QuotaStage = 'count admission' | 'generation reservation';
  * Redis call (the attempt, if one was taken, stays used: no refunds).
  *
  * - visitor-limited → 429 `rate_limited` (minute) / `daily_quota_exceeded` (daily)
- * - capacity-limited → 503 `capacity_exhausted` (never says which stage or which window)
+ * - capacity-limited → 503 `capacity_exhausted` (one schema and message for every stage and window)
  * - unavailable → 500 (configuration) / 503 (anything else), generic bodies
  *
  * Logs one entry per stage under a single label, allowlisted fields only: never the IP, the
