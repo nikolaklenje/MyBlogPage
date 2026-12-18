@@ -70,7 +70,7 @@ flowchart TD
 | 12  | Stream to browser      | `toUIMessageStream` (no reasoning, no sources) piped as SSE; provider metadata stripped from every chunk; a timeout becomes a generic `error` chunk.                                                                      |
 | 13  | Completion log         | Exactly one per generation: `completed`, `failed`, `timed-out` or `aborted`, with token usage (see G).                                                                                                                    |
 
-**Disconnects.** The route checks the signal before count admission, after each quota stage and after counting; it never sends a response to a client that has gone. A disconnect during counting aborts the `countTokens` call; during generation it aborts the provider request, so generation (and billing) stops. Nothing already reserved is refunded (see E).
+**Disconnects.** The route checks the signal before count admission, after each quota stage and after counting; it never sends a response to a client that has gone. A disconnect during counting aborts the `countTokens` call; during generation it aborts the provider request, which stops further generation. Whether, and for which tokens, the provider bills a cancelled request depends on when it was cancelled (see G, _Cost and billing_). Nothing already reserved is refunded (see E).
 
 ## C. Authentication and identity
 
@@ -131,16 +131,19 @@ The global values are conservative application defaults, **not** verified provid
 
 Server responses ([`chatContract.ts`](../../src/library/ai/chatContract.ts)) and what the browser shows ([`messages.ts`](../../src/library/chat/messages.ts)):
 
-| Status | Body                                                                                           | When                                          | Browser                                                                      |
-| ------ | ---------------------------------------------------------------------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------- |
-| 400    | `{ error }`                                                                                    | validation                                    | "too long" message; text back in the composer                                |
-| 401    | `{ error }` + `WWW-Authenticate`                                                               | invalid token                                 | asks to sign in again; text back                                             |
-| 413    | `{ error, code: 'input_budget_exceeded', maxInputTokens }`                                     | over input budget (or body > 64 KB)           | "too long — shorten or clear"; text back                                     |
-| 429    | `{ error, code: 'rate_limited' \| 'daily_quota_exceeded', retryAfterSeconds }` + `Retry-After` | IP limiter or visitor quota                   | wait time from the allowlisted body; text back                               |
-| 503    | `{ error, code: 'capacity_exhausted', retryAfterSeconds }` + `Retry-After`                     | global capacity (either stage, either window) | generic "temporarily unavailable"; text back (no countdown)                  |
-| 503    | `{ error: 'Service unavailable' }`                                                             | Redis, Auth or counting unavailable           | same generic message                                                         |
-| 500    | `{ error }`                                                                                    | configuration or defect                       | generic error                                                                |
-| 200    | SSE UI message stream; failures become a fixed `error` chunk                                   | generation                                    | streamed reply; on error/timeout the partial reply is kept and Retry offered |
+| Status | Body                                                                                           | When                                           | Browser                                                                      |
+| ------ | ---------------------------------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------- |
+| 400    | `{ error }`                                                                                    | validation                                     | "too long" message; text back in the composer                                |
+| 401    | `{ error }` + `WWW-Authenticate`                                                               | invalid token                                  | asks to sign in again; text back                                             |
+| 413    | Next.js body-parser error (not our JSON schema)                                                | body > 64 KB, rejected before our handler runs | "too long — shorten or clear"; text back                                     |
+| 413    | `{ error: 'Conversation too long', code: 'input_budget_exceeded', maxInputTokens }`            | over the tier's input-token budget             | same generic 413 recovery (the body is not read)                             |
+| 429    | `{ error, code: 'rate_limited' \| 'daily_quota_exceeded', retryAfterSeconds }` + `Retry-After` | IP limiter or visitor quota                    | wait time from the allowlisted body; text back                               |
+| 503    | `{ error, code: 'capacity_exhausted', retryAfterSeconds }` + `Retry-After`                     | global capacity at either stage                | generic "temporarily unavailable"; text back (no countdown)                  |
+| 503    | `{ error: 'Service unavailable' }`                                                             | Redis, Auth or counting unavailable            | same generic message                                                         |
+| 500    | `{ error }`                                                                                    | configuration or defect                        | generic error                                                                |
+| 200    | SSE UI message stream; failures become a fixed `error` chunk                                   | generation                                     | streamed reply; on error/timeout the partial reply is kept and Retry offered |
+
+Capacity responses share one schema and one fixed message; `retryAfterSeconds` (and `Retry-After`) can differ between requests and windows, and the body does not say which stage or limit was exhausted.
 
 For every rejected request (400/401/413/429/503) the message returns to the composer once, merged with anything typed meanwhile; earlier turns are kept; nothing is resent automatically and no Retry is offered. The browser never shows server or provider text: only fixed messages, plus a validated `retryAfterSeconds` for the two 429 codes. Retry-After is an estimate for the IP limiter and exact on the Redis clock for quotas. The UI also supports Stop, Retry (regenerate) after a stopped or failed reply, and Clear.
 
@@ -149,7 +152,28 @@ For every rejected request (400/401/413/429/503) the message returns to the comp
 - **Logs** are structured `console` calls with allowlisted fields only: fixed labels (`[chat] rate limited`, `[chat] auth rejected`, `[chat] count admission`, `[chat] token count`, `[chat] input budget exceeded`, `[chat] generation reservation`, `[chat] completion`, …), outcomes, tiers, enum error kinds, counts and durations.
 - **Never logged or returned:** message content, instructions, IPs, user IDs, tokens, HMAC pseudonyms, Redis keys and raw provider/Redis/Supabase errors. Responses also omit the model ID and provider metadata. `streamText`'s default `onError` (which would log the conversation) is overridden.
 - **Usage:** the completion log records `preflightInputTokens`, `inputTokens`, `outputTokens` (which **already include** reasoning tokens) and `reasoningTokens` (a breakdown, not an addition), finish reason and duration. Reasoning text is never sent to the browser.
-- **Measurement limits:** aborted and timed-out generations report no usage although tokens were billed; the preflight count equalled reported input in every measurement so far, but Google does not document it as the billed amount; there are no correlation IDs and no cost aggregation yet (Task 3.6).
+- **Measurement limits:** aborted and timed-out generations end without final usage metadata, so the app does not know what they consumed; the preflight count equalled reported input in every measurement so far, but Google does not document it as the billed amount; there are no correlation IDs and no cost aggregation yet (Task 3.6).
+
+### Cost and billing
+
+Four different things, not to be conflated:
+
+| Concept                        | What it is                                                                                 | Where it lives                          |
+| ------------------------------ | ------------------------------------------------------------------------------------------ | --------------------------------------- |
+| Application quota reservations | Counting and generation **attempts** admitted by our Redis scripts; never refunded         | Redis (section E)                       |
+| Estimated / reserved cost      | Money attributed to a request by our own rules — **not implemented** (Task 3.6, undecided) | —                                       |
+| Provider-reported usage        | Token counts Gemini reports (`usageMetadata` → AI SDK usage), when it reports them         | Completion log                          |
+| Actual provider billing        | What Google charges, per its billing rules                                                 | Google billing (not visible to the app) |
+
+Gemini's [billing documentation](https://ai.google.dev/gemini-api/docs/billing) (verified 2026-12-18; it redirects to `aistudio.google.com/docs/billing`) says charges depend on how a request ends:
+
+- HTTP 4xx/5xx errors are not billed, but still count against the provider quota.
+- A blocked prompt is not billed. A response ending with `finishReason: SAFETY` bills input but not output (except tokens from earlier streamed chunks); other non-standard finish reasons bill nothing on a unary response or first chunk, and input plus earlier streamed output after that.
+- A cancelled stream is not billed if cancelled before the first chunk; after one or more chunks, input and output up to the last delivered chunk (including thinking tokens) **may** be billed.
+- `usageMetadata` can report prompt tokens that were not billed, with no field saying so: **provider-reported usage is not always billed usage**.
+- `GetTokens` requests are not billed and do not count against inference quota; the page does not state this for `countTokens` explicitly.
+
+So a missing final usage report (our aborted and timed-out generations) does not establish whether a request was billed or how much it cost, and an app-side timeout or disconnect is a cancellation whose billing depends on its timing.
 
 ## H. Testing strategy
 
@@ -160,15 +184,28 @@ For every rejected request (400/401/413/429/503) the message returns to the comp
 | Live Redis / Auth (`src/__tests__/live`)  | `yarn test:live`                                                   | Real Upstash and Supabase; Gemini suites skipped                                                                                                                                       |
 | Live Gemini                               | `RUN_GEMINI_LIVE_TESTS=1 yarn test:live <file>` (billable, opt-in) | Real Gemini `countTokens` and streaming, with a fixed call budget                                                                                                                      |
 
-Live suites run behind network guards ([`liveNetworkGuard.ts`](../../src/__tests__/helpers/liveNetworkGuard.ts), [`geminiLiveFetch.ts`](../../src/__tests__/helpers/geminiLiveFetch.ts)): exact origins and paths, POST only, allowlisted Redis commands, every key inside a random per-run `nicode:test:…` scope, no redirects, Gemini call budgets and output caps enforced **before** sending, and exact-key cleanup (never patterns or FLUSH). Authenticated route scenarios use a **simulated** identity; the genuine-session test needs a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`) and is skipped without one.
+Network protections differ per live suite; there is no single standard yet. The shared guards are [`liveNetworkGuard.ts`](../../src/__tests__/helpers/liveNetworkGuard.ts) (`classifyLiveDestination`: exact parsed origins; `createUpstashLiveFetch`: exact Upstash origin and command path, POST only, allowlisted commands, keys under a given prefix, `redirect: 'error'`) and [`geminiLiveFetch.ts`](../../src/__tests__/helpers/geminiLiveFetch.ts) (exact Gemini endpoints of the pinned model, POST only, call budget and output cap checked **before** sending, no redirects).
+
+| Suite                                          | Protection actually in place                                                                                                                                                                                                                                                                                                                    |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chatRouteGemini.live` (opt-in, billable)      | All shared guards: every request classified by exact origin (Gemini, Upstash, local server; anything else refused); Upstash keys restricted to **one random scope per run**; local requests with `redirect: 'error'`; exact-key cleanup.                                                                                                        |
+| `tokenCount.live` (opt-in, billable)           | Gemini guard (endpoints, budget, no redirects). No Redis.                                                                                                                                                                                                                                                                                       |
+| `chatAdmission.live`, `reserveGeneration.live` | Upstash guard with the `nicode:test:` prefix; each test also uses its own random scope (mocked namespace); exact-key cleanup.                                                                                                                                                                                                                   |
+| `chatRoute.live`                               | Custom instrumentation: refuses the Gemini host by substring; Upstash matched by URL **string prefix**, with a command allowlist and keys under `nicode:test:` (a random scope per test via the mocked namespace); no method or redirect checks; Supabase requests passed through and timed; other destinations not refused. Exact-key cleanup. |
+| `chatQuota.live`                               | Records keys for exact cleanup; random scope per test; no destination or command restrictions.                                                                                                                                                                                                                                                  |
+| `rateLimit.live`                               | Counts Upstash requests; random subjects under `nicode:test:`; keys left to expire (no guard).                                                                                                                                                                                                                                                  |
+| `redis.live`                                   | `PING` only; no guard.                                                                                                                                                                                                                                                                                                                          |
+| `auth.live`                                    | Real Supabase Auth via `supabase-js`, no guard; never creates users.                                                                                                                                                                                                                                                                            |
+
+Supabase requests are never guarded by the shared helpers. Authenticated route scenarios use a **simulated** identity; the genuine-session test needs a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`) and is skipped without one.
 
 ## I. Current limitations
 
 Implemented: everything above. **Not implemented** (tracked in [AI_CHAT_PROGRESS.md](../../AI_CHAT_PROGRESS.md)):
 
 - Monetary spend limit and emergency disable switch (Task 3.6); `/api/chat` therefore stays development-only.
-- Usage estimates for aborted/timed-out generations; correlation IDs.
+- Any cost estimate or attribution, including for aborted/timed-out generations that report no usage; correlation IDs.
 - Deployment configuration (Vercel env vars, `maxDuration`), provider quota and Upstash allowance checks, paid Gemini tier.
-- Bot protection beyond the limits; anonymous-only global caps.
+- Additional bot protection beyond the rate limits and quotas (a decision required before launch; no CAPTCHA or other technology approved); anonymous-only global caps.
 - Server-held conversation history: the client sends (and could fabricate) the whole history, bounded by validation and the token budget (Phase 4).
 - Accepted trade-offs: a flood from many IPs can exhaust the shared global limits for everyone (bounded cost over availability); a Redis clock jumping backwards is not detected.

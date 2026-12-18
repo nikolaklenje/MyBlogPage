@@ -68,7 +68,7 @@ Lightweight architecture decision records (ADRs) for the AI chat. Each records a
 
 - **Status:** Accepted.
 - **Decision:** `streamText` → `toUIMessageStream` → SSE consumed by `useChat`; client disconnects abort the provider request; timeouts surface as a generic `error` chunk; Stop, Retry (regenerate) and Clear in the UI.
-- **Rationale:** the roadmap's requirement for real-time replies; aborting on disconnect stops billable generation nobody will read.
+- **Rationale:** the roadmap's requirement for real-time replies; aborting on disconnect stops further generation nobody will read. Whether a cancelled request is billed, and for which tokens, depends on when it is cancelled ([Gemini billing](https://ai.google.dev/gemini-api/docs/billing), verified 2026-12-18).
 - **Consequences:** `resume-stream` is rejected until server-side stream storage exists.
 - **References:** Sessions [3](archive/phase-2.md#2026-11-27--session-3-phase-2-task-21)–[6](archive/phase-2.md#2026-11-27--session-6-task-22-review-follow-ups-edge-cases--hookcomponent-tests).
 
@@ -108,7 +108,7 @@ Lightweight architecture decision records (ADRs) for the AI chat. Each records a
 ## ADR-10 — Provider preflight token counting; reject over budget
 
 - **Status:** Accepted (Session 21 revised Session 20).
-- **Decision:** count **every** valid request with Gemini `countTokens` on the exact request (instructions + messages) before generation; reject over budget with 413 (no trimming or summarizing). Budgets: anonymous 4,000 in / 500 out, authenticated 8,000 in / 1,000 out. Character and body limits stay as infrastructure caps. Counting unavailable → fail closed.
+- **Decision:** count every request that reaches and passes count admission with Gemini `countTokens` on the exact request (instructions + messages) before generation — requests rejected earlier (IP limiter, validation, identity, admission) never reach `countTokens`; reject over budget with 413 (no trimming or summarizing). Budgets: anonymous 4,000 in / 500 out, authenticated 8,000 in / 1,000 out. Character and body limits stay as infrastructure caps. Counting unavailable → fail closed.
 - **Alternatives:** local estimation only (under-counts by up to 82%); a hybrid local bound with counting only near the limit (Session 20 recommendation) — withdrawn because no upper bound on undercounting is established; kept as a possible future optimization.
 - **Consequences:** about 80–150 ms and one provider call per request; the count is a preflight limit, not a documented billing guarantee; the character caps can stop ordinary English conversations before the 8,000-token budget.
 - **References:** [Session 20](archive/phase-3.md#2026-12-14--session-20-task-341-token-counting-research-and-calibration), [Session 21](archive/phase-3.md#2026-12-14--session-21-task-341-pr-70-review-follow-ups), [Session 25](archive/phase-3.md#2026-12-14--session-25-task-344-token-budget-enforcement-in-apichat).
@@ -144,22 +144,22 @@ Lightweight architecture decision records (ADRs) for the AI chat. Each records a
 - **Status:** Accepted. Supersedes the earlier `maxRetries: 1` for generation (Session 3).
 - **Decision:** `streamText` runs with `maxRetries: 0`; `countTokens` has no retries; the Redis client has retries disabled. The visitor retries explicitly.
 - **Rationale:** one reservation → one provider call from us; Redis counters are not idempotent, so a retry after a lost response would double-count.
-- **Consequences:** transient failures reach the visitor. Not a hard billing cap: the provider may bill a failed call — the spend limit (Task 3.6) must count or bound each provider call.
+- **Consequences:** transient failures reach the visitor. Not a billing cap: Google does not bill 4xx/5xx errors but counts them against quota, and may bill a stream cancelled after its first chunk ([Gemini billing](https://ai.google.dev/gemini-api/docs/billing), verified 2026-12-18). How Task 3.6 accounts for provider calls is undecided.
 - **References:** [Session 8](archive/phase-3.md#2026-11-28--session-8-phase-3-task-312-distributed-rate-limiting) (Redis client retries off), [Session 21](archive/phase-3.md#2026-12-14--session-21-task-341-pr-70-review-follow-ups), [Session 25](archive/phase-3.md#2026-12-14--session-25-task-344-token-budget-enforcement-in-apichat).
 
 ## ADR-15 — No refunds for reservations
 
 - **Status:** Accepted.
 - **Decision:** a counting or generation attempt, once reserved, stays used — after cancellation, Stop, provider failure, timeout, a 413 or a later rejection. Retry/regenerate is a new attempt. Non-billable checks (model configuration, conversion, disconnects) run before reserving.
-- **Rationale:** no visible text does not mean no billable usage.
+- **Rationale:** a reservation is an application-level attempt, not a billing record. The app cannot see what Google bills: no visible text, or no final usage report, establishes neither that a request was billed nor that it was free.
 - **Consequences:** a visitor can lose an attempt to a failure; exceptional script failures over-count rather than under-count.
 - **References:** [Session 13](archive/phase-3.md#2026-11-29--session-13-task-331-atomic-tier-quotas--store-only), [Session 15](archive/phase-3.md#2026-12-14--session-15-task-332-quota-integration-into-apichat), [Session 33](archive/phase-3.md#2026-12-17--session-33-task-354-global-abuse-protection-integrated-into-apichat).
 
 ## ADR-16 — Client error contract; generic capacity message
 
 - **Status:** Accepted.
-- **Decision:** 429 bodies carry `code` (`rate_limited` / `daily_quota_exceeded`) and `retryAfterSeconds` mirroring `Retry-After`; the browser trusts only those two codes and a bounded integer. Capacity exhaustion is a 503 with code `capacity_exhausted`, one body for every stage and window, deliberately outside the 429 allowlist; the browser shows the generic "temporarily unavailable" message with no countdown. Rejected messages return to the composer; nothing is resent automatically.
-- **Rationale:** never show server or provider text; do not reveal which global limit ran out.
+- **Decision:** 429 bodies carry `code` (`rate_limited` / `daily_quota_exceeded`) and `retryAfterSeconds` mirroring `Retry-After`; the browser trusts only those two codes and a bounded integer. Capacity exhaustion is a 503 with code `capacity_exhausted`: one schema and one fixed message for both stages, with a `retryAfterSeconds` that can differ between requests and windows and no field naming the exhausted stage; deliberately outside the 429 allowlist; the browser shows the generic "temporarily unavailable" message with no countdown. Rejected messages return to the composer; nothing is resent automatically.
+- **Rationale:** never show server or provider text; do not state which global limit ran out (the retry time alone can hint at minute vs day).
 - **References:** [Session 17](archive/phase-3.md#2026-12-14--session-17-task-333-frontend-quota-handling), [Session 33](archive/phase-3.md#2026-12-17--session-33-task-354-global-abuse-protection-integrated-into-apichat), [Session 35](archive/phase-3.md#2026-12-18--session-35-task-355-final-frontend-and-live-gemini-verification).
 
 ## ADR-17 — Metadata-only logging and stripped provider data

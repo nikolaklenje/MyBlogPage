@@ -44,7 +44,7 @@ Summary only; see [ARCHITECTURE.md](docs/ai-chat/ARCHITECTURE.md) for the full l
 - Anonymous and authenticated visitors (Supabase token verified server-side with `getUser`).
 - Limits, all in Redis and fail closed: per-IP limiter → advisory count admission → Gemini `countTokens` with per-tier input budget (413) → atomic visitor + global generation reservation → tier output cap.
 - Structured, metadata-only logs, including input, output and reasoning token usage.
-- Unit/integration tests without network; opt-in live suites for Redis, Supabase and (billable, budgeted) Gemini behind strict network guards.
+- Unit/integration tests without network; opt-in live suites for Redis, Supabase and (billable, budgeted) Gemini. Network protections differ per suite ([ARCHITECTURE H](docs/ai-chat/ARCHITECTURE.md#h-testing-strategy)).
 
 ## Outstanding work
 
@@ -52,8 +52,9 @@ Summary only; see [ARCHITECTURE.md](docs/ai-chat/ARCHITECTURE.md) for the full l
 
 Spend control and the emergency disable switch (roadmap Phase 3, item 10). Inputs already identified in earlier sessions — not decisions:
 
-- Count or bound **every provider call** and its tokens, including failed calls billed before they error; do not assume one call per reservation (`maxRetries` is already 0).
-- **Aborted and timed-out generations report no usage** although tokens were billed; they need an estimate (e.g. from streamed text and input size), flagged as such.
+- Keep four things distinct: application quota reservations, estimated/reserved cost, provider-reported usage, and actual provider billing ([ARCHITECTURE G](docs/ai-chat/ARCHITECTURE.md#cost-and-billing)).
+- Per [Gemini billing](https://ai.google.dev/gemini-api/docs/billing) (verified 2026-12-18), charges depend on how a request ends: 4xx/5xx errors are not billed but count against quota; a stream cancelled after its first chunk may be billed up to the last delivered chunk; reported usage can include unbilled prompt tokens.
+- **Aborted and timed-out generations end without final usage**; that establishes neither whether nor how much they were billed. How to account for them is open.
 - Price basis recorded in Session 28: $0.30 / 1M input, $2.50 / 1M output including thinking (re-verify).
 - Provider-side backstops to consider: prepaid balance, Google's experimental project spend cap, separate Gemini projects per environment.
 
@@ -65,7 +66,7 @@ Spend control and the emergency disable switch (roadmap Phase 3, item 10). Input
 - [ ] Switch to the paid Gemini tier (free-tier content is used to improve Google's products).
 - [ ] Deployment configuration: Vercel env vars for Production (Sensitive) — Gemini key, Upstash URL/token, `RATE_LIMIT_IP_HMAC_SECRET` per environment; "Enable access to System Environment Variables" on (`VERCEL` / `VERCEL_ENV` gate the trusted IP header); `maxDuration` for `/api/chat`.
 - [ ] Manual browser authentication smoke tests (pending since Task 3.2).
-- [ ] Decide whether basic bot protection is needed (roadmap Phase 3, item 7; nothing beyond the limits is implemented).
+- [ ] Decide on additional bot protection (roadmap Phase 3, item 7). Required before launch; no CAPTCHA or other technology is approved. Rate limiting and quotas remain in place.
 - [ ] Lift the development-only guard — an explicit decision after the items above.
 
 ### Verification gaps
@@ -82,6 +83,7 @@ Spend control and the emergency disable switch (roadmap Phase 3, item 10). Input
 - **Shared capacity:** a flood from many IPs can exhaust the global limits for everyone (accepted: bounded cost over availability); anonymous-only global caps deferred.
 - **Character caps vs token budget:** the 24,000-character total can stop ordinary English conversations (~4.4k tokens) before the authenticated 8,000-token budget; raising it is a later, measured decision.
 - **No correlation IDs** in logs; no cost aggregation yet (Task 3.6).
+- **Live-suite network guards are not standardized:** only the Gemini suites and the two script suites use the shared guards; `chatRoute.live` uses string-prefix matching and lets other destinations through. Standardizing is future work.
 - A Redis clock jumping backwards is not detected (minute Retry-After capped at one window).
 - `resume-stream` is rejected; don't enable `useChat` `resume` before server-side stream storage exists.
 - Phase 5 (tool calling with thinking) must revisit `thoughtSignature`, today stripped from the browser stream.
@@ -109,6 +111,16 @@ Documentation only; no code, test, dependency or configuration change.
 - **Updated:** `CLAUDE.md` (stale "UI only" and "begin Phase 1" text replaced; documentation reading order and maintenance rules) and `AI_CHAT_ROADMAP.md` (first-assignment text replaced with a status pointer; links).
 - **Reconciled open items:** removed as done — per-user limits, server-side Supabase verification, rate limiting, the counting-before-reservation gap, the Redis failure policy, the `checkCanSend` token-budget note (budgets are enforced server-side with a 413 the UI handles), the `/api/ai-smoke` endpoint (deleted). Kept above — everything else, plus bot protection (roadmap item never implemented).
 - **Validation:** every original session is present exactly once and byte-identical in the archives; internal links resolve; documented policy values match the source; Prettier passes.
+
+### 2026-12-18 — Session 38 (PR #79 review follow-ups)
+
+Documentation only; historical session reports untouched.
+
+- **Billing accuracy:** checked [Gemini billing](https://ai.google.dev/gemini-api/docs/billing) on 2026-12-18. Removed the claims that aborted/timed-out generations "were billed" and that aborting "stops billing"; added _Cost and billing_ to [ARCHITECTURE G](docs/ai-chat/ARCHITECTURE.md#cost-and-billing), which separates quota reservations, estimated cost, reported usage and actual billing; ADR-05, ADR-14 and ADR-15 and the Task 3.6 inputs updated. Task 3.6 stays undecided.
+- **413 contract:** the Next.js body-parser 413 (above 64 KB, before our handler, not our schema) and our `input_budget_exceeded` 413 are listed separately; the browser treats both the same.
+- **Live-test isolation:** ARCHITECTURE H now lists each live suite's actual protections instead of implying one standard; standardizing the guards is recorded as tech debt.
+- **Accuracy:** ADR-10 (only requests that pass count admission are counted) and ADR-16 (one schema and message; `retryAfterSeconds` varies; no stage field); the same wording fixed in ARCHITECTURE F. Bot protection stays a pre-launch decision, with nothing approved.
+- **Validation:** 36/36 sessions byte-identical; links and anchors resolve; statements checked against the source; Prettier passes; only Markdown files changed.
 
 ---
 
