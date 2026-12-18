@@ -81,8 +81,7 @@ export type ChatGlobalLimits = {
  * - `counting`: `countTokens` calls. Reserved before counting (`chatAdmission.ts`, Task 3.5.2),
  *   together with a read-only check of the visitor's own quota.
  * - `generation`: generation attempts. Reserved atomically with the visitor quota by
- *   `reserveGeneration()` (`chatQuota.ts`, Task 3.5.3); `/api/chat` does not enforce it until
- *   Task 3.5.4 switches the route off the `reserveChatQuota()` compatibility path.
+ *   `reserveGeneration()` (`chatQuota.ts`), after the token count and input budget.
  *
  * Same semantics as the visitor quotas: an exact rolling window of `CHAT_QUOTA_POLICY
  * .minuteWindowMs` (60 s) on the Redis clock, a UTC-day count reset at 00:00 UTC, and no refunds.

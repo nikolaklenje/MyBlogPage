@@ -1,15 +1,22 @@
 /**
  * Streaming chat endpoint.
  *
- * DEVELOPMENT ONLY until the remaining Phase 3 cost controls (aggregate protection for token
- * counting, a global spend cap) and deployment work are done.
+ * DEVELOPMENT ONLY until the remaining Phase 3 cost controls (a global spend cap and an
+ * emergency switch, Task 3.6) and deployment work are done.
  *
  * Flow: rate limit (per IP, fail closed) → validate → verify identity (Bearer, optional) →
- * tier → token policy → resolve model and convert messages (non-billable) → count input
- * tokens with Gemini `countTokens` (fail closed) → enforce the tier's input budget (413) →
- * reserve the visitor's quota (per tier, atomic, fail closed) → streamText with the tier's
- * output cap (server-controlled settings, no SDK retries) → UI message stream piped to the
- * Node response as SSE (the format `useChat` consumes).
+ * tier → token policy → resolve model and convert messages (non-billable) → count admission
+ * (read-only visitor pre-check + one global counting attempt; atomic, fail closed) → count
+ * input tokens with Gemini `countTokens` (fail closed) → enforce the tier's input budget
+ * (413) → generation reservation (visitor + global generation limits; atomic, fail closed) →
+ * streamText with the tier's output cap (server-controlled settings, no SDK retries) → UI
+ * message stream piped to the Node response as SSE (the format `useChat` consumes).
+ *
+ * Quota rejections at both stages: the visitor's own limit → 429 (`rate_limited` /
+ * `daily_quota_exceeded`); application-wide capacity → 503 `capacity_exhausted`. Neither
+ * stage refunds: a counting attempt stays used after a count failure, a 413, a later
+ * rejection or a disconnect; a generation attempt stays used after a provider failure or a
+ * disconnect.
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
 import {
@@ -31,6 +38,8 @@ import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
 import { parseChatRequest } from '@/library/ai/validation';
 import { classifyAiError, logAiError } from '@/library/ai/errors';
 import {
+  CAPACITY_EXHAUSTED_CODE,
+  CAPACITY_EXHAUSTED_MESSAGE,
   CHAT_STREAM_ERROR_MESSAGE,
   CHAT_TIMEOUT_MESSAGE,
   INPUT_BUDGET_EXCEEDED_CODE,
@@ -43,8 +52,14 @@ import type { TokenCountUnavailableKind } from '@/library/ai/tokenCount';
 import { resolveRateLimitSubject } from '@/library/rateLimit/clientIp';
 import { checkChatRateLimit } from '@/library/rateLimit/chatRateLimit';
 import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
-import { reserveChatQuota } from '@/library/rateLimit/chatQuota';
-import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
+import { reserveGeneration } from '@/library/rateLimit/chatQuota';
+import type {
+  GenerationReservation,
+  QuotaSubject,
+  QuotaUnavailableKind,
+} from '@/library/rateLimit/chatQuota';
+import { admitTokenCount } from '@/library/rateLimit/chatAdmission';
+import type { CountAdmissionDecision } from '@/library/rateLimit/chatAdmission';
 import type { ChatQuotaTier } from '@/library/rateLimit/policy';
 import { verifyIdentity } from '@/library/auth/verifyIdentity';
 import type { IdentityResult } from '@/library/auth/verifyIdentity';
@@ -107,8 +122,16 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
   const tier: ChatQuotaTier = identity.outcome;
   const tokenLimits: ChatTokenLimits = CHAT_TOKEN_POLICY.tiers[tier];
 
-  // Everything that can fail without cost happens before the quota is reserved, so a
-  // configuration, conversion, counting or budget failure never uses up a visitor's attempt.
+  // Built once, from the same `identity.outcome` as `tier`, and used by both quota stages.
+  // `ipSubject` is defined here: `enforceRateLimit` fails closed without one (and '' would
+  // fail closed again in the quota store as `invalid-subject`).
+  const quotaSubject: QuotaSubject =
+    identity.outcome === 'authenticated'
+      ? { tier: 'authenticated', userId: identity.userId }
+      : { tier: 'anonymous', ipSubject: ipSubject ?? '' };
+
+  // Everything that can fail without cost happens before any quota is used, so a
+  // configuration or conversion failure consumes neither a counting nor a generation attempt.
   let model: LanguageModel;
   let messages: ModelMessage[];
   try {
@@ -118,11 +141,18 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     logAiError('chat', error);
     return sendErrorResponse(res, error);
   }
-  if (clientLeft(abortController.signal, 'before generation')) return;
+  if (clientLeft(abortController.signal, 'before count admission')) return;
+
+  // One global counting attempt, and an ADVISORY read-only check of the visitor's own quota
+  // (a visitor already limited costs no `countTokens` call). The final decision is the
+  // generation reservation below: concurrent requests can all pass this pre-check.
+  const admission = await admitTokenCount(quotaSubject);
+  if (!handleQuotaStage('count admission', admission, abortController.signal, res)) return;
 
   // Exactly one provider-calculated preflight count of the request generation will send
-  // (instructions + every converted message), before any quota is reserved. The route's
-  // signal cancels it on disconnect. Over budget → 413; counting unavailable → fail closed.
+  // (instructions + every converted message). The route's signal cancels it on disconnect.
+  // Over budget → 413; counting unavailable → fail closed. Either way the counting attempt
+  // stays used and no generation attempt is reserved.
   const preflight = await enforceInputBudget(
     messages,
     tier,
@@ -132,18 +162,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
   );
   if (preflight === undefined) return;
 
-  // Keyed on the same `identity.outcome` as `tier` (the token policy), so both always agree.
-  // `ipSubject` is defined here: `enforceRateLimit` fails closed without one (and '' would
-  // fail closed again in the quota store as `invalid-subject`).
-  const quotaSubject: QuotaSubject =
-    identity.outcome === 'authenticated'
-      ? { tier: 'authenticated', userId: identity.userId }
-      : { tier: 'anonymous', ipSubject: ipSubject ?? '' };
-  if (!(await enforceQuota(quotaSubject, res))) return;
-
-  // A disconnect during the reservation: the attempt stays consumed (no refunds), but no
-  // generation starts for a client that is gone.
-  if (clientLeft(abortController.signal, 'after quota reservation')) return;
+  // The only decision that admits a generation: the visitor's limits and the global
+  // generation limits, checked and reserved together. Only `reserved` reaches streamText.
+  const reservation = await reserveGeneration(quotaSubject);
+  if (!handleQuotaStage('generation reservation', reservation, abortController.signal, res)) {
+    return;
+  }
 
   // The streamText callbacks record what happened; the UI stream's onEnd (which fires exactly
   // once per request) writes the single completion log from this state.
@@ -246,55 +270,103 @@ async function enforceRateLimit(
   return false;
 }
 
+type QuotaStage = 'count admission' | 'generation reservation';
+
 /**
- * Reserves one generation attempt against the visitor's tier limits. Returns true if the
- * request may proceed; otherwise the response has been sent. Exactly one reservation per
- * admitted request; it is never refunded (see `CHAT_QUOTA_POLICY`).
+ * One handler for both quota stages, so they map identically. Returns true only for the
+ * stage's success outcome (`admitted` / `reserved`) with the client still connected;
+ * otherwise the response has been sent — or deliberately not, if the client left during the
+ * Redis call (the attempt, if one was taken, stays used: no refunds).
+ *
+ * - visitor-limited → 429 `rate_limited` (minute) / `daily_quota_exceeded` (daily)
+ * - capacity-limited → 503 `capacity_exhausted` (never says which stage or which window)
+ * - unavailable → 500 (configuration) / 503 (anything else), generic bodies
+ *
+ * Logs one entry per stage under a single label, allowlisted fields only: never the IP, the
+ * user ID, their HMAC, Redis keys or error messages. `outcome` tells visitor limits, shared
+ * capacity and infrastructure failures apart.
  */
-async function enforceQuota(
-  subject: QuotaSubject,
+function handleQuotaStage(
+  stage: QuotaStage,
+  decision: CountAdmissionDecision | GenerationReservation,
+  signal: AbortSignal,
   res: NextApiResponse<ErrorResponse>,
-): Promise<boolean> {
-  const decision = await reserveChatQuota(subject);
+): boolean {
+  logQuotaDecision(stage, decision);
+  const passed = decision.outcome === 'admitted' || decision.outcome === 'reserved';
+  if (clientLeft(signal, `after ${stage}`)) return false;
+  if (passed) return true;
 
-  // Allowlisted fields only: never the IP, user ID, their HMAC, Redis keys or error messages.
-  if (decision.outcome === 'reserved') {
-    console.info('[chat] quota reserved', {
-      tier: decision.tier,
-      clockSkewMs: decision.clockSkewMs,
-      durationMs: decision.durationMs,
-    });
-    return true;
+  switch (decision.outcome) {
+    case 'visitor-limited':
+      // Exact on the Redis clock (see ChatErrorResponse).
+      sendTooManyRequests(
+        res,
+        decision.limit === 'daily' ? 'daily_quota_exceeded' : 'rate_limited',
+        decision.retryAfterSeconds,
+      );
+      return false;
+    case 'capacity-limited':
+      res.setHeader('Retry-After', String(decision.retryAfterSeconds));
+      res.status(503).json({
+        error: CAPACITY_EXHAUSTED_MESSAGE,
+        code: CAPACITY_EXHAUSTED_CODE,
+        retryAfterSeconds: decision.retryAfterSeconds,
+      });
+      return false;
+    case 'unavailable':
+      sendQuotaUnavailable(res, decision.errorKind);
+      return false;
   }
+}
 
-  if (decision.outcome === 'limited') {
-    console.info('[chat] quota limited', {
-      tier: decision.tier,
-      limit: decision.limit,
-      retryAfterSeconds: decision.retryAfterSeconds,
-      clockSkewMs: decision.clockSkewMs,
-      durationMs: decision.durationMs,
-    });
-    // Exact on the Redis clock (see ChatErrorResponse).
-    sendTooManyRequests(
-      res,
-      decision.limit === 'daily' ? 'daily_quota_exceeded' : 'rate_limited',
-      decision.retryAfterSeconds,
-    );
-    return false;
+function logQuotaDecision(
+  stage: QuotaStage,
+  decision: CountAdmissionDecision | GenerationReservation,
+) {
+  const label = `[chat] ${stage}`;
+  const { outcome, tier, durationMs } = decision;
+  switch (decision.outcome) {
+    case 'admitted':
+      console.info(label, {
+        outcome,
+        tier,
+        globalUsedToday: decision.globalUsedToday,
+        clockSkewMs: decision.clockSkewMs,
+        durationMs,
+      });
+      return;
+    case 'reserved':
+      console.info(label, { outcome, tier, clockSkewMs: decision.clockSkewMs, durationMs });
+      return;
+    case 'visitor-limited':
+    case 'capacity-limited':
+      // Shared capacity running out affects every visitor: worth a warning, unlike one
+      // visitor reaching their own limit.
+      (outcome === 'capacity-limited' ? console.warn : console.info)(label, {
+        outcome,
+        tier,
+        limit: decision.limit,
+        retryAfterSeconds: decision.retryAfterSeconds,
+        clockSkewMs: decision.clockSkewMs,
+        durationMs,
+      });
+      return;
+    case 'unavailable':
+      console.error(label, { outcome, tier, errorKind: decision.errorKind, durationMs });
+      return;
   }
+}
 
-  console.error('[chat] quota unavailable', {
-    tier: decision.tier,
-    errorKind: decision.errorKind,
-    durationMs: decision.durationMs,
-  });
-  if (decision.errorKind === 'configuration') {
+function sendQuotaUnavailable(
+  res: NextApiResponse<ErrorResponse>,
+  errorKind: QuotaUnavailableKind,
+) {
+  if (errorKind === 'configuration') {
     res.status(500).json({ error: 'Server configuration error' });
   } else {
     res.status(503).json({ error: 'Service unavailable' });
   }
-  return false;
 }
 
 /**
@@ -398,7 +470,11 @@ function sendTooManyRequests(
 /** True (and logged) if the client has disconnected; the caller must then stop. */
 function clientLeft(
   signal: AbortSignal,
-  stage: 'before generation' | 'after token count' | 'after quota reservation',
+  stage:
+    | 'before generation'
+    | 'before count admission'
+    | 'after token count'
+    | `after ${QuotaStage}`,
 ) {
   if (signal.aborted) console.info(`[chat] client disconnected ${stage}`);
   return signal.aborted;

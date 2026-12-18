@@ -29,7 +29,7 @@ import type { FakeTokenCountCall } from '@/__tests__/helpers/fakeTokenCount';
 import { ModelConfigurationError } from '@/library/ai/model';
 import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
 import type { TokenCountResult, TokenCountUnavailableKind } from '@/library/ai/tokenCount';
-import { dayKey, getChatQuotaKeyBase, utcDay } from '@/library/rateLimit/chatQuota';
+import { dayKey, getChatQuotaKeyBase, utcDay, utcDayLabel } from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 
 vi.mock('@/library/ai/tokenCount', async (importOriginal) => ({
@@ -195,15 +195,25 @@ const logEntries = (label: string) =>
     .map(([, entry]) => entry as Record<string, unknown>);
 const allLogs = () => JSON.stringify(consoleSpies.map((spy) => spy.mock.calls));
 
-const quotaScriptCalls = () =>
-  upstash.commands.filter((command) => String(command[3] ?? '').includes(':quota:chat:'));
+/** Generation reservations (the count admission is `upstash.admissionCalls()`). */
+const quotaScriptCalls = () => upstash.quotaCalls();
+/** The environment's global counting attempts used today (the admission's day counter). */
+const countingUsedToday = () =>
+  upstash.quota.days.get(
+    `nicode:preview:quota:chat:global:count:day:${utcDayLabel(utcDay(upstash.quota.nowMs()))}`,
+  ) ?? 0;
 const keyBase = (subject: QuotaSubject) => getChatQuotaKeyBase(subject, SECRET) ?? 'missing';
 const dailyCount = (subject: QuotaSubject) =>
   upstash.quota.days.get(dayKey(keyBase(subject), utcDay(upstash.quota.nowMs()))) ?? 0;
 const ANON: QuotaSubject = { tier: 'anonymous', ipSubject: IP };
 
-/** Nothing billable happened: no quota reservation, no provider call. */
-function expectNothingReserved() {
+/**
+ * No generation was reserved or made. `countingAdmitted`: whether the request had already
+ * used one global counting attempt (it is never refunded).
+ */
+function expectNothingReserved(countingAdmitted: 0 | 1 = 1) {
+  expect(upstash.admissionCalls()).toHaveLength(countingAdmitted);
+  expect(countingUsedToday()).toBe(countingAdmitted);
   expect(quotaScriptCalls()).toHaveLength(0);
   expect(dailyCount(ANON)).toBe(0);
   expect(providerCalls()).toHaveLength(0);
@@ -232,6 +242,7 @@ describe('/api/chat token budget: admission order', () => {
       seen.authCalls = auth.calls.length;
       seen.conversions = conversion.calls;
       seen.modelsResolved = getChatModel.mock.calls.length;
+      seen.admissions = upstash.admissionCalls().length;
       seen.quotaCalls = quotaScriptCalls().length;
       seen.providerCalls = providerCalls().length;
       return { outcome: 'counted', inputTokens: 50, durationMs: 1 };
@@ -244,7 +255,8 @@ describe('/api/chat token budget: admission order', () => {
       authCalls: 1,
       conversions: 1,
       modelsResolved: 1,
-      quotaCalls: 0,
+      admissions: 1, // admitted to counting first…
+      quotaCalls: 0, // …and reserved for generation only afterwards
       providerCalls: 0,
     });
     expect(quotaScriptCalls()).toHaveLength(1);
@@ -305,18 +317,20 @@ describe('/api/chat token budget: admission order', () => {
     expect(JSON.parse(conversionFailure.body)).toEqual({ error: 'Internal server error' });
 
     expect(fakeTokenCount.calls).toHaveLength(0);
-    expectNothingReserved();
+    expectNothingReserved(0); // stopped before the count admission
   });
 
-  it('counts before the quota check, so a quota-limited request is still counted (by design)', async () => {
-    // Anonymous: 2 per minute. The third is counted, then rejected by the quota (no refund
-    // logic involved: nothing was reserved for it). This is the documented abuse surface.
+  it('does not count for a visitor already at their limit (the pre-count admission refuses)', async () => {
+    // Anonymous: 2 per minute. Before Task 3.5.4 the third was counted and only then refused
+    // (the documented abuse surface). Now the admission's read-only visitor check refuses it
+    // first: no provider count, and no shared counting capacity used.
     expect((await send()).status).toBe(200);
     expect((await send()).status).toBe(200);
     const third = await send();
     expect(third.status).toBe(429);
     expect(JSON.parse(third.body)).toMatchObject({ code: 'rate_limited' });
-    expect(fakeTokenCount.calls).toHaveLength(3);
+    expect(fakeTokenCount.calls).toHaveLength(2);
+    expect(countingUsedToday()).toBe(2);
     expect(providerCalls()).toHaveLength(2);
   });
 });
@@ -452,8 +466,8 @@ describe('/api/chat token budget: cancellation', () => {
     await request;
 
     expect(fakeTokenCount.calls).toHaveLength(0);
-    expectNothingReserved();
-    expect(allLogs()).toContain('[chat] client disconnected before generation');
+    expectNothingReserved(0);
+    expect(allLogs()).toContain('[chat] client disconnected before count admission');
   });
 
   it('stops when the client disconnects while counting (the signal aborts the count)', async () => {

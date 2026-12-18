@@ -52,7 +52,8 @@ export type ChatErrorCode = (typeof CHAT_ERROR_CODES)[number];
  */
 export type ChatErrorResponse =
   | { error: string; code?: ChatErrorCode; retryAfterSeconds?: number }
-  | InputBudgetExceededResponse;
+  | InputBudgetExceededResponse
+  | CapacityExhaustedResponse;
 
 /**
  * 413 body when the provider-calculated preflight input count (server instructions + whole
@@ -66,4 +67,20 @@ export type InputBudgetExceededResponse = {
   error: 'Conversation too long';
   code: typeof INPUT_BUDGET_EXCEEDED_CODE;
   maxInputTokens: number;
+};
+
+/**
+ * 503 body when application-wide capacity is used up (shared by every visitor; not the
+ * visitor's own quota). Deliberately NOT a `ChatErrorCode`: it is not a 429, and the browser's
+ * 429 allowlist stays limited to the visitor's own limits. The body never says which global
+ * limit (token counting or generation, minute or day) ran out, nor any counter or limit.
+ * `retryAfterSeconds` mirrors the `Retry-After` header: exact on the Redis clock — when a slot
+ * frees in the rolling minute, or 00:00 UTC — but other visitors may take that slot first.
+ */
+export const CAPACITY_EXHAUSTED_CODE = 'capacity_exhausted' as const;
+export const CAPACITY_EXHAUSTED_MESSAGE = 'The assistant is temporarily unavailable';
+export type CapacityExhaustedResponse = {
+  error: typeof CAPACITY_EXHAUSTED_MESSAGE;
+  code: typeof CAPACITY_EXHAUSTED_CODE;
+  retryAfterSeconds: number;
 };

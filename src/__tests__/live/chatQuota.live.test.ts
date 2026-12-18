@@ -1,12 +1,17 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { QuotaDecision, QuotaSubject } from '@/library/rateLimit/chatQuota';
+import type { GenerationReservation, QuotaSubject } from '@/library/rateLimit/chatQuota';
 
 /**
- * Live checks of the quota Lua script against the real Upstash database (`yarn test:live`).
- * This is where the script itself is verified: the unit suite only fakes its replies.
- * `nicode:test:` prefix (NODE_ENV=test), random subjects per test. Prints timings and counts
- * only — never subjects, keys, or credentials.
+ * Live checks of the reservation script's VISITOR limits against the real Upstash database
+ * (`yarn test:live`), through `reserveGeneration()` (the global generation limits are
+ * verified in `reserveGeneration.live.test.ts`). This is where the script itself is verified:
+ * the unit suite only fakes its replies. Prints timings and counts only — never subjects,
+ * keys, or credentials.
+ *
+ * Isolation: every test runs under its own random key scope (`nicode:test:q<hex>`, a test-only
+ * mock of `getKeyNamespace`), so the application-wide generation counters (10 / minute) start
+ * fresh in every test and never couple tests or parallel live suites.
  *
  * Two kinds of test, so results never depend on when the suite runs:
  * - Simulated (most): both clocks are frozen — the app clock (`Date`) and the script time
@@ -23,7 +28,13 @@ import type { QuotaDecision, QuotaSubject } from '@/library/rateLimit/chatQuota'
 const DAY_MS = 86_400_000;
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
-const QUOTA_KEY_PREFIX = 'nicode:test:quota:';
+const QUOTA_KEY_PREFIX = 'nicode:test:';
+
+const scope = vi.hoisted(() => ({ current: 'nicode:test' }));
+vi.mock('@/library/rateLimit/keys', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/library/rateLimit/keys')>();
+  return { ...actual, getKeyNamespace: () => scope.current };
+});
 
 const randomIp = () =>
   `2001:db8:${randomBytes(2).toString('hex')}:${randomBytes(2).toString('hex')}::/64`;
@@ -31,9 +42,9 @@ const anon = (ipSubject = randomIp()): QuotaSubject => ({ tier: 'anonymous', ipS
 const user = (userId: string = randomUUID()): QuotaSubject => ({ tier: 'authenticated', userId });
 const round = (ms: number) => Math.round(ms * 10) / 10;
 const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
-const tally = (decisions: QuotaDecision[]) =>
+const tally = (decisions: GenerationReservation[]) =>
   decisions.reduce<Record<string, number>>((acc, d) => {
-    const key = d.outcome === 'limited' ? `limited:${d.limit}` : d.outcome;
+    const key = 'limit' in d ? `${d.outcome}:${d.limit}` : d.outcome;
     acc[key] = (acc[key] ?? 0) + 1;
     return acc;
   }, {});
@@ -71,7 +82,7 @@ async function load() {
   vi.resetModules();
   const quota = await import('@/library/rateLimit/chatQuota');
   const { getRedisClient } = await import('@/library/redis/client');
-  const { reserveChatQuota, utcDay } = quota;
+  const { reserveGeneration, utcDay } = quota;
   const redis = getRedisClient();
   const secret = Buffer.from(process.env.RATE_LIMIT_IP_HMAC_SECRET ?? '', 'base64');
 
@@ -95,11 +106,11 @@ async function load() {
   };
   /** Both clocks at `ms`. */
   const simReserve = (subject: QuotaSubject, ms: number) =>
-    withAppClock(ms, () => reserveChatQuota(subject, { scriptTimeMs: ms }));
+    withAppClock(ms, () => reserveGeneration(subject, { scriptTimeMs: ms }));
   const simReserveMany = (subject: QuotaSubject, ms: number, count: number) =>
     withAppClock(ms, () =>
       Promise.all(
-        Array.from({ length: count }, () => reserveChatQuota(subject, { scriptTimeMs: ms })),
+        Array.from({ length: count }, () => reserveGeneration(subject, { scriptTimeMs: ms })),
       ),
     );
 
@@ -130,6 +141,7 @@ async function load() {
 
 beforeEach(() => {
   vi.stubEnv('NODE_ENV', 'test');
+  scope.current = `nicode:test:q${randomBytes(6).toString('hex')}`;
   const realFetch = globalThis.fetch;
   vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
     recordKeys(init?.body);
@@ -152,17 +164,17 @@ afterAll(async () => {
 describe('chat quota script (live Upstash)', () => {
   describe('concurrency', () => {
     it('anonymous, Redis clock: exactly 2 of 20 concurrent requests are admitted; the rest consume nothing', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, expectDayCount } = await load();
+      const { reserveGeneration, redis, redisNowMs, keysOf, expectDayCount } = await load();
       const subject = anon();
       const keys = keysOf(subject);
 
       const before = await redisNowMs();
       const decisions = await Promise.all(
-        Array.from({ length: 20 }, () => reserveChatQuota(subject)),
+        Array.from({ length: 20 }, () => reserveGeneration(subject)),
       );
       const after = await redisNowMs();
 
-      expect(tally(decisions)).toEqual({ reserved: 2, 'limited:minute': 18 });
+      expect(tally(decisions)).toEqual({ reserved: 2, 'visitor-limited:minute': 18 });
       expect(await redis.zcard(keys.minute)).toBe(2); // rolling window: unaffected by midnight
       await expectDayCount(keys, before, after, 2);
       console.info('[quota live] anonymous ×20 concurrent', {
@@ -172,17 +184,17 @@ describe('chat quota script (live Upstash)', () => {
     });
 
     it('authenticated, Redis clock: exactly 5 of 20 concurrent requests are admitted', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, expectDayCount } = await load();
+      const { reserveGeneration, redis, redisNowMs, keysOf, expectDayCount } = await load();
       const subject = user();
       const keys = keysOf(subject);
 
       const before = await redisNowMs();
       const decisions = await Promise.all(
-        Array.from({ length: 20 }, () => reserveChatQuota(subject)),
+        Array.from({ length: 20 }, () => reserveGeneration(subject)),
       );
       const after = await redisNowMs();
 
-      expect(tally(decisions)).toEqual({ reserved: 5, 'limited:minute': 15 });
+      expect(tally(decisions)).toEqual({ reserved: 5, 'visitor-limited:minute': 15 });
       expect(await redis.zcard(keys.minute)).toBe(5);
       await expectDayCount(keys, before, after, 5);
     });
@@ -198,7 +210,7 @@ describe('chat quota script (live Upstash)', () => {
 
       const decisions = await simReserveMany(subject, t0 + 2 * MINUTE_MS + 10, 20);
 
-      expect(tally(decisions)).toEqual({ reserved: 1, 'limited:daily': 19 });
+      expect(tally(decisions)).toEqual({ reserved: 1, 'visitor-limited:daily': 19 });
       expect(Number(await redis.get(keys.day(sim.day)))).toBe(5);
     });
 
@@ -213,7 +225,7 @@ describe('chat quota script (live Upstash)', () => {
 
       const decisions = await simReserveMany(subject, sim.noon + 6 * MINUTE_MS + 10, 20);
 
-      expect(tally(decisions)).toEqual({ reserved: 2, 'limited:daily': 18 });
+      expect(tally(decisions)).toEqual({ reserved: 2, 'visitor-limited:daily': 18 });
       expect(Number(await redis.get(keys.day(sim.day)))).toBe(30);
     });
   });
@@ -245,7 +257,7 @@ describe('chat quota script (live Upstash)', () => {
 
       for (let i = 0; i < 6; i++) {
         const decision = await simReserve(subject, sim.noon + (5 + i) * MINUTE_MS);
-        expect(decision).toMatchObject({ outcome: 'limited', limit: 'daily' });
+        expect(decision).toMatchObject({ outcome: 'visitor-limited', limit: 'daily' });
       }
 
       expect(Number(await redis.get(keys.day(sim.day)))).toBe(5);
@@ -306,13 +318,13 @@ describe('chat quota script (live Upstash)', () => {
       ];
 
       it.each(accepted)('accepts %s, counting on Redis’s date', async (_l, app, redisAt) => {
-        const { reserveChatQuota, redis, keysOf, sim, utcDay } = await load();
+        const { reserveGeneration, redis, keysOf, sim, utcDay } = await load();
         const subject = anon();
         const keys = keysOf(subject);
         const redisTime = redisAt(sim);
 
         const decision = await withAppClock(app(sim), () =>
-          reserveChatQuota(subject, { scriptTimeMs: redisTime }),
+          reserveGeneration(subject, { scriptTimeMs: redisTime }),
         );
 
         expect(decision).toMatchObject({ outcome: 'reserved', dailyUsed: 1 });
@@ -324,7 +336,7 @@ describe('chat quota script (live Upstash)', () => {
       it.each(rejected)(
         'rejects %s before any write, leaving both quota keys untouched',
         async (_l, app, redisAt) => {
-          const { reserveChatQuota, redis, keysOf, sim, utcDay } = await load();
+          const { reserveGeneration, redis, keysOf, sim, utcDay } = await load();
           const subject = anon();
           const keys = keysOf(subject);
           const redisTime = redisAt(sim);
@@ -337,7 +349,7 @@ describe('chat quota script (live Upstash)', () => {
           const seededMinute = await redis.zrange(keys.minute, 0, -1, { withScores: true });
 
           const decision = await withAppClock(app(sim), () =>
-            reserveChatQuota(subject, { scriptTimeMs: redisTime }),
+            reserveGeneration(subject, { scriptTimeMs: redisTime }),
           );
 
           expect(decision).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
@@ -356,13 +368,13 @@ describe('chat quota script (live Upstash)', () => {
     });
 
     it('Redis clock: uses Redis’s date, not the app clock, when the app is off by ±3 h', async () => {
-      const { reserveChatQuota, redisNowMs, keysOf, expectDayCount } = await load();
+      const { reserveGeneration, redisNowMs, keysOf, expectDayCount } = await load();
       for (const skewMs of [3 * HOUR_MS, -3 * HOUR_MS]) {
         const subject = user();
         const keys = keysOf(subject);
 
         const before = await redisNowMs();
-        const decision = await withAppClock(Date.now() + skewMs, () => reserveChatQuota(subject));
+        const decision = await withAppClock(Date.now() + skewMs, () => reserveGeneration(subject));
         const after = await redisNowMs();
 
         expect(decision).toMatchObject({ outcome: 'reserved', dailyUsed: 1 });
@@ -375,13 +387,13 @@ describe('chat quota script (live Upstash)', () => {
     });
 
     it('Redis clock: fails closed without writing when the app is 25 h ahead', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { reserveGeneration, redis, redisNowMs, keysOf, utcDay } = await load();
       const subject = anon();
       const keys = keysOf(subject);
       const redisDay = utcDay(await redisNowMs());
 
       const decision = await withAppClock(Date.now() + 25 * HOUR_MS, () =>
-        reserveChatQuota(subject),
+        reserveGeneration(subject),
       );
 
       expect(decision).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
@@ -390,7 +402,7 @@ describe('chat quota script (live Upstash)', () => {
     });
 
     it('instances whose clocks straddle midnight share one count (Redis’s date)', async () => {
-      const { reserveChatQuota, redis, keysOf, sim } = await load();
+      const { reserveGeneration, redis, keysOf, sim } = await load();
       const subject = anon();
       const keys = keysOf(subject);
       const midnight = sim.end + 1;
@@ -398,7 +410,7 @@ describe('chat quota script (live Upstash)', () => {
       // Instance A says 23:59:59; instance B says 00:00:01. Redis says 00:00:00.500.
       for (const appNow of [midnight - 1_000, midnight + 1_000]) {
         const decision = await withAppClock(appNow, () =>
-          reserveChatQuota(subject, { scriptTimeMs: midnight + 500 }),
+          reserveGeneration(subject, { scriptTimeMs: midnight + 500 }),
         );
         expect(decision.outcome).toBe('reserved');
       }
@@ -410,12 +422,12 @@ describe('chat quota script (live Upstash)', () => {
 
   describe('expiry', () => {
     it('Redis clock: the day counter expires at the next 00:00 UTC, the minute log after 60 s', async () => {
-      const { reserveChatQuota, redis, redisNowMs, keysOf, utcDay } = await load();
+      const { reserveGeneration, redis, redisNowMs, keysOf, utcDay } = await load();
       const subject = anon();
       const keys = keysOf(subject);
 
       const before = await redisNowMs();
-      expect((await reserveChatQuota(subject)).outcome).toBe('reserved');
+      expect((await reserveGeneration(subject)).outcome).toBe('reserved');
       const minutePttl = await redis.pttl(keys.minute);
       const dayTtl = await redis.ttl(keys.day(utcDay(before)));
       const after = await redisNowMs();
@@ -531,12 +543,12 @@ describe('chat quota script (live Upstash)', () => {
       }
       return recordingFetch(input, init);
     });
-    const { reserveChatQuota, sim, simReserve } = await load();
+    const { reserveGeneration, sim, simReserve } = await load();
     counter.requests = 0;
     counter.commands.length = 0;
     const rows: Record<string, unknown>[] = [];
 
-    async function phase(name: string, calls: (() => Promise<QuotaDecision>)[]) {
+    async function phase(name: string, calls: (() => Promise<GenerationReservation>)[]) {
       const before = counter.requests;
       const latencies: number[] = [];
       for (const call of calls) {
@@ -555,10 +567,10 @@ describe('chat quota script (live Upstash)', () => {
 
     // Reserved: the production path (Redis TIME), fresh subjects.
     const fresh = Array.from({ length: 10 }, () => anon());
-    await phase('1st call on this instance', [() => reserveChatQuota(fresh[0])]);
+    await phase('1st call on this instance', [() => reserveGeneration(fresh[0])]);
     await phase(
       'reserved, warm (Redis TIME)',
-      fresh.slice(1).map((subject) => () => reserveChatQuota(subject)),
+      fresh.slice(1).map((subject) => () => reserveGeneration(subject)),
     );
     // Limited: simulated time, so the setup can cross minutes without waiting.
     const limitedMinute = anon();

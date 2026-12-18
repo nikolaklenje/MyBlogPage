@@ -7,10 +7,106 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**, **3.4.4 token-budget enforcement in `/api/chat` (Session 25; reviewed, approved and merged into `dev` through PR #73)**, **3.4.5 frontend token-budget verification and opt-in live Gemini verification (Sessions 26–27; reviewed, approved and merged into `dev` through PR #74)**. Task 3.4 is complete. **3.5.1 aggregate abuse protection research and architecture (Session 28; reviewed and approved with adjustments)**, **3.5.2 global counting policy and atomic pre-count admission (Sessions 29–30; reviewed, approved and merged into `dev` through PR #75)**.
-- **In review:** Task 3.5.3, atomic global generation quota reservation (Session 31), is in **PR #76** (branch `feature/ai-chat-global-generation-quota`). The review approved the architecture subject to two findings; both are fixed in Session 32 and await follow-up review. `/api/chat` still uses the compatibility path: no global limit is enforced by the route yet.
-- **Next:** follow-up review of PR #76. Then Task 3.5.4 (route integration) waits for approval. `/api/chat` stays **development only**.
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**, **3.4.4 token-budget enforcement in `/api/chat` (Session 25; reviewed, approved and merged into `dev` through PR #73)**, **3.4.5 frontend token-budget verification and opt-in live Gemini verification (Sessions 26–27; reviewed, approved and merged into `dev` through PR #74)**. Task 3.4 is complete. **3.5.1 aggregate abuse protection research and architecture (Session 28; reviewed and approved with adjustments)**, **3.5.2 global counting policy and atomic pre-count admission (Sessions 29–30; reviewed, approved and merged into `dev` through PR #75)**, **3.5.3 atomic global generation quota reservation (Sessions 31–32; reviewed, approved and merged into `dev` through PR #76)**.
+- **Done (pending review):** Task 3.5.4, global abuse protection integrated into `/api/chat` (Session 33, branch `feature/ai-chat-global-quota-integration`, local and uncommitted). The route now enforces the count admission and the combined generation reservation; the compatibility path is removed.
+- **Next:** review of Task 3.5.4. Then Task 3.5.5 waits for approval. `/api/chat` stays **development only**.
 - **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-17 — Session 33 (Task 3.5.4: global abuse protection integrated into `/api/chat`)
+
+### Scope
+
+Both global mechanisms now run in the real request lifecycle, and the temporary visitor-only path from Task 3.5.3 is gone. No policy values, Redis namespaces, key formats, identity semantics, streaming protocol, provider settings or dependencies changed. No frontend redesign; no Gemini requests. `/api/chat` stays development only.
+
+### 1. Request lifecycle (`src/pages/api/chat.ts`)
+
+dev guard (404) → method (405) → close listener → **IP limiter** (429) → validate (400) → `verifyIdentity` (401 / 503) → disconnect check → tier and token limits → **quota subject built once** (verified user ID, or the canonical IP subject) → resolve model + convert messages (500) → disconnect check → **`admitTokenCount()`** → **`countChatTokens()`** (route signal) → input budget (413) → **`reserveGeneration()`** → `streamText` (`maxRetries: 0`, tier output cap).
+
+- Exactly one count admission and one generation reservation per successful request; only `admitted` reaches the provider count, and only `reserved` reaches `streamText`.
+- The admission's visitor check is advisory (read-only): concurrent requests can all pass it; the reservation alone decides (the live route batch of 6 parallel anonymous requests passed admission 6 times, reserved exactly 2).
+
+### 2. Response mapping (one handler, `handleQuotaStage`, for both stages)
+
+| Decision (either stage)      | Response                                                                                                                     |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `visitor-limited`, minute    | 429 `rate_limited`, Retry-After (header + body)                                                                              |
+| `visitor-limited`, daily     | 429 `daily_quota_exceeded`, Retry-After                                                                                      |
+| `capacity-limited` (any)     | **503 `capacity_exhausted`**, `{ error: 'The assistant is temporarily unavailable', code, retryAfterSeconds }` + Retry-After |
+| `unavailable`, configuration | 500 `Server configuration error`                                                                                             |
+| `unavailable`, anything else | 503 `Service unavailable` (no Retry-After)                                                                                   |
+
+- `chatContract.ts`: `CAPACITY_EXHAUSTED_CODE`, `CAPACITY_EXHAUSTED_MESSAGE`, `CapacityExhaustedResponse` (added to `ChatErrorResponse`). `CHAT_ERROR_CODES` (the browser's 429 allowlist) is unchanged: `rate_limited`, `daily_quota_exceeded` only.
+- The 503 body is identical whichever stage or window ran out (asserted byte for byte): no counter, limit, key, stage or provider detail.
+- Browser: no code change. Any 503 already returns the message to the composer with the generic "temporarily unavailable" text and ignores the body; a real-route UI test now covers `capacity_exhausted`. Dedicated copy is optional work for 3.5.5.
+
+### 3. Cancellation and consumption (no refunds)
+
+| Disconnect / failure                             | Effect                                                                    |
+| ------------------------------------------------ | ------------------------------------------------------------------------- |
+| Before the admission (during auth or conversion) | nothing used; no Redis quota call                                         |
+| During the admission                             | the counting attempt stays used; no provider count; no response sent      |
+| During the count / count failure / 413           | counting attempt used; no generation reservation                          |
+| After counting, before the reservation           | no reservation (existing `after token count` check)                       |
+| During the reservation                           | visitor + global generation attempts stay used; no stream; nothing sent   |
+| Generation refused (visitor or capacity)         | the counting attempt stays used; the visitor's message quota is untouched |
+| Provider failure / disconnect while streaming    | all three attempts stay used                                              |
+
+After each quota stage the route checks the abort signal before sending anything (`client disconnected after count admission` / `after generation reservation`).
+
+### 4. Compatibility path removed
+
+`reserveChatQuota()`, `QuotaDecision`, `toQuotaDecision()`, `toLegacyDecision()` and the script's `enforceGlobal` argument are deleted; the global checks and writes are unconditional (ARGV is now 9 values). Key formats, rolling windows, expiry, the partial-failure write order (Session 32), precedence and the 1 s deadline are unchanged. A unit test asserts the legacy exports and the switch are gone. The fake's reservation model always enforces the global limits.
+
+### 5. Logging
+
+One label per stage, `[chat] count admission` and `[chat] generation reservation`, with `outcome` telling visitor limits, shared capacity and infrastructure failures apart: `admitted` (tier, globalUsedToday, clockSkewMs, durationMs) / `reserved` (tier, clockSkewMs, durationMs) at info; `visitor-limited` at info and `capacity-limited` at **warn** (limit, retryAfterSeconds, clockSkewMs, durationMs); `unavailable` at error (errorKind, durationMs). Allowlisted fields only: no IPs, user IDs, pseudonyms, keys, messages or raw errors (asserted). The old `[chat] quota reserved / limited / unavailable` labels are replaced.
+
+### 6. Tests
+
+- **New `globalQuota.route.test.ts` (21, fake Upstash, real handler):** lifecycle order and one-of-each counts; counting minute / day exhausted → 503 with exact Retry-After, nothing counted, reset at 00:00; visitor reasons before capacity; generation minute / day exhausted → 503, counted once, visitor quota untouched; 413 and count failures use counting only; provider failure keeps all attempts; admission store failures (network, 500, out-of-contract, hang ≈1 s) → 503 without a count; disconnect during an admitted and a rejected admission; 30 concurrent distinct visitors → 20 counted, exactly 10 generated, 20 × 503; mixed tiers share one pool; identical 503 bodies and no leaks; NODE_ENV production / preview / test → 404 with no Redis, count or provider call.
+- **`chat.test.ts` (mocked stores):** order admission → count → reservation → model; the full mapping matrix at both stages (2 visitor, 2 capacity, 6 unavailable kinds) with what each stage must prevent; the log shapes.
+- **Updated:** `quota.route` (admission keys and limits equal the reservation's; visitor limits now refused before counting; disconnect labels; privacy), `tokenBudget.route` (the documented "counted then refused" abuse case now asserts **no** count; counting attempt per failure path), `rateLimit.route` (three round trips in order), the three frontend suites' mocks (+1 `capacity_exhausted` UI case), the unit suites (no compatibility tests).
+- **Live (real Upstash):** `chatQuota.live` now runs `reserveGeneration` under a random scope per test (global counters fresh per test); `reserveGeneration.live` and `chatAdmission.live` dropped their compatibility cases; `chatRoute.live` uses a random scope per test, classifies admission vs reservation traffic, asserts the four-step order on the wire, and gains two seeded 503 checks (counting day, generation day; Retry-After within Redis-timed bounds). The opt-in Gemini suite's classifier and order assertions are updated but it was **not run** (deferred to 3.5.5).
+
+### 7. Measured (live route, local machine; not a benchmark)
+
+| Category                              |     n | total ms (median [range]) | IP limiter | admission | reservation | Upstash HTTP |
+| ------------------------------------- | ----: | ------------------------- | ---------: | --------: | ----------: | -----------: |
+| anonymous admitted                    |     6 | 73.5 [67.8–78.8]          |       20.1 |      19.2 |        21.1 |            3 |
+| authenticated admitted (simulated)    |     6 | 74.8 [73.3–76.4]          |       20.8 |      21.1 |        21.1 |            3 |
+| minute-limited (refused at admission) |     5 | 42.9 [39.8–52.8]          |       19.7 |      19.9 |           — |            2 |
+| daily-limited (seeded)                |     6 | 45.3 [41.4–47.1]          |       19.8 |      21.4 |           — |            2 |
+| IP-limited by Redis / block cache     | 1 / 3 | 22.3 / 1.4                |   19.4 / — |         — |           — |        1 / 0 |
+
+Token counting is simulated here (≈0 ms; real `countTokens` latency was measured in Task 3.4.5). Estimated Redis commands for an admitted request: IP limiter ≈4–5 + admission ≈10 + reservation ≈14 ≈ **28–29** in 3 round trips (inferred from the scripts); a visitor refused at admission ≈ 4–5 + 3–5 in 2 round trips, with no `countTokens` call.
+
+### 8. Mutation checks: 16 of 16 caught
+
+Route: admission decision ignored; reservation decision ignored; an extra reservation before counting; limited decisions passing; the disconnect check moved after the response; no disconnect check; capacity without Retry-After; capacity as 429; the capacity body exposing the window; configuration not 500; a daily visitor limit as `rate_limited`; capacity logged at info. Script (live): global minute check removed; global daily check removed; global day not written. Fake: the reservation model's global daily check removed.
+
+### Results
+
+| Check                                           | Result                                                                               |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `yarn test`                                     | **803/803** (29 files)                                                               |
+| `yarn test:live` (Gemini disabled)              | **118 passed, 8 skipped**; every suite's cleanup 0 remaining, 0 isolation violations |
+| `yarn tsc --noEmit` / `tsc -p scripts/research` | pass / pass                                                                          |
+| `next build`                                    | pass                                                                                 |
+| Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json`                           |
+| ESLint                                          | not run (pre-existing breakage)                                                      |
+
+(118 = 120 before − 4 removed compatibility live cases + 2 new seeded route checks.)
+
+### Limitations and recommendations
+
+- Shared capacity is a deliberate availability trade: a flood of distinct IPs can exhaust the 20 / 200 counting and 10 / 100 generation limits for everyone (bounded cost instead). Anonymous-only caps remain deferred.
+- The admission's visitor check is advisory; a burst from one visitor can still pass it concurrently and cost up to that many counting attempts (bounded by the IP limiter and the global counting limits) before the reservation refuses all but the allowed number.
+- ≈28–29 Redis commands per admitted request: check the Upstash plan's monthly allowance before launch.
+- The browser shows the generic 503 text for `capacity_exhausted` (no countdown) until 3.5.5 decides on copy.
+- The opt-in Gemini route suite was updated but not run in this session.
+- Still pending: monetary spend control and the emergency switch (Task 3.6), manual browser auth smoke tests, a dedicated Supabase test account.
 
 ---
 
@@ -2503,8 +2599,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Follow-up review of PR #76 (Task 3.5.3, Session 31) with the Session 32 review fixes.
-2. **After approval only:** Task 3.5.4 — route integration: call `admitTokenCount()` before `countTokens` and `reserveGeneration()` instead of `reserveChatQuota()`, map `capacity-limited` to 503 `capacity_exhausted` with Retry-After, then delete the compatibility path (`reserveChatQuota`, `QuotaDecision`, `toQuotaDecision`, the script's `enforceGlobal`). Then 3.5.5: optional frontend copy and live route verification. Task 3.6: spend control and the emergency disable switch.
+1. Review of Session 33 (Task 3.5.4: global abuse protection integrated into `/api/chat`).
+2. **After approval only:** Task 3.5.5 — optional dedicated frontend copy for `capacity_exhausted` (today the generic 503 text) and the opt-in live Gemini route verification of the two-stage lifecycle (its fixture is already updated). Then Task 3.6: spend control and the emergency disable switch.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 
@@ -2519,7 +2615,7 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 **Phase 3**
 
 - ~~**Token-based context budgets:** replace character limits (24k chars ≈ 6k tokens) with token budgets per tier, and decide between trimming history and rejecting. Account for the system prompt overhead (~120 input tokens per turn).~~ **Researched in Sessions 20–21:** count every request with `countTokens` and reject over budget (no trimming); the character limits stay as infrastructure safeguards; 24k characters can be 18k+ tokens, not 6k. Implementation: Task 3.4.2 onward, after approval.
-- **Counting before quota reservation (before public deployment; now live in the route, Session 25; `admitTokenCount` built in Session 29, route integration in Task 3.5.4):** a client with an exhausted generation quota can still cause one `countTokens` call per request that passes the IP limiter (a route test documents this). Needs aggregate protection (global limits, or a cheap quota pre-check before counting). See Session 21 §3.
+- ~~**Counting before quota reservation**~~ **resolved in Session 33 (Task 3.5.4):** the count admission now runs before `countTokens` (a visitor at their limit is refused without a count; counting is bounded application-wide at 20 / minute and 200 / day). Original note (Session 25; `admitTokenCount` built in Session 29): a client with an exhausted generation quota can still cause one `countTokens` call per request that passes the IP limiter (a route test documents this). Needs aggregate protection (global limits, or a cheap quota pre-check before counting). See Session 21 §3.
 - **Provider retries in the future global spend limit:** ~~`streamText` runs with `maxRetries: 1`~~ (Session 25: now `maxRetries: 0`; the points below still apply to provider-side billing of failed calls), so one admitted attempt (one quota reservation) can make **up to 2 billable provider calls** when the first call fails with a retryable error. The tier quotas count attempts, not provider calls. A global spend limit must count, or bound, each provider call and its tokens, including failed calls billed before they error, and must not assume one call per reservation. Session 21 recommends `maxRetries: 0` at route integration (Task 3.4.4).
 - **Cost accounting for aborted and timed-out generations:** no usage is reported (the provider never sends a final `finish`), yet generated tokens are billed. Estimate them, e.g. from streamed text length plus input size, and flag the entries as estimates.
 - Supabase server-side verification (Bearer token planned), rate limiting, spend cap, correlation IDs in logs.

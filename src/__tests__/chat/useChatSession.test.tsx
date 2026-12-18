@@ -9,7 +9,7 @@ import type { NextApiHandler } from 'next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import handler from '@/pages/api/chat';
 import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
-import type { QuotaDecision } from '@/library/rateLimit/chatQuota';
+import type { GenerationReservation } from '@/library/rateLimit/chatQuota';
 import { getChatModel } from '@/library/ai/model';
 import { getMessageText } from '@/library/chat/messages';
 import { useChatSession } from '@/library/chat/useChatSession';
@@ -42,13 +42,24 @@ const rateLimit = vi.hoisted(() => ({
 vi.mock('@/library/rateLimit/chatRateLimit', () => ({
   checkChatRateLimit: async () => rateLimit.decision,
 }));
-// Tier quotas have their own tests (quota.route.test.ts). Here the quota store's decision is
-// set per test (reserved by default) so the real route produces genuine quota 429s.
-const quota = vi.hoisted(() => ({ decision: undefined as QuotaDecision | undefined }));
-vi.mock('@/library/rateLimit/chatQuota', () => ({
-  reserveChatQuota: async () => quota.decision ?? RESERVED,
+// Tier quotas have their own tests (quota.route.test.ts). Here the count admission always
+// admits, and the generation reservation's decision is set per test (reserved by default) so
+// the real route produces genuine quota 429s.
+const quota = vi.hoisted(() => ({ decision: undefined as GenerationReservation | undefined }));
+vi.mock('@/library/rateLimit/chatAdmission', () => ({
+  admitTokenCount: async () => ({
+    outcome: 'admitted',
+    tier: 'anonymous',
+    globalUsedToday: 1,
+    globalDailyLimit: 200,
+    clockSkewMs: 0,
+    durationMs: 0,
+  }),
 }));
-const RESERVED: QuotaDecision = {
+vi.mock('@/library/rateLimit/chatQuota', () => ({
+  reserveGeneration: async () => quota.decision ?? RESERVED,
+}));
+const RESERVED: GenerationReservation = {
   outcome: 'reserved',
   tier: 'anonymous',
   dailyUsed: 1,
@@ -56,8 +67,11 @@ const RESERVED: QuotaDecision = {
   clockSkewMs: 0,
   durationMs: 0,
 };
-const quotaLimited = (limit: 'minute' | 'daily', retryAfterSeconds: number): QuotaDecision => ({
-  outcome: 'limited',
+const quotaLimited = (
+  limit: 'minute' | 'daily',
+  retryAfterSeconds: number,
+): GenerationReservation => ({
+  outcome: 'visitor-limited',
   tier: 'anonymous',
   limit,
   retryAfterSeconds,
@@ -65,6 +79,16 @@ const quotaLimited = (limit: 'minute' | 'daily', retryAfterSeconds: number): Quo
   durationMs: 1,
 });
 const MINUTE_LIMITED = quotaLimited('minute', 17);
+// Shared capacity (503 capacity_exhausted): the browser shows its generic 503 text and never
+// a countdown — the body's code is deliberately not on the 429 allowlist.
+const CAPACITY_LIMITED: GenerationReservation = {
+  outcome: 'capacity-limited',
+  tier: 'anonymous',
+  limit: 'minute',
+  retryAfterSeconds: 37,
+  clockSkewMs: 0,
+  durationMs: 1,
+};
 const DAILY_LIMITED = quotaLimited('daily', 22_800); // 6 h 20 min until 00:00 UTC
 const ALLOWED: RateLimitDecision = { outcome: 'allowed', durationMs: 0 };
 const LIMITED: RateLimitDecision = {
@@ -330,8 +354,13 @@ describe('useChatSession quota rejections from the real route', () => {
       DAILY_LIMITED,
       "You've reached your daily message limit. Your quota resets at midnight UTC, in about 6 hours and 20 minutes. Your message is back in the box.",
     ],
+    [
+      'shared capacity (503 capacity_exhausted)',
+      CAPACITY_LIMITED,
+      'The chat is temporarily unavailable. Your message is back in the box — please try again shortly.',
+    ],
   ])(
-    'on a %s 429, restores the message once, keeps earlier turns and the newer draft, never resends',
+    'on a %s rejection, restores the message once, keeps earlier turns and the newer draft, never resends',
     async (_label, decision, expectedError) => {
       const model = scriptedModel([
         fixed(textReply('First answer.')),
