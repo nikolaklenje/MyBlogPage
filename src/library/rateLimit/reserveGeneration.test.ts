@@ -6,14 +6,13 @@ import {
   noScriptResponse,
 } from '@/__tests__/helpers/fakeUpstash';
 import type { FakeUpstash, RedisCommand } from '@/__tests__/helpers/fakeUpstash';
-import { toGenerationReservation, toQuotaDecision } from '@/library/rateLimit/chatQuota';
+import { toGenerationReservation } from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
 
 /**
- * Unit tests of `reserveGeneration()` (Task 3.5.3: visitor + global generation limits in one
- * script) and of the temporary compatibility mode that `/api/chat` still uses through
- * `reserveChatQuota()`. TypeScript side through the real @upstash/redis SDK against a fake
+ * Unit tests of `reserveGeneration()` (Tasks 3.5.3–3.5.4: visitor + global generation limits
+ * in one script, the only reservation `/api/chat` makes). TypeScript side through the real @upstash/redis SDK against a fake
  * Upstash, plus the fake's model of the script contract (route tests rely on it). The Lua
  * script itself is verified on real Redis in `__tests__/live/reserveGeneration.live.test.ts`.
  */
@@ -82,7 +81,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
       `${GEN}:day:${TODAY}`,
       `${GEN}:day:2026-11-30`,
     ]);
-    // perMinute, perDay, window, appStart, id, timeOverride, maxSkew, gPerMinute, gPerDay, on
+    // perMinute, perDay, window, appStart, id, timeOverride, maxSkew, gPerMinute, gPerDay
     expect([...args.slice(0, 4), ...args.slice(5)]).toEqual([
       '5',
       '30',
@@ -92,19 +91,8 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
       '86400000',
       '10',
       '100',
-      '1',
     ]);
-  });
-
-  it('compatibility mode (the current route): the same script with the global limits off', async () => {
-    const { reserveChatQuota, reserveGeneration } = await load();
-    await reserveChatQuota(ANON);
-    await reserveGeneration(ANON);
-    const [legacy, full] = fake.commands.map(parseScriptCall);
-    expect(legacy.keys).toEqual(full.keys);
-    expect(legacy.args[9]).toBe('0');
-    expect(full.args[9]).toBe('1');
-    expect(fake.commands[0][1]).toBe(fake.commands[1][1]); // one script (same SHA-1)
+    expect(args).toHaveLength(9); // no enforcement flag: the global limits always apply
   });
 
   it('shares one global generation key set across tiers, separate from the counting keys', async () => {
@@ -122,16 +110,11 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     ['global minute', [4, NOW, NOW - 59_000], { limit: 'minute', retryAfterSeconds: 1 }],
     ['global daily', [5, NOW, 100], { limit: 'daily', retryAfterSeconds: 43_200 }],
   ])('maps a %s rejection to capacity-limited', async (_l, result, expected) => {
-    const { reserveGeneration, reserveChatQuota } = await load();
+    const { reserveGeneration } = await load();
     fake.handler = reply(result);
     expect(await reserveGeneration(ANON)).toMatchObject({
       outcome: 'capacity-limited',
       ...expected,
-    });
-    // The compatibility path never asked for global limits: such a reply is out of contract.
-    expect(await reserveChatQuota(ANON)).toMatchObject({
-      outcome: 'unavailable',
-      errorKind: 'invalid-result',
     });
   });
 
@@ -188,13 +171,25 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
   });
 });
 
+describe('compatibility path removed (Task 3.5.4)', () => {
+  it('exports only the enforcing entry point, and the script has no enforcement switch', async () => {
+    const quota: Record<string, unknown> = await import('@/library/rateLimit/chatQuota');
+    for (const name of ['reserveChatQuota', 'toQuotaDecision', 'toLegacyDecision']) {
+      expect(quota[name]).toBeUndefined();
+    }
+    expect(typeof quota.reserveGeneration).toBe('function');
+    const script = String(quota.RESERVE_SCRIPT);
+    expect(script).not.toMatch(/enforceGlobal|ARGV\[10\]/);
+    expect(script).not.toMatch(/if global/);
+  });
+});
+
 describe('toGenerationReservation', () => {
-  const context = (enforceGlobal = true, tier: QuotaSubject['tier'] = 'anonymous') => ({
+  const context = (tier: QuotaSubject['tier'] = 'anonymous') => ({
     tier,
     appStartMs: NOW,
     appMidpointMs: NOW,
     durationMs: 4,
-    enforceGlobal,
   });
 
   it('maps every reply code', () => {
@@ -237,16 +232,6 @@ describe('toGenerationReservation', () => {
     ['Redis more than 24 h from the app', [1, NOW + DAY_MS + 1, 1]],
   ])('fails closed on %s', (_l, result) => {
     expect(toGenerationReservation(result, context()).outcome).toBe('unavailable');
-  });
-
-  it('treats the global codes as out of contract in compatibility mode', () => {
-    expect(toGenerationReservation([4, NOW, NOW - 1], context(false)).outcome).toBe('unavailable');
-    expect(toGenerationReservation([5, NOW, 100], context(false)).outcome).toBe('unavailable');
-    expect(toQuotaDecision([2, NOW, NOW - 1], context(false))).toMatchObject({
-      outcome: 'limited',
-      limit: 'minute',
-      retryAfterSeconds: 60,
-    });
   });
 });
 
@@ -291,14 +276,6 @@ describe('fake Upstash reservation model (contract)', () => {
     });
     expect(day(`${GEN}:day:${TODAY}`)).toBe(2);
     expect(minuteSize(`${GEN}:min`)).toBe(2);
-  });
-
-  it('compatibility mode never reads or writes the global generation keys', async () => {
-    const { reserveChatQuota } = await load();
-    fake.quota.days.set(`${GEN}:day:${TODAY}`, 100); // global day exhausted
-    expect((await reserveChatQuota(USER)).outcome).toBe('reserved');
-    expect(day(`${GEN}:day:${TODAY}`)).toBe(100);
-    expect(minuteSize(`${GEN}:min`)).toBe(0);
   });
 
   it('keeps counting and generation capacity independent, and routes each script by its keys', async () => {

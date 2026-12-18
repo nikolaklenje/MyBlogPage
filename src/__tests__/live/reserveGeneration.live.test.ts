@@ -148,7 +148,7 @@ async function load() {
     const days = [sim.day - 1, sim.day, sim.day + 1];
     return [v.minute, ...days.map(v.day), gen.minute, ...days.map(gen.day)];
   };
-  const scriptArgs = (ms: number, id = randomUUID(), enforce = '1') => [
+  const scriptArgs = (ms: number, id = randomUUID()) => [
     '2',
     '5',
     '60000',
@@ -158,7 +158,6 @@ async function load() {
     '86400000',
     '10',
     '100',
-    enforce,
   ];
   const seed = { ex: 3_600 }; // seeds expire even if cleanup never ran
 
@@ -450,25 +449,6 @@ describe('combined generation reservation script (live Upstash)', () => {
       expect((await t.simReserve(subject, t0 + 150_000)).outcome).toBe('reserved');
     });
 
-    it('the compatibility path (reserveChatQuota) gets the same visitor Retry-After fix', async () => {
-      const t = await load();
-      const subject = anon();
-      for (let i = 0; i < 4; i++) {
-        await t.redis.zadd(t.visitorKeys(subject).minute, {
-          score: t.sim.noon + i * 10_000,
-          member: `v${i}`,
-        });
-      }
-      const decision = await withAppClock(t.sim.noon + 30_000, () =>
-        t.reserveChatQuota(subject, { scriptTimeMs: t.sim.noon + 30_000 }),
-      );
-      expect(decision).toMatchObject({
-        outcome: 'limited',
-        limit: 'minute',
-        retryAfterSeconds: 50,
-      });
-    });
-
     it('Redis clock: day keys expire at the next 00:00 UTC, minute logs after 60 s', async () => {
       const t = await load();
       const subject = anon();
@@ -503,16 +483,6 @@ describe('combined generation reservation script (live Upstash)', () => {
       expect(admitted.outcome).toBe('admitted');
       expect(Number(await t.redis.get(t.gen.day(t.sim.day)))).toBe(100); // untouched by counting
       expect(Number(await t.redis.get(t.count.day(t.sim.day)))).toBe(1);
-    });
-
-    it('compatibility mode never reads or writes the global generation keys', async () => {
-      const t = await load();
-      await t.redis.set(t.gen.day(t.sim.day), '100', t.seed);
-      const decision = await withAppClock(t.sim.noon, () =>
-        t.reserveChatQuota(anon(), { scriptTimeMs: t.sim.noon }),
-      );
-      expect(decision.outcome).toBe('reserved');
-      expect(await t.genState(t.sim.day)).toEqual({ day: 100, minute: 0 });
     });
   });
 
@@ -562,8 +532,6 @@ describe('combined generation reservation script (live Upstash)', () => {
     it.each([
       ['a zero global minute limit', 7, '0'],
       ['a zero global daily limit', 8, '0'],
-      ['an unknown enforceGlobal value', 9, 'yes'],
-      ['a missing enforceGlobal value', 9, ''],
       ['a fractional visitor limit', 0, '1.5'],
       ['an empty reservation ID', 4, ''],
       ['a skew cutoff above 24 h', 6, '86400001'],
@@ -661,7 +629,6 @@ describe('combined generation reservation script (live Upstash)', () => {
     };
 
     await measure('reserved (Redis clock)', () => t.reserveGeneration(anon()));
-    await measure('compatibility reserved (Redis clock)', () => t.reserveChatQuota(anon()));
     const daily = anon();
     await t.redis.set(t.visitorKeys(daily).day(t.sim.day), '5', t.seed);
     await measure('visitor daily-limited', () => t.simReserve(daily, t.sim.noon));

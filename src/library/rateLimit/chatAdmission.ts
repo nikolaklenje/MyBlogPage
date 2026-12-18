@@ -20,13 +20,13 @@ import { CHAT_GLOBAL_POLICY, CHAT_QUOTA_POLICY } from '@/library/rateLimit/polic
 import type { ChatQuotaTier } from '@/library/rateLimit/policy';
 
 /**
- * Server-only: admission BEFORE token counting (Task 3.5.2; not yet called by `/api/chat`).
+ * Server-only: admission BEFORE token counting (Task 3.5.2; called by `/api/chat` since 3.5.4).
  * One Lua script, so it is atomic (Redis runs it without interleaving other commands):
  *
  * 1. A READ-ONLY check of the visitor's own generation quota (the same keys and limits as
- *    `reserveChatQuota`). A visitor who is already limited gets their own reason and exact
+ *    `reserveGeneration`). A visitor who is already limited gets their own reason and exact
  *    Retry-After, and no `countTokens` call is made for them. This check is ADVISORY: it writes
- *    nothing, concurrent requests can all pass it, and `reserveChatQuota` remains the only
+ *    nothing, concurrent requests can all pass it, and `reserveGeneration` remains the only
  *    decision that admits a generation.
  * 2. The application-wide counting limits (`CHAT_GLOBAL_POLICY.counting`): an exact rolling
  *    60 s log and a UTC-day count, shared by every visitor and runtime instance of the

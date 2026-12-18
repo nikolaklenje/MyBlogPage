@@ -1,8 +1,12 @@
 /**
- * /api/chat tier quotas end to end: the real handler on a local HTTP server, the real
- * @upstash/redis client and quota code against `fakeUpstash`'s TypeScript model of the
- * reservation script, real supabase-js against a fake Supabase Auth server, and a mock model
- * that counts provider calls. The Lua script itself is covered by the live suite.
+ * /api/chat tier (visitor) quotas end to end: the real handler on a local HTTP server, the real
+ * @upstash/redis client and quota code against `fakeUpstash`'s TypeScript models of the count
+ * admission and generation reservation scripts, real supabase-js against a fake Supabase Auth
+ * server, and a mock model that counts provider calls. The Lua scripts themselves are covered
+ * by the live suites; application-wide capacity is in `globalQuota.route.test.ts`.
+ *
+ * A visitor already at a limit is now refused by the count admission's read-only pre-check
+ * (before `countTokens`), with the same 429 contract as a refusal by the reservation.
  *
  * The client IP comes from `x-real-ip` here (a simulated Vercel deployment), so tests can
  * change it; Redis's clock is the fake's `quota.nowMs`, fixed at 12:00 UTC today unless a
@@ -24,10 +28,10 @@ import {
 import type { FakeUpstash, RedisCommand } from '@/__tests__/helpers/fakeUpstash';
 import { installFakeSupabaseAuth, makeToken } from '@/__tests__/helpers/fakeSupabaseAuth';
 import type { FakeSupabaseAuth } from '@/__tests__/helpers/fakeSupabaseAuth';
-import { dayKey, getChatQuotaKeyBase, utcDay, utcDayLabel } from '@/library/rateLimit/chatQuota';
+import { dayKey, getChatQuotaKeyBase, utcDay } from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
-import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
+import { fakeTokenCount, resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
 import { pinClockToWindowMiddle } from '@/__tests__/helpers/fakeUpstash';
 
 // SIMULATED token counting (no Gemini traffic): every request counts as a fixed in-budget
@@ -203,6 +207,12 @@ const logEntries = (label: string) =>
     .filter(([first]) => first === label)
     .map(([, entry]) => entry as Record<string, unknown>);
 
+/** One log label per quota stage; `outcome` tells the cases apart. */
+const admissionLogs = (outcome?: string) =>
+  logEntries('[chat] count admission').filter((e) => !outcome || e.outcome === outcome);
+const reservationLogs = (outcome?: string) =>
+  logEntries('[chat] generation reservation').filter((e) => !outcome || e.outcome === outcome);
+
 const keyBase = (subject: QuotaSubject) => getChatQuotaKeyBase(subject, SECRET) ?? 'missing';
 const todayKey = (subject: QuotaSubject) => dayKey(keyBase(subject), utcDay(redisNow));
 const dailyCount = (subject: QuotaSubject) => upstash.quota.days.get(todayKey(subject)) ?? 0;
@@ -225,8 +235,26 @@ describe('/api/chat tier quotas: identity and reservation', () => {
     );
     expect(calls[0].args.slice(0, 3)).toEqual(['2', '5', '60000']);
     expect(dailyCount(ANON_A)).toBe(1);
-    expect(logEntries('[chat] quota reserved')).toEqual([
-      { tier: 'anonymous', clockSkewMs: expect.any(Number), durationMs: expect.any(Number) },
+    // The admission read the same visitor keys, with the same tier limits.
+    expect(upstash.admissionCalls()).toHaveLength(1);
+    expect(upstash.admissionCalls()[0].keys.slice(0, 4)).toEqual(calls[0].keys.slice(0, 4));
+    expect(upstash.admissionCalls()[0].args.slice(0, 2)).toEqual(['2', '5']);
+    expect(admissionLogs()).toEqual([
+      {
+        outcome: 'admitted',
+        tier: 'anonymous',
+        globalUsedToday: 1,
+        clockSkewMs: expect.any(Number),
+        durationMs: expect.any(Number),
+      },
+    ]);
+    expect(reservationLogs()).toEqual([
+      {
+        outcome: 'reserved',
+        tier: 'anonymous',
+        clockSkewMs: expect.any(Number),
+        durationMs: expect.any(Number),
+      },
     ]);
   });
 
@@ -244,24 +272,11 @@ describe('/api/chat tier quotas: identity and reservation', () => {
     );
     expect(calls[0].args.slice(0, 3)).toEqual(['5', '30', '60000']);
     expect(dailyCount(userSubject(user.id))).toBe(1);
-    expect(logEntries('[chat] quota reserved')).toEqual([
-      expect.objectContaining({ tier: 'authenticated' }),
+    expect(upstash.admissionCalls()[0].keys[0]).toBe(calls[0].keys[0]);
+    expect(upstash.admissionCalls()[0].args.slice(0, 2)).toEqual(['5', '30']);
+    expect(reservationLogs()).toEqual([
+      expect.objectContaining({ outcome: 'reserved', tier: 'authenticated' }),
     ]);
-  });
-
-  it('does not enforce the global generation limits yet (compatibility mode until Task 3.5.4)', async () => {
-    const globalDay = `nicode:preview:quota:chat:global:gen:day:${utcDayLabel(utcDay(redisNow))}`;
-    upstash.quota.days.set(globalDay, 100); // the global generation day is exhausted
-
-    const outcome = await send();
-
-    expect(outcome.status).toBe(200); // unchanged route behaviour
-    expect(providerCalls).toBe(1);
-    expect(upstash.quotaCalls()[0].args[9]).toBe('0'); // enforceGlobal off
-    expect(upstash.quotaCalls()[0].keys[4]).toBe('nicode:preview:quota:chat:global:gen:min');
-    expect(upstash.quota.days.get(globalDay)).toBe(100); // never read into a reservation
-    expect(upstash.quota.minutes.has('nicode:preview:quota:chat:global:gen:min')).toBe(false);
-    expect(upstash.admissionCalls()).toHaveLength(0); // the pre-count admission is not wired in
   });
 
   it('ignores client-supplied identity, tier and quota settings', async () => {
@@ -316,8 +331,12 @@ describe('/api/chat tier quotas: limits and 429 responses', () => {
     expect429(await send(), 'rate_limited', 45); // the first entry leaves at NOON + 60 s
     expect(providerCalls).toBe(2);
     expect(dailyCount(ANON_A)).toBe(2); // the rejection consumed nothing
-    expect(logEntries('[chat] quota limited')).toEqual([
+    // Refused by the pre-check: no provider count, no shared counting capacity used.
+    expect(fakeTokenCount.calls).toHaveLength(2);
+    expect(upstash.quotaCalls()).toHaveLength(2);
+    expect(admissionLogs('visitor-limited')).toEqual([
       {
+        outcome: 'visitor-limited',
         tier: 'anonymous',
         limit: 'minute',
         retryAfterSeconds: 45,
@@ -349,7 +368,8 @@ describe('/api/chat tier quotas: limits and 429 responses', () => {
     expect429(await send(), 'daily_quota_exceeded', secondsUntilMidnight(redisNow));
     expect(providerCalls).toBe(5);
     expect(dailyCount(ANON_A)).toBe(5);
-    expect(logEntries('[chat] quota limited')).toEqual([
+    expect(fakeTokenCount.calls).toHaveLength(5); // the refused request was never counted
+    expect(admissionLogs('visitor-limited')).toEqual([
       expect.objectContaining({ tier: 'anonymous', limit: 'daily' }),
     ]);
 
@@ -388,7 +408,12 @@ describe('/api/chat tier quotas: concurrency', () => {
     expect(outcomes.filter((o) => o.status === 200)).toHaveLength(2);
     for (const o of outcomes.filter((o) => o.status !== 200)) expect429(o, 'rate_limited', 60);
     expect(providerCalls).toBe(2);
-    expect(upstash.quotaCalls()).toHaveLength(10); // one reservation attempt per request
+    expect(dailyCount(ANON_A)).toBe(2);
+    // Every request was admitted or refused by the pre-check; whoever passed it raced at the
+    // reservation, which alone decides. The pre-check is advisory, so how many pass varies.
+    expect(upstash.admissionCalls()).toHaveLength(10);
+    expect(upstash.quotaCalls().length + admissionLogs('visitor-limited').length).toBe(10);
+    expect(fakeTokenCount.calls).toHaveLength(upstash.quotaCalls().length);
   });
 
   it('admits exactly 5 of 10 concurrent requests from one signed-in user', async () => {
@@ -429,6 +454,7 @@ describe('/api/chat tier quotas: concurrency', () => {
     expect(JSON.parse(limited.body)).toMatchObject({ code: 'rate_limited' });
     expect(Number(limited.retryAfter)).toBeGreaterThanOrEqual(1);
     expect(upstash.quotaCalls()).toHaveLength(10); // the IP-limited request never reserved
+    expect(upstash.admissionCalls()).toHaveLength(10); // …nor was admitted to counting
     expect(auth.calls).toHaveLength(10); // …nor reached identity verification
     expect(providerCalls).toBe(10);
   });
@@ -451,8 +477,8 @@ describe('/api/chat tier quotas: failures fail closed', () => {
     expect(outcome.status).toBe(503);
     expect(JSON.parse(outcome.body)).toEqual(unavailable);
     expect(providerCalls).toBe(0);
-    expect(logEntries('[chat] quota unavailable')).toEqual([
-      { tier: 'anonymous', errorKind, durationMs: expect.any(Number) },
+    expect(reservationLogs()).toEqual([
+      { outcome: 'unavailable', tier: 'anonymous', errorKind, durationMs: expect.any(Number) },
     ]);
     expect(allLogs()).not.toContain('ERR internal quota detail');
   });
@@ -468,8 +494,8 @@ describe('/api/chat tier quotas: failures fail closed', () => {
     expect(elapsedMs).toBeGreaterThanOrEqual(990);
     expect(elapsedMs).toBeLessThan(1_500);
     expect(providerCalls).toBe(0);
-    expect(logEntries('[chat] quota unavailable')).toEqual([
-      expect.objectContaining({ errorKind: 'timeout' }),
+    expect(reservationLogs()).toEqual([
+      expect.objectContaining({ outcome: 'unavailable', errorKind: 'timeout' }),
     ]);
   });
 
@@ -492,11 +518,13 @@ describe('/api/chat tier quotas: failures fail closed', () => {
 describe('/api/chat tier quotas: no reservation for requests that fail earlier', () => {
   it('does not reserve for an invalid body', async () => {
     expect((await send({ body: { messages: 'nope' } })).status).toBe(400);
+    expect(upstash.admissionCalls()).toHaveLength(0);
     expect(upstash.quotaCalls()).toHaveLength(0);
   });
 
   it('does not reserve for invalid credentials (never silently anonymous)', async () => {
     expect((await send({ token: makeToken() })).status).toBe(401);
+    expect(upstash.admissionCalls()).toHaveLength(0);
     expect(upstash.quotaCalls()).toHaveLength(0);
     expect(dailyCount(ANON_A)).toBe(0);
   });
@@ -511,6 +539,7 @@ describe('/api/chat tier quotas: no reservation for requests that fail earlier',
 
     expect(outcome.status).toBe(500);
     expect(JSON.parse(outcome.body)).toEqual({ error: 'Server configuration error' });
+    expect(upstash.admissionCalls()).toHaveLength(0);
     expect(upstash.quotaCalls()).toHaveLength(0);
   });
 });
@@ -535,6 +564,7 @@ describe('/api/chat tier quotas: client disconnects', () => {
     await observer.handled;
     await request;
 
+    expect(upstash.admissionCalls()).toHaveLength(0);
     expect(upstash.quotaCalls()).toHaveLength(0);
     expect(providerCalls).toBe(0);
     expect(allLogs()).toContain('[chat] client disconnected before generation');
@@ -556,10 +586,12 @@ describe('/api/chat tier quotas: client disconnects', () => {
     await request;
 
     expect(getChatModel).toHaveBeenCalledTimes(1);
+    expect(upstash.admissionCalls()).toHaveLength(0); // no counting capacity used either
     expect(upstash.quotaCalls()).toHaveLength(0);
+    expect(fakeTokenCount.calls).toHaveLength(0);
     expect(dailyCount(ANON_A)).toBe(0);
     expect(providerCalls).toBe(0);
-    expect(allLogs()).toContain('[chat] client disconnected before generation');
+    expect(allLogs()).toContain('[chat] client disconnected before count admission');
   });
 
   it('does not start generation if the client disconnects during the reservation (still consumed)', async () => {
@@ -583,7 +615,7 @@ describe('/api/chat tier quotas: client disconnects', () => {
     expect(providerCalls).toBe(0);
     expect(getChatModel).toHaveBeenCalledTimes(1); // resolved before reserving, never streamed
     expect(dailyCount(ANON_A)).toBe(1); // no refund
-    expect(allLogs()).toContain('[chat] client disconnected after quota reservation');
+    expect(allLogs()).toContain('[chat] client disconnected after generation reservation');
     expect(allLogs()).not.toContain('[chat] completion');
   });
 });
@@ -617,8 +649,9 @@ describe('/api/chat tier quotas: privacy', () => {
     ]) {
       expect(exposed).not.toContain(secret);
     }
-    expect(logEntries('[chat] quota reserved')).toHaveLength(7);
-    expect(logEntries('[chat] quota limited')).toHaveLength(3);
-    expect(logEntries('[chat] quota unavailable')).toHaveLength(1);
+    expect(reservationLogs('reserved')).toHaveLength(7);
+    expect(admissionLogs('visitor-limited')).toHaveLength(3); // all three refused before counting
+    expect(reservationLogs('unavailable')).toHaveLength(1);
+    expect(admissionLogs('admitted')).toHaveLength(8);
   });
 });

@@ -7,7 +7,7 @@ import {
   noScriptResponse,
 } from '@/__tests__/helpers/fakeUpstash';
 import type { FakeUpstash, RedisCommand } from '@/__tests__/helpers/fakeUpstash';
-import { toQuotaDecision, utcDay, utcDayLabel } from '@/library/rateLimit/chatQuota';
+import { toGenerationReservation, utcDay, utcDayLabel } from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
 import { CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
@@ -62,11 +62,11 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('reserveChatQuota (real SDK, fake Upstash)', () => {
+describe('reserveGeneration (real SDK, fake Upstash)', () => {
   it('runs one EVALSHA with the visitor and global generation minute and candidate day keys', async () => {
-    const { reserveChatQuota } = await loadQuota();
+    const { reserveGeneration } = await loadQuota();
 
-    const decision = await reserveChatQuota(ANON);
+    const decision = await reserveGeneration(ANON);
 
     expect(decision).toMatchObject({ outcome: 'reserved', tier: 'anonymous', dailyUsed: 1 });
     expect(fake.commands.map((c) => c[0])).toEqual(['evalsha']);
@@ -76,7 +76,6 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
       `${base}:day:2026-11-28`,
       `${base}:day:2026-11-29`,
       `${base}:day:2026-11-30`,
-      // Declared in compatibility mode too, but never read or written there.
       'nicode:test:quota:chat:global:gen:min',
       'nicode:test:quota:chat:global:gen:day:2026-11-28',
       'nicode:test:quota:chat:global:gen:day:2026-11-29',
@@ -90,10 +89,10 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
   ] as const)(
     'passes the %s tier limits, the window and the app day',
     async (_l, subject, limits) => {
-      const { reserveChatQuota } = await loadQuota();
+      const { reserveGeneration } = await loadQuota();
       fake.handler = reply([1, NOW, 1]);
 
-      await reserveChatQuota(subject);
+      await reserveGeneration(subject);
 
       const { args } = parseScriptCall(fake.commands[0]);
       // perMinute, perDay, windowMs, appStartMs, reservationId, timeOverride, maxClockSkewMs
@@ -104,10 +103,10 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
   );
 
   it('uses the same IP pseudonym as the IP limiter, and never sends raw identifiers', async () => {
-    const { reserveChatQuota } = await loadQuota();
+    const { reserveGeneration } = await loadQuota();
 
-    await reserveChatQuota(ANON);
-    await reserveChatQuota(USER);
+    await reserveGeneration(ANON);
+    await reserveGeneration(USER);
 
     const sent = JSON.stringify(fake.commands);
     expect(sent).toContain(`:anon:${pseudonymizeSubject(IP, SECRET)}:`);
@@ -117,15 +116,15 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
   });
 
   it('keys an authenticated user by user ID only: case-insensitive, separate from anonymous', async () => {
-    const { reserveChatQuota } = await loadQuota();
+    const { reserveGeneration } = await loadQuota();
 
-    await reserveChatQuota(USER);
-    await reserveChatQuota({ tier: 'authenticated', userId: USER_ID.toUpperCase() });
-    await reserveChatQuota({
+    await reserveGeneration(USER);
+    await reserveGeneration({ tier: 'authenticated', userId: USER_ID.toUpperCase() });
+    await reserveGeneration({
       tier: 'authenticated',
       userId: '00000000-0000-4000-8000-000000000000',
     });
-    await reserveChatQuota({ tier: 'anonymous', ipSubject: USER_ID }); // same string, other tier
+    await reserveGeneration({ tier: 'anonymous', ipSubject: USER_ID }); // same string, other tier
 
     const minuteKeys = fake.commands.map((c) => parseScriptCall(c).keys[0]);
     expect(minuteKeys[0]).toBe(minuteKeys[1]);
@@ -134,9 +133,9 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
   });
 
   it('generates a fresh server-side UUID reservation ID for every call', async () => {
-    const { reserveChatQuota } = await loadQuota();
+    const { reserveGeneration } = await loadQuota();
 
-    for (let i = 0; i < 50; i++) await reserveChatQuota(ANON);
+    for (let i = 0; i < 50; i++) await reserveGeneration(ANON);
 
     const ids = fake.commands.map((c) => parseScriptCall(c).args[4]);
     expect(new Set(ids).size).toBe(50);
@@ -159,9 +158,9 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
   ])('picks the candidate day keys from the app clock at %s UTC', async (_l, now, days) => {
     vi.setSystemTime(now);
     fake.handler = reply([1, now, 1]);
-    const { reserveChatQuota } = await loadQuota();
+    const { reserveGeneration } = await loadQuota();
 
-    await reserveChatQuota(ANON);
+    await reserveGeneration(ANON);
 
     const { keys, args } = parseScriptCall(fake.commands[0]);
     expect(keys.slice(1, 4).map((key) => key.slice(-10))).toEqual(days);
@@ -174,9 +173,9 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
     ['a non-UUID user ID', { tier: 'authenticated', userId: 'admin' }],
     ['an empty user ID', { tier: 'authenticated', userId: '' }],
   ] as const)('rejects %s without calling Redis', async (_l, subject) => {
-    const { reserveChatQuota } = await loadQuota();
+    const { reserveGeneration } = await loadQuota();
 
-    expect(await reserveChatQuota(subject)).toMatchObject({
+    expect(await reserveGeneration(subject)).toMatchObject({
       outcome: 'unavailable',
       errorKind: 'invalid-subject',
     });
@@ -184,11 +183,11 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
   });
 
   it('falls back from EVALSHA to EVAL on NOSCRIPT (2 HTTP calls), running the script once', async () => {
-    const { reserveChatQuota } = await loadQuota();
+    const { reserveGeneration } = await loadQuota();
     fake.handler = (command) =>
       command[0] === 'evalsha' ? noScriptResponse() : reply([1, NOW, 1])();
 
-    expect((await reserveChatQuota(ANON)).outcome).toBe('reserved');
+    expect((await reserveGeneration(ANON)).outcome).toBe('reserved');
     expect(fake.commands.map((c) => c[0])).toEqual(['evalsha', 'eval']);
     expect(String(fake.commands[1][1])).toContain("redis.call('TIME')");
   });
@@ -202,10 +201,10 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
     ],
     ['a wrong token', () => json(401, { error: 'WRONGPASS invalid token' }), 'response'],
   ])('fails closed on %s with one HTTP call (no retry)', async (_l, respond, kind) => {
-    const { reserveChatQuota } = await loadQuota();
+    const { reserveGeneration } = await loadQuota();
     fake.handler = respond;
 
-    expect(await reserveChatQuota(USER)).toMatchObject({
+    expect(await reserveGeneration(USER)).toMatchObject({
       outcome: 'unavailable',
       tier: 'authenticated',
       errorKind: kind,
@@ -218,19 +217,19 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
     ['a string result', 'OK'],
     ['an out-of-contract reply', [1, NOW, 99]],
   ])('fails closed on %s', async (_l, result) => {
-    const { reserveChatQuota } = await loadQuota();
+    const { reserveGeneration } = await loadQuota();
     fake.handler = reply(result);
 
-    expect(await reserveChatQuota(ANON)).toMatchObject({ errorKind: 'invalid-result' });
+    expect(await reserveGeneration(ANON)).toMatchObject({ errorKind: 'invalid-result' });
   });
 
   describe('operation deadline (1 s)', () => {
     it('fails closed when Redis does not answer', async () => {
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: NOW });
-      const { reserveChatQuota } = await loadQuota();
+      const { reserveGeneration } = await loadQuota();
       fake.handler = (_command, signal) => hangUntilAborted(signal);
 
-      const state = track(reserveChatQuota(ANON));
+      const state = track(reserveGeneration(ANON));
       await vi.advanceTimersByTimeAsync(CHAT_QUOTA_POLICY.operationTimeoutMs - 1);
       expect(state.settled).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
@@ -240,7 +239,7 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
 
     it('covers EVALSHA (600 ms) + NOSCRIPT EVAL (600 ms); the late "reserved" is ignored', async () => {
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: NOW });
-      const { reserveChatQuota } = await loadQuota();
+      const { reserveGeneration } = await loadQuota();
       const delayed = (ms: number, response: () => Response) =>
         new Promise<Response>((resolve) => setTimeout(() => resolve(response()), ms));
       fake.handler = (command) =>
@@ -248,7 +247,7 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
           ? delayed(600, noScriptResponse)
           : delayed(600, reply([1, NOW, 1]));
 
-      const state = track(reserveChatQuota(ANON));
+      const state = track(reserveGeneration(ANON));
       await vi.advanceTimersByTimeAsync(1_000);
       expect(state.value).toMatchObject({ outcome: 'unavailable', errorKind: 'timeout' });
 
@@ -263,27 +262,27 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
       ['shorter than 32 bytes', Buffer.alloc(16, 1).toString('base64')],
     ])('fails closed without calling Redis when the secret is %s', async (_l, value) => {
       vi.stubEnv('RATE_LIMIT_IP_HMAC_SECRET', value);
-      const { reserveChatQuota } = await loadQuota();
+      const { reserveGeneration } = await loadQuota();
 
-      expect(await reserveChatQuota(ANON)).toMatchObject({ errorKind: 'configuration' });
+      expect(await reserveGeneration(ANON)).toMatchObject({ errorKind: 'configuration' });
       expect(fake.commands).toHaveLength(0);
     });
 
     it('fails closed when Redis is not configured', async () => {
       vi.stubEnv('UPSTASH_REDIS_REST_URL', undefined);
-      const { reserveChatQuota } = await loadQuota();
+      const { reserveGeneration } = await loadQuota();
 
-      expect(await reserveChatQuota(ANON)).toMatchObject({ errorKind: 'configuration' });
+      expect(await reserveGeneration(ANON)).toMatchObject({ errorKind: 'configuration' });
     });
 
     it('passes the test-only script time in tests, and rejects it in any other environment', async () => {
-      const { reserveChatQuota } = await loadQuota();
-      await reserveChatQuota(ANON, { scriptTimeMs: NOW + 5 });
+      const { reserveGeneration } = await loadQuota();
+      await reserveGeneration(ANON, { scriptTimeMs: NOW + 5 });
       expect(parseScriptCall(fake.commands[0]).args[5]).toBe(String(NOW + 5));
 
       for (const env of ['development', 'production']) {
         vi.stubEnv('NODE_ENV', env);
-        expect(await reserveChatQuota(ANON, { scriptTimeMs: NOW })).toMatchObject({
+        expect(await reserveGeneration(ANON, { scriptTimeMs: NOW })).toMatchObject({
           errorKind: 'configuration',
         });
       }
@@ -292,7 +291,7 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
   });
 });
 
-describe('toQuotaDecision', () => {
+describe('toGenerationReservation', () => {
   const MIDNIGHT = Date.parse('2026-11-30T00:00:00.000Z');
   const context = (tier: QuotaSubject['tier'] = 'anonymous', appNow = NOW) => ({
     tier,
@@ -302,7 +301,7 @@ describe('toQuotaDecision', () => {
   });
 
   it('maps a reservation, with the approximate clock skew', () => {
-    expect(toQuotaDecision([1, NOW + 25, 3], context())).toEqual({
+    expect(toGenerationReservation([1, NOW + 25, 3], context())).toEqual({
       outcome: 'reserved',
       tier: 'anonymous',
       dailyUsed: 3,
@@ -310,7 +309,7 @@ describe('toQuotaDecision', () => {
       clockSkewMs: 25,
       durationMs: 7,
     });
-    expect(toQuotaDecision([1, NOW, 30], context('authenticated'))).toMatchObject({
+    expect(toGenerationReservation([1, NOW, 30], context('authenticated'))).toMatchObject({
       dailyUsed: 30,
       dailyLimit: 30,
     });
@@ -323,8 +322,8 @@ describe('toQuotaDecision', () => {
     ['oldest entry 59.999 s old', NOW - 59_999, 1],
     ['Redis clock stepped back 10 s (capped at one window)', NOW + 10_000, 60],
   ])('minute limit: Retry-After is exact (%s)', (_l, oldest, seconds) => {
-    expect(toQuotaDecision([2, NOW, oldest], context())).toMatchObject({
-      outcome: 'limited',
+    expect(toGenerationReservation([2, NOW, oldest], context())).toMatchObject({
+      outcome: 'visitor-limited',
       limit: 'minute',
       retryAfterSeconds: seconds,
     });
@@ -337,20 +336,22 @@ describe('toQuotaDecision', () => {
     ['12:00:00.000', MIDNIGHT - DAY_MS / 2, 43_200],
     ['00:00:00.000', MIDNIGHT, 86_400],
   ])('daily limit: Retry-After counts down to 00:00 UTC (at %s)', (_l, redisNow, seconds) => {
-    expect(toQuotaDecision([3, redisNow, 5], context('anonymous', redisNow))).toMatchObject({
-      outcome: 'limited',
-      limit: 'daily',
-      retryAfterSeconds: seconds,
-    });
+    expect(toGenerationReservation([3, redisNow, 5], context('anonymous', redisNow))).toMatchObject(
+      {
+        outcome: 'visitor-limited',
+        limit: 'daily',
+        retryAfterSeconds: seconds,
+      },
+    );
   });
 
   it('accepts a Redis clock one day either side of the app clock, using the Redis time', () => {
     const appJustBefore = context('anonymous', MIDNIGHT - 1_000);
-    expect(toQuotaDecision([3, MIDNIGHT + 500, 5], appJustBefore)).toMatchObject({
+    expect(toGenerationReservation([3, MIDNIGHT + 500, 5], appJustBefore)).toMatchObject({
       retryAfterSeconds: 86_400, // Redis's day, not the app's (which would say 1 s)
     });
     expect(
-      toQuotaDecision([1, MIDNIGHT - 500, 1], context('anonymous', MIDNIGHT + 1_000)),
+      toGenerationReservation([1, MIDNIGHT - 500, 1], context('anonymous', MIDNIGHT + 1_000)),
     ).toMatchObject({ outcome: 'reserved', clockSkewMs: -1_500 });
   });
 
@@ -365,7 +366,7 @@ describe('toQuotaDecision', () => {
       ['app 23:59:59.999, Redis +24 h (next date, same time)', DAY_END, DAY_END + DAY_MS],
       ['app 00:00:00.000, Redis −24 h (previous date)', DAY_START, DAY_START - DAY_MS],
     ])('accepts %s', (_l, app, redis) => {
-      expect(toQuotaDecision([1, redis, 1], context('anonymous', app))).toMatchObject({
+      expect(toGenerationReservation([1, redis, 1], context('anonymous', app))).toMatchObject({
         outcome: 'reserved',
         clockSkewMs: redis - app,
       });
@@ -377,7 +378,7 @@ describe('toQuotaDecision', () => {
       ['app 00:00:00.000, Redis 23:59:59.999 next date (≈ 48 h)', DAY_START, DAY_END + DAY_MS],
       ['app 23:59:59.999, Redis 00:00:00.000 previous date (≈ 48 h)', DAY_END, DAY_START - DAY_MS],
     ])('rejects a reply with %s, though the dates are adjacent', (_l, app, redis) => {
-      expect(toQuotaDecision([1, redis, 1], context('anonymous', app))).toMatchObject({
+      expect(toGenerationReservation([1, redis, 1], context('anonymous', app))).toMatchObject({
         outcome: 'unavailable',
         errorKind: 'invalid-result',
       });
@@ -390,7 +391,7 @@ describe('toQuotaDecision', () => {
     [[12, NOW], 'clock-skew'],
     [[13, NOW], 'duplicate-reservation'],
   ])('maps script error %j', (result, kind) => {
-    expect(toQuotaDecision(result, context())).toMatchObject({
+    expect(toGenerationReservation(result, context())).toMatchObject({
       outcome: 'unavailable',
       errorKind: kind,
     });
@@ -412,7 +413,7 @@ describe('toQuotaDecision', () => {
     ['a minute entry that already left the window', [2, NOW, NOW - 60_000]],
     ['a minute entry far in the future', [2, NOW, NOW + 60_001]],
   ])('fails closed on %s', (_l, result) => {
-    expect(toQuotaDecision(result, context())).toMatchObject({
+    expect(toGenerationReservation(result, context())).toMatchObject({
       outcome: 'unavailable',
       errorKind: 'invalid-result',
     });

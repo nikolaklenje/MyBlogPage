@@ -13,8 +13,9 @@
  * - Quota store (KEYS[5] = `…:global:gen:min`): `quotaScript`, a deterministic TypeScript
  *   model of the reservation script's contract (see `chatQuota.ts`): argument validation, the
  *   24 h skew cutoff, the candidate-day keys, precedence (visitor daily → minute → global
- *   daily → minute; the global steps only with `enforceGlobal = '1'`), exact sliding minute
- *   logs with the blocking-entry Retry-After, both reservations together, and the reply codes. It reads its clock from `quota.nowMs` (Redis time), so tests control it.
+ *   daily → minute), exact sliding minute logs with the blocking-entry Retry-After, both
+ *   reservations together, and the reply codes. It reads its clock from `quota.nowMs` (Redis
+ *   time), so tests control it.
  * - Count admission (KEYS[5] = `…:global:count:min`, `chatAdmission.ts`): `admissionScript`, the same kind of
  *   model of the pre-count script — a read-only visitor check, then the global counting limits
  *   and one reservation — sharing `quota`'s state, so it sees what the reservation model wrote.
@@ -97,8 +98,8 @@ export function installFakeUpstash() {
   /** The reservation script's contract, mirrored step by step (same order of checks). */
   const quotaScript: Handler = (command) => {
     // ["evalsha" | "eval", sha | script, 8, vMin, vDay−1, vDay, vDay+1, gMin, gDay−1..+1,
-    //  ...ARGV(10): perMinute, perDay, windowMs, appStart, id, timeOverride, maxSkew,
-    //  gPerMinute, gPerDay, enforceGlobal]
+    //  ...ARGV(9): perMinute, perDay, windowMs, appStart, id, timeOverride, maxSkew,
+    //  gPerMinute, gPerDay]
     const keys = command.slice(3, 11).map(String);
     const argv = command.slice(11);
     const reply = (result: number[]) => json(200, { result });
@@ -106,7 +107,6 @@ export function installFakeUpstash() {
     const reservationId = String(argv[4] ?? '');
     const maxSkewMs = toInt(argv[6]);
     const [gPerMinute, gPerDay] = argv.slice(7, 9).map(toInt);
-    const enforceGlobal = String(argv[9]);
     if (
       Number(command[2]) !== 8 ||
       !perMinute ||
@@ -119,7 +119,7 @@ export function installFakeUpstash() {
       maxSkewMs > DAY_MS ||
       !gPerMinute ||
       !gPerDay ||
-      (enforceGlobal !== '1' && enforceGlobal !== '0')
+      argv.length !== 9
     ) {
       return reply([10]);
     }
@@ -143,21 +143,17 @@ export function installFakeUpstash() {
     const vRecent = recent(keys[0]);
     if (vRecent.length >= perMinute) return reply([2, nowMs, vRecent[vRecent.length - perMinute]]);
 
-    const global = enforceGlobal === '1';
     const globalDayKey = keys[6 + offset];
-    const gUsed = global ? (quota.days.get(globalDayKey) ?? 0) : 0;
-    if (global) {
-      if (gUsed >= gPerDay) return reply([5, nowMs, gUsed]);
-      const gRecent = recent(keys[4]);
-      if (gRecent.length >= gPerMinute) {
-        return reply([4, nowMs, gRecent[gRecent.length - gPerMinute]]);
-      }
-    }
+    const gUsed = quota.days.get(globalDayKey) ?? 0;
+    if (gUsed >= gPerDay) return reply([5, nowMs, gUsed]);
+    const gRecent = recent(keys[4]);
+    if (gRecent.length >= gPerMinute)
+      return reply([4, nowMs, gRecent[gRecent.length - gPerMinute]]);
 
     quota.days.set(visitorDayKey, used + 1);
-    if (global) quota.days.set(globalDayKey, gUsed + 1);
+    quota.days.set(globalDayKey, gUsed + 1);
     // Per log, as in the script: insert, then trim (and, in Redis, PEXPIRE) before the next.
-    for (const key of global ? [keys[0], keys[4]] : [keys[0]]) {
+    for (const key of [keys[0], keys[4]]) {
       const log = quota.minutes.get(key) ?? new Map<string, number>();
       if (log.has(reservationId)) return reply([13, nowMs]);
       log.set(reservationId, nowMs);

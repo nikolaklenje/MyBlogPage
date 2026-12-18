@@ -9,7 +9,7 @@ import type { NextApiHandler } from 'next';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import handler from '@/pages/api/chat';
 import type { RateLimitDecision } from '@/library/rateLimit/chatRateLimit';
-import type { QuotaDecision } from '@/library/rateLimit/chatQuota';
+import type { GenerationReservation } from '@/library/rateLimit/chatQuota';
 import { getChatModel } from '@/library/ai/model';
 import ModelChat from '@/components/layout/modelChat';
 import {
@@ -40,13 +40,24 @@ const rateLimit = vi.hoisted(() => ({
 vi.mock('@/library/rateLimit/chatRateLimit', () => ({
   checkChatRateLimit: async () => rateLimit.decision,
 }));
-// Tier quotas have their own tests (quota.route.test.ts). Here the quota store's decision is
-// set per test (reserved by default) so the real route produces genuine quota 429s.
-const quota = vi.hoisted(() => ({ decision: undefined as QuotaDecision | undefined }));
-vi.mock('@/library/rateLimit/chatQuota', () => ({
-  reserveChatQuota: async () => quota.decision ?? RESERVED,
+// Tier quotas have their own tests (quota.route.test.ts). Here the count admission always
+// admits, and the generation reservation's decision is set per test (reserved by default) so
+// the real route produces genuine quota 429s.
+const quota = vi.hoisted(() => ({ decision: undefined as GenerationReservation | undefined }));
+vi.mock('@/library/rateLimit/chatAdmission', () => ({
+  admitTokenCount: async () => ({
+    outcome: 'admitted',
+    tier: 'anonymous',
+    globalUsedToday: 1,
+    globalDailyLimit: 200,
+    clockSkewMs: 0,
+    durationMs: 0,
+  }),
 }));
-const RESERVED: QuotaDecision = {
+vi.mock('@/library/rateLimit/chatQuota', () => ({
+  reserveGeneration: async () => quota.decision ?? RESERVED,
+}));
+const RESERVED: GenerationReservation = {
   outcome: 'reserved',
   tier: 'anonymous',
   dailyUsed: 1,
@@ -54,8 +65,11 @@ const RESERVED: QuotaDecision = {
   clockSkewMs: 0,
   durationMs: 0,
 };
-const quotaLimited = (limit: 'minute' | 'daily', retryAfterSeconds: number): QuotaDecision => ({
-  outcome: 'limited',
+const quotaLimited = (
+  limit: 'minute' | 'daily',
+  retryAfterSeconds: number,
+): GenerationReservation => ({
+  outcome: 'visitor-limited',
   tier: 'anonymous',
   limit,
   retryAfterSeconds,

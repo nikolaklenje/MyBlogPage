@@ -123,15 +123,24 @@ async function drain(res: Response) {
 }
 
 describe('/api/chat rate limiting', () => {
-  it('allows a request and streams the reply after one rate-limit and one quota script call', async () => {
+  it('allows a request and streams the reply after the IP limiter and both quota scripts, in order', async () => {
     const res = await postChat();
 
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('Hi!');
     expect(getChatModel).toHaveBeenCalledTimes(1);
-    expect(fake.commands.map((c) => c[0])).toEqual(['evalsha', 'evalsha']);
-    expect(fake.scriptKeys()).toHaveLength(1); // the IP limiter first…
-    expect(fake.quotaCalls()).toHaveLength(1); // …then the quota reservation
+    // Three HTTP round trips, one script each: IP limiter → count admission → reservation.
+    expect(fake.commands.map((c) => c[0])).toEqual(['evalsha', 'evalsha', 'evalsha']);
+    const kind = (c: (typeof fake.commands)[number]) =>
+      String(c[7]).includes(':global:count:')
+        ? 'admission'
+        : String(c[7]).includes(':global:gen:')
+          ? 'reservation'
+          : 'ip-limiter';
+    expect(fake.commands.map(kind)).toEqual(['ip-limiter', 'admission', 'reservation']);
+    expect(fake.scriptKeys()).toHaveLength(1);
+    expect(fake.admissionCalls()).toHaveLength(1);
+    expect(fake.quotaCalls()).toHaveLength(1);
   });
 
   it('returns 429 with Retry-After after 10 requests, without calling the model', async () => {

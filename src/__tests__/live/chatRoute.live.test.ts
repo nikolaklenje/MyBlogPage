@@ -4,11 +4,14 @@
  * Vercel deployment), against the real Upstash database.
  *
  * Real:      route handler and its order of checks; IP limiter (@upstash/ratelimit) and its
- *            in-memory block cache; quota store and its Lua script; @upstash/redis over HTTPS;
+ *            in-memory block cache; the count admission and generation reservation scripts
+ *            (visitor + application-wide limits); @upstash/redis over HTTPS;
  *            Redis time; `verifyIdentity` → real Supabase Auth for every request that is not
  *            a simulated user (anonymous requests and forged tokens).
  * Mocked:    the model (a deterministic AI SDK mock — no Gemini call, no cost; any request to
- *            Google is blocked); the key namespace (pinned to `nicode:test`); token counting
+ *            Google is blocked); the key namespace (a random scope per test inside
+ *            `nicode:test:`, so the application-wide counters start fresh in every test and
+ *            never couple tests or parallel suites); token counting
  *            (SIMULATED by `fakeTokenCount`: a fixed in-budget count in ~0 ms, so the
  *            timings here exclude real `countTokens` latency — measured live in Task 3.4.5).
  * Simulated: the client IP (`x-real-ip` with VERCEL=1/VERCEL_ENV=preview stubbed in-process,
@@ -30,6 +33,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { startApiServer } from '@/__tests__/helpers/apiServer';
 import type { TestApiServer } from '@/__tests__/helpers/apiServer';
 import { makeToken } from '@/__tests__/helpers/fakeSupabaseAuth';
+import { checkScriptOperation } from '@/__tests__/helpers/liveNetworkGuard';
 import handler from '@/pages/api/chat';
 import { getChatModel } from '@/library/ai/model';
 import { dayKey, getChatQuotaKeyBase, minuteKey, utcDay } from '@/library/rateLimit/chatQuota';
@@ -56,9 +60,12 @@ const shared = vi.hoisted(() => ({
 
 // Test-only namespace: the route must run with NODE_ENV=development (its guard is kept), which
 // would otherwise put keys under `nicode:development`, where real development counters live.
+// A fresh random scope per test (set in beforeEach): the global capacity counters are shared by
+// every request in a scope, so tests must not share one.
+const scope = vi.hoisted(() => ({ current: 'nicode:test:unset' }));
 vi.mock('@/library/rateLimit/keys', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/rateLimit/keys')>();
-  return { ...actual, getKeyNamespace: () => 'nicode:test' };
+  return { ...actual, getKeyNamespace: () => scope.current };
 });
 
 vi.mock('@/library/auth/verifyIdentity', async (importOriginal) => {
@@ -89,7 +96,8 @@ vi.mock('@/library/ai/model', async (importOriginal) => {
 
 // --- Network instrumentation: guard + measurement at the fetch boundary ----------------------
 
-type Kind = 'ip-limiter' | 'quota' | 'other';
+/** `admission`: the count admission script; `quota`: the generation reservation script. */
+type Kind = 'ip-limiter' | 'admission' | 'quota' | 'other';
 type NetCall = {
   service: 'upstash' | 'supabase';
   command: string;
@@ -157,11 +165,13 @@ function installNetworkGuard() {
         throw new IsolationViolation('Refused a Redis command outside the test namespace');
       }
       for (const key of keys) net.keys.add(key);
-      const kind: Kind = keys.some((key) => key.includes(':quota:chat:'))
-        ? 'quota'
-        : keys.some((key) => key.includes(':rl:chat:ip'))
-          ? 'ip-limiter'
-          : 'other';
+      const kind: Kind = keys.some((key) => key.includes(':quota:chat:global:count:'))
+        ? 'admission'
+        : keys.some((key) => key.includes(':quota:chat:'))
+          ? 'quota'
+          : keys.some((key) => key.includes(':rl:chat:ip'))
+            ? 'ip-limiter'
+            : 'other';
       const call: NetCall = {
         service: 'upstash',
         command: name,
@@ -380,7 +390,12 @@ function report() {
           upstashCalls(s, 'ip-limiter').length ? [sum(s.calls, 'ip-limiter')] : [],
         ),
       ),
-      'quota ms': stats(
+      'admission ms': stats(
+        list.flatMap((s) =>
+          upstashCalls(s, 'admission').length ? [sum(s.calls, 'admission')] : [],
+        ),
+      ),
+      'reservation ms': stats(
         list.flatMap((s) => (upstashCalls(s, 'quota').length ? [sum(s.calls, 'quota')] : [])),
       ),
       'Supabase ms': stats(
@@ -406,6 +421,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  scope.current = `${TEST_NAMESPACE}:r${randomBytes(6).toString('hex')}`;
   resetFakeTokenCount();
   // Restored after every test (`unstubEnvs`). The production guard in the route is unchanged:
   // NODE_ENV must be `development` for it to answer at all.
@@ -498,17 +514,45 @@ function expect429(sample: Sample, code: string) {
 function expectAdmitted(sample: Sample) {
   expect(sample.status).toBe(200);
   expect(sample.body).toContain('"delta":"Hi!"');
-  // One IP-limiter check, then exactly one quota reservation (EVALSHA, plus EVAL on NOSCRIPT).
+  // One IP-limiter check, one count admission, then exactly one generation reservation
+  // (EVALSHA each, plus EVAL on NOSCRIPT), strictly in that order, all before the provider.
   const limiter = upstashCalls(sample, 'ip-limiter');
+  const admission = upstashCalls(sample, 'admission');
   const quota = upstashCalls(sample, 'quota');
   expect(limiter.filter((c) => c.command === 'evalsha')).toHaveLength(1);
+  expect(admission.filter((c) => c.command === 'evalsha')).toHaveLength(1);
   expect(quota.filter((c) => c.command === 'evalsha')).toHaveLength(1);
-  // Both Redis checks completed before the provider started.
   expect(sample.providerStartedAt).toBeDefined();
-  expect(Math.max(...limiter.map((c) => c.end))).toBeLessThanOrEqual(
-    Math.min(...quota.map((c) => c.start)),
-  );
-  expect(Math.max(...quota.map((c) => c.end))).toBeLessThanOrEqual(sample.providerStartedAt ?? 0);
+  const lastEnd = (calls: NetCall[]) => Math.max(...calls.map((c) => c.end));
+  const firstStart = (calls: NetCall[]) => Math.min(...calls.map((c) => c.start));
+  expect(lastEnd(limiter)).toBeLessThanOrEqual(firstStart(admission));
+  expect(lastEnd(admission)).toBeLessThanOrEqual(firstStart(quota));
+  expect(lastEnd(quota)).toBeLessThanOrEqual(sample.providerStartedAt ?? 0);
+}
+
+/**
+ * The quota stages a sequential request reached, as seen on the wire. Each reached stage is
+ * exactly one EVALSHA plus at most one EVAL fallback (NOSCRIPT on a cold script cache);
+ * a stage that must not run sent nothing; nothing but the IP limiter and the two quota
+ * scripts was sent; and the stages ran in order (limiter → admission → reservation).
+ */
+function expectQuotaStages(sample: Sample, reached: { admission: boolean; reservation: boolean }) {
+  const inOrder = (kind: Kind) => [...upstashCalls(sample, kind)].sort((a, b) => a.start - b.start);
+  const stages = { admission: inOrder('admission'), reservation: inOrder('quota') };
+  for (const [stage, calls] of Object.entries(stages) as [keyof typeof stages, NetCall[]][]) {
+    const verdict = checkScriptOperation(
+      calls.map((c) => c.command),
+      reached[stage],
+    );
+    expect(verdict, `${stage} stage commands`).toBe('ok');
+  }
+  expect(upstashCalls(sample, 'other'), 'no unexpected Redis commands').toHaveLength(0);
+  const limiter = inOrder('ip-limiter');
+  const sequence = [limiter, stages.admission, stages.reservation].filter((c) => c.length > 0);
+  for (let i = 1; i < sequence.length; i++) {
+    const previousEnd = Math.max(...sequence[i - 1].map((c) => c.end));
+    expect(previousEnd, 'quota stages run in order').toBeLessThanOrEqual(sequence[i][0].start);
+  }
 }
 
 function expectRejectedBeforeProvider(sample: Sample) {
@@ -560,9 +604,9 @@ describe('midnight bounds used by the live assertions (deterministic, no network
 describe('/api/chat live: isolation', () => {
   it('pins every key to the test namespace and refuses anything else before sending it', async () => {
     // Boolean checks with fixed messages: a failure must never print keys or secrets.
-    expect(getKeyNamespace()).toBe(TEST_NAMESPACE);
+    expect(getKeyNamespace().startsWith(`${TEST_NAMESPACE}:`), 'a test-only scope').toBe(true);
     expect(
-      keyBase(anonSubject(randomIp())).startsWith('nicode:test:quota:chat:anon:'),
+      keyBase(anonSubject(randomIp())).startsWith(`${getKeyNamespace()}:quota:chat:anon:`),
       'quota keys are in the test namespace',
     ).toBe(true);
     const activeSecret = process.env.RATE_LIMIT_IP_HMAC_SECRET;
@@ -632,7 +676,9 @@ describe('/api/chat live: limits', () => {
       expect(retry).toBeGreaterThanOrEqual(1);
       expect(retry).toBeLessThanOrEqual(60);
       expectRejectedBeforeProvider(sample);
-      expect(upstashCalls(sample, 'quota').length).toBeGreaterThanOrEqual(1); // the quota decided
+      // Refused by the count admission's visitor pre-check: no count, no reservation.
+      expect(upstashCalls(sample, 'admission').length).toBeGreaterThanOrEqual(1);
+      expect(upstashCalls(sample, 'quota')).toHaveLength(0);
       record('minute-limited (anonymous + authenticated)', sample);
     }
     const minuteEntries = await setup(() =>
@@ -720,7 +766,8 @@ describe('/api/chat live: limits', () => {
     const limited = await send({ ip, token: simulatedUser().token });
     expect429(limited, 'rate_limited');
     expect(upstashCalls(limited, 'ip-limiter')).toHaveLength(1);
-    expect(upstashCalls(limited, 'quota')).toHaveLength(0); // never reached the quota store
+    expect(upstashCalls(limited, 'admission')).toHaveLength(0); // never reached the quota stores
+    expect(upstashCalls(limited, 'quota')).toHaveLength(0);
     expectRejectedBeforeProvider(limited);
     record('IP-limited by Redis', limited);
 
@@ -731,6 +778,54 @@ describe('/api/chat live: limits', () => {
       record('IP-limited from block cache', cached);
     }
   }, 90_000);
+});
+
+describe('/api/chat live: application-wide capacity (seeded counters)', () => {
+  it.each([
+    ['counting', 'count', 200, false],
+    ['generation', 'gen', 100, true],
+  ] as const)(
+    'exhausted %s capacity → 503 capacity_exhausted with an exact Retry-After',
+    async (_label, segment, limit, reachesReservation) => {
+      // Seed today and tomorrow (plain TTL, so a real midnight still finds them exhausted).
+      const seededAt = await redisNowMs();
+      const base = `${getKeyNamespace()}:quota:chat:global`;
+      const seeded = [utcDay(seededAt), utcDay(seededAt) + 1].map((day) =>
+        dayKey(`${base}:${segment}`, day),
+      );
+      await setup(async () => {
+        for (const key of seeded) await getRedisClient().set(key, limit, { px: 300_000 });
+      });
+      const ip = randomIp();
+
+      const before = await redisNowMs();
+      const sample = await send({ ip });
+      const after = await redisNowMs();
+
+      expect(sample.status).toBe(503);
+      const body = JSON.parse(sample.body) as { retryAfterSeconds: number };
+      expect(body).toEqual({
+        error: 'The assistant is temporarily unavailable',
+        code: 'capacity_exhausted',
+        retryAfterSeconds: body.retryAfterSeconds,
+      });
+      expect(sample.retryAfter).toBe(String(body.retryAfterSeconds));
+      expect(inRanges(body.retryAfterSeconds, dailyRetryRanges(before, after))).toBe(true);
+      expectRejectedBeforeProvider(sample);
+      // One logical operation per reached stage (EVALSHA, plus EVAL only after NOSCRIPT).
+      expectQuotaStages(sample, { admission: true, reservation: reachesReservation });
+      const [visitorDay, countingDay] = await setup(() =>
+        Promise.all([
+          getRedisClient().get<number>(dayKey(keyBase(anonSubject(ip)), utcDay(after))),
+          getRedisClient().get<number>(dayKey(`${base}:count`, utcDay(after))),
+        ]),
+      );
+      expect(visitorDay).toBeNull(); // the visitor's message quota was never used
+      if (segment === 'gen' && utcDay(before) === utcDay(after)) {
+        expect(Number(countingDay)).toBe(1); // counted once; never refunded
+      }
+    },
+  );
 });
 
 describe('/api/chat live: concurrency', () => {
@@ -781,6 +876,7 @@ describe('/api/chat live: real Supabase Auth', () => {
       sensitive.add(token);
       const sample = await send({ ip: randomIp(), token });
       expect(sample.status).toBe(401);
+      expect(upstashCalls(sample, 'admission')).toHaveLength(0);
       expect(upstashCalls(sample, 'quota')).toHaveLength(0);
       expect(sample.calls.filter((c) => c.service === 'supabase')).toHaveLength(1);
       expectRejectedBeforeProvider(sample);

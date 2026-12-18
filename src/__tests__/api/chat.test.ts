@@ -12,14 +12,16 @@ import type { TestApiServer } from '@/__tests__/helpers/apiServer';
 import handler, { CHAT_STREAM_ERROR_MESSAGE } from '@/pages/api/chat';
 import { CHAT_TIMEOUT_MESSAGE } from '@/library/ai/chatContract';
 import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
-import { reserveChatQuota } from '@/library/rateLimit/chatQuota';
-import type { QuotaDecision } from '@/library/rateLimit/chatQuota';
+import { reserveGeneration } from '@/library/rateLimit/chatQuota';
+import type { GenerationReservation, QuotaUnavailableKind } from '@/library/rateLimit/chatQuota';
+import { admitTokenCount } from '@/library/rateLimit/chatAdmission';
+import type { CountAdmissionDecision } from '@/library/rateLimit/chatAdmission';
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   ModelConfigurationError,
   getChatModel,
 } from '@/library/ai/model';
-import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
+import { fakeTokenCount, resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
 
 // SIMULATED token counting (no Gemini traffic): every request counts as a fixed in-budget
 // number unless a test overrides `fakeTokenCount.handler`.
@@ -38,9 +40,18 @@ vi.mock('@/library/rateLimit/chatRateLimit', () => ({
   checkChatRateLimit: async () => ({ outcome: 'allowed', durationMs: 0 }),
 }));
 
-// Tier quotas have their own tests (quota.route.test.ts); here every request is reserved
-// unless a test sets another decision.
-const RESERVED: QuotaDecision = {
+// Both quota stages have their own end-to-end tests (quota.route.test.ts,
+// globalQuota.route.test.ts); here every request is admitted and reserved unless a test sets
+// another decision.
+const ADMITTED: CountAdmissionDecision = {
+  outcome: 'admitted',
+  tier: 'anonymous',
+  globalUsedToday: 1,
+  globalDailyLimit: 200,
+  clockSkewMs: 0,
+  durationMs: 0,
+};
+const RESERVED: GenerationReservation = {
   outcome: 'reserved',
   tier: 'anonymous',
   dailyUsed: 1,
@@ -48,9 +59,15 @@ const RESERVED: QuotaDecision = {
   clockSkewMs: 0,
   durationMs: 0,
 };
-const quota = vi.hoisted(() => ({ decision: undefined as QuotaDecision | undefined }));
+const quota = vi.hoisted(() => ({
+  admission: undefined as CountAdmissionDecision | undefined,
+  reservation: undefined as GenerationReservation | undefined,
+}));
+vi.mock('@/library/rateLimit/chatAdmission', () => ({
+  admitTokenCount: vi.fn(async () => quota.admission ?? ADMITTED),
+}));
 vi.mock('@/library/rateLimit/chatQuota', () => ({
-  reserveChatQuota: vi.fn(async () => quota.decision ?? RESERVED),
+  reserveGeneration: vi.fn(async () => quota.reservation ?? RESERVED),
 }));
 
 vi.mock('@/library/ai/model', async (importOriginal) => {
@@ -98,7 +115,8 @@ beforeEach(async () => {
   resetFakeTokenCount();
   vi.stubEnv('NODE_ENV', 'development');
   Object.assign(testTimeout, PRODUCTION_TIMEOUT);
-  quota.decision = undefined;
+  quota.admission = undefined;
+  quota.reservation = undefined;
   server = await startApiServer(handler);
   baseUrl = server.baseUrl;
 });
@@ -601,88 +619,181 @@ describe('/api/chat browser-facing stream', () => {
   });
 });
 
-describe('/api/chat quota decisions', () => {
+describe('/api/chat quota decisions (both stages)', () => {
   const quiet = () =>
-    (['info', 'error'] as const).forEach((level) =>
+    (['info', 'warn', 'error'] as const).forEach((level) =>
       vi.spyOn(console, level).mockImplementation(() => {}),
     );
 
-  it('reserves exactly once, after the model is resolved, for the anonymous IP subject', async () => {
-    quiet();
-    vi.mocked(getChatModel).mockReturnValue(mockModel(textParts(['Hi'])));
-
-    expect((await postChat({ messages: [userMessage('Hi')] })).status).toBe(200);
-    expect(reserveChatQuota).toHaveBeenCalledTimes(1);
-    expect(reserveChatQuota).toHaveBeenCalledWith({ tier: 'anonymous', ipSubject: '127.0.0.1' });
-    expect(vi.mocked(getChatModel).mock.invocationCallOrder[0]).toBeLessThan(
-      vi.mocked(reserveChatQuota).mock.invocationCallOrder[0],
-    );
-  });
-
-  it.each<[string, QuotaDecision, string, number]>([
-    [
-      'minute',
-      {
-        outcome: 'limited',
-        tier: 'anonymous',
-        limit: 'minute',
-        retryAfterSeconds: 17,
-        clockSkewMs: 0,
-        durationMs: 1,
-      },
-      'rate_limited',
-      17,
-    ],
-    [
-      'daily',
-      {
-        outcome: 'limited',
-        tier: 'authenticated',
-        limit: 'daily',
-        retryAfterSeconds: 86_400,
-        clockSkewMs: 0,
-        durationMs: 1,
-      },
-      'daily_quota_exceeded',
-      86_400,
-    ],
-  ])('maps a %s limit to 429 with its code and Retry-After', async (_l, decision, code, secs) => {
-    quiet();
-    quota.decision = decision;
-
-    const res = await postChat({ messages: [userMessage('Hi')] });
-
-    expect(res.status).toBe(429);
-    expect(res.headers.get('retry-after')).toBe(String(secs));
-    expect(await res.json()).toEqual({
-      error: code === 'rate_limited' ? 'Too many requests' : 'Daily message limit reached',
-      code,
-      retryAfterSeconds: secs,
-    });
-  });
-
-  it.each<[QuotaDecision['tier'], string, number, string]>([
-    ['anonymous', 'configuration', 500, 'Server configuration error'],
-    ['authenticated', 'configuration', 500, 'Server configuration error'],
-    ['anonymous', 'timeout', 503, 'Service unavailable'],
-    ['anonymous', 'invalid-subject', 503, 'Service unavailable'],
-    ['anonymous', 'duplicate-reservation', 503, 'Service unavailable'],
-  ])('maps a %s %s failure to %i', async (tier, errorKind, status, error) => {
+  it('admits, counts, reserves and generates exactly once each, in that order', async () => {
     quiet();
     const model = mockModel(textParts(['Hi']));
     vi.mocked(getChatModel).mockReturnValue(model);
-    quota.decision = {
-      outcome: 'unavailable',
-      tier,
-      errorKind: errorKind as Extract<QuotaDecision, { outcome: 'unavailable' }>['errorKind'],
-      durationMs: 1,
+    // The provider count runs after the admission and before the reservation.
+    const atCount: number[] = [];
+    fakeTokenCount.handler = () => {
+      atCount.push(
+        vi.mocked(admitTokenCount).mock.calls.length,
+        vi.mocked(reserveGeneration).mock.calls.length,
+      );
+      return { outcome: 'counted', inputTokens: 100, durationMs: 0 };
     };
 
-    const res = await postChat({ messages: [userMessage('Hi')] });
+    expect((await postChat({ messages: [userMessage('Hi')] })).status).toBe(200);
+    expect(atCount).toEqual([1, 0]);
+    const subject = { tier: 'anonymous', ipSubject: '127.0.0.1' };
+    expect(admitTokenCount).toHaveBeenCalledTimes(1);
+    expect(admitTokenCount).toHaveBeenCalledWith(subject);
+    expect(fakeTokenCount.calls).toHaveLength(1);
+    expect(reserveGeneration).toHaveBeenCalledTimes(1);
+    expect(reserveGeneration).toHaveBeenCalledWith(subject);
+    expect(model.doStreamCalls).toHaveLength(1);
+    const order = [getChatModel, admitTokenCount, reserveGeneration].map(
+      (fn) => vi.mocked(fn).mock.invocationCallOrder[0],
+    );
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
 
-    expect(res.status).toBe(status);
-    expect(await res.json()).toEqual({ error });
-    expect(res.headers.get('retry-after')).toBeNull();
+  // The same decision shapes at both stages must produce the same response.
+  const STAGES = ['admission', 'reservation'] as const;
+  type Stage = (typeof STAGES)[number];
+  type Rejection =
+    | Extract<CountAdmissionDecision, { outcome: 'visitor-limited' | 'capacity-limited' }>
+    | {
+        outcome: 'unavailable';
+        tier: 'anonymous' | 'authenticated';
+        errorKind: QuotaUnavailableKind;
+        durationMs: number;
+      };
+  const reject = (stage: Stage, decision: Rejection) => {
+    if (stage === 'admission') quota.admission = decision;
+    else quota.reservation = decision;
+  };
+  const limited = (
+    outcome: 'visitor-limited' | 'capacity-limited',
+    limit: 'minute' | 'daily',
+    retryAfterSeconds: number,
+  ): Rejection => ({
+    outcome,
+    tier: 'anonymous',
+    limit,
+    retryAfterSeconds,
+    clockSkewMs: 0,
+    durationMs: 1,
+  });
+  /** What each stage's rejection must have prevented. */
+  const expectStopped = (stage: Stage, model: ReturnType<typeof mockModel>) => {
     expect(model.doStreamCalls).toHaveLength(0);
+    if (stage === 'admission') {
+      expect(fakeTokenCount.calls).toHaveLength(0); // no provider count
+      expect(reserveGeneration).not.toHaveBeenCalled();
+    } else {
+      expect(fakeTokenCount.calls).toHaveLength(1);
+    }
+  };
+
+  describe.each(STAGES)('at the %s stage', (stage) => {
+    it.each([
+      ['minute', 'rate_limited', 17, 'Too many requests'],
+      ['daily', 'daily_quota_exceeded', 86_400, 'Daily message limit reached'],
+    ] as const)(
+      'a visitor %s limit → 429 %s with Retry-After',
+      async (limit, code, secs, error) => {
+        quiet();
+        const model = mockModel(textParts(['Hi']));
+        vi.mocked(getChatModel).mockReturnValue(model);
+        reject(stage, limited('visitor-limited', limit, secs));
+
+        const res = await postChat({ messages: [userMessage('Hi')] });
+
+        expect(res.status).toBe(429);
+        expect(res.headers.get('retry-after')).toBe(String(secs));
+        expect(await res.json()).toEqual({ error, code, retryAfterSeconds: secs });
+        expectStopped(stage, model);
+      },
+    );
+
+    it.each([
+      ['minute', 42],
+      ['daily', 3_600],
+    ] as const)(
+      'exhausted %s capacity → 503 capacity_exhausted with Retry-After',
+      async (limit, secs) => {
+        quiet();
+        const model = mockModel(textParts(['Hi']));
+        vi.mocked(getChatModel).mockReturnValue(model);
+        reject(stage, limited('capacity-limited', limit, secs));
+
+        const res = await postChat({ messages: [userMessage('Hi')] });
+
+        expect(res.status).toBe(503);
+        expect(res.headers.get('retry-after')).toBe(String(secs));
+        // Generic: never which stage, which window, a counter or a limit.
+        expect(await res.json()).toEqual({
+          error: 'The assistant is temporarily unavailable',
+          code: 'capacity_exhausted',
+          retryAfterSeconds: secs,
+        });
+        expectStopped(stage, model);
+      },
+    );
+
+    it.each([
+      ['configuration', 500, 'Server configuration error'],
+      ['timeout', 503, 'Service unavailable'],
+      ['network', 503, 'Service unavailable'],
+      ['invalid-subject', 503, 'Service unavailable'],
+      ['invalid-result', 503, 'Service unavailable'],
+      ['duplicate-reservation', 503, 'Service unavailable'],
+    ] as const)(
+      'an unavailable store (%s) → %i, generic, no Retry-After',
+      async (errorKind, status, error) => {
+        quiet();
+        const model = mockModel(textParts(['Hi']));
+        vi.mocked(getChatModel).mockReturnValue(model);
+        reject(stage, { outcome: 'unavailable', tier: 'authenticated', errorKind, durationMs: 1 });
+
+        const res = await postChat({ messages: [userMessage('Hi')] });
+
+        expect(res.status).toBe(status);
+        expect(await res.json()).toEqual({ error });
+        expect(res.headers.get('retry-after')).toBeNull();
+        expectStopped(stage, model);
+      },
+    );
+  });
+
+  it('logs each stage under one label with allowlisted fields only', async () => {
+    const spies = (['info', 'warn', 'error'] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation(() => {}),
+    );
+    vi.mocked(getChatModel).mockReturnValue(mockModel(textParts(['Hi'])));
+    await (await postChat({ messages: [userMessage('Hi')] })).text();
+    reject('reservation', limited('capacity-limited', 'minute', 5));
+    await (await postChat({ messages: [userMessage('Hi')] })).text();
+
+    const entries = (label: string) =>
+      spies
+        .flatMap((spy) => spy.mock.calls)
+        .filter(([first]) => first === label)
+        .map(([, e]) => e);
+    expect(entries('[chat] count admission')).toEqual([
+      { outcome: 'admitted', tier: 'anonymous', globalUsedToday: 1, clockSkewMs: 0, durationMs: 0 },
+      { outcome: 'admitted', tier: 'anonymous', globalUsedToday: 1, clockSkewMs: 0, durationMs: 0 },
+    ]);
+    expect(entries('[chat] generation reservation')).toEqual([
+      { outcome: 'reserved', tier: 'anonymous', clockSkewMs: 0, durationMs: 0 },
+      {
+        outcome: 'capacity-limited',
+        tier: 'anonymous',
+        limit: 'minute',
+        retryAfterSeconds: 5,
+        clockSkewMs: 0,
+        durationMs: 1,
+      },
+    ]);
+    // Shared capacity is a warning; a visitor's own limit is not.
+    expect(spies[1].mock.calls.map(([label]) => label)).toContain('[chat] generation reservation');
+    expect(JSON.stringify(spies.map((spy) => spy.mock.calls))).not.toContain('127.0.0.1');
   });
 });

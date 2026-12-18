@@ -131,7 +131,7 @@ async function load() {
   const simAdmit = (subject: QuotaSubject, ms: number) =>
     withAppClock(ms, () => admission.admitTokenCount(subject, { scriptTimeMs: ms }));
   const simReserve = (subject: QuotaSubject, ms: number) =>
-    withAppClock(ms, () => quota.reserveChatQuota(subject, { scriptTimeMs: ms }));
+    withAppClock(ms, () => quota.reserveGeneration(subject, { scriptTimeMs: ms }));
   /** Everything stored for a visitor on `day`: must never change through admission. */
   const visitorState = async (subject: QuotaSubject, day: number) => {
     const keys = visitorKeys(subject);
@@ -232,7 +232,7 @@ describe('pre-count admission script (live Upstash)', () => {
       );
 
       // The pre-check writes nothing, so it cannot serialize one visitor's requests — that is
-      // `reserveChatQuota`'s job. It only saves counts once the visitor is already limited.
+      // `reserveGeneration`'s job. It only saves counts once the visitor is already limited.
       expect(tally(decisions)).toEqual({ admitted: 10 });
       expect(await t.redis.exists(t.visitorKeys(subject).minute)).toBe(0);
       expect(await t.redis.exists(t.visitorKeys(subject).day(day))).toBe(0);
@@ -289,7 +289,7 @@ describe('pre-count admission script (live Upstash)', () => {
       const reservations = await withAppClock(t.sim.noon + 2, () =>
         Promise.all(
           Array.from({ length: 6 }, () =>
-            t.reserveChatQuota(subject, { scriptTimeMs: t.sim.noon + 2 }),
+            t.reserveGeneration(subject, { scriptTimeMs: t.sim.noon + 2 }),
           ),
         ),
       );

@@ -14,20 +14,12 @@ import type { ChatQuotaTier } from '@/library/rateLimit/policy';
 import { withDeadline } from '@/library/async/deadline';
 
 /**
- * Server-only: generation reservations for /api/chat. ONE Lua script checks and reserves, in
- * one atomic step, the visitor's tier limits (an exact rolling-minute log and a UTC-day quota)
- * and — when enforced — the application-wide generation limits (`CHAT_GLOBAL_POLICY
- * .generation`, the same two shapes). Redis runs a script without interleaving other commands,
- * so concurrent requests can never jointly exceed any of the four limits, and a request
- * rejected by one limit consumes none.
- *
- * Entry points (one shared implementation):
- * - `reserveGeneration()` (Task 3.5.3): all four limits. Not yet called by `/api/chat`.
- * - `reserveChatQuota()`: TEMPORARY compatibility path for the current route — visitor limits
- *   only, the global keys are neither read nor written (`enforceGlobal = '0'`), and the
- *   original `QuotaDecision` shape. Task 3.5.4 switches the route to `reserveGeneration()` and
- *   then deletes this wrapper, `QuotaDecision`/`toQuotaDecision` and the script's
- *   `enforceGlobal` argument.
+ * Server-only: generation reservations for /api/chat (`reserveGeneration()`, called after the
+ * token count and input budget). ONE Lua script checks and reserves, in one atomic step, the
+ * visitor's tier limits (an exact rolling-minute log and a UTC-day quota) and the
+ * application-wide generation limits (`CHAT_GLOBAL_POLICY.generation`, the same two shapes).
+ * Redis runs a script without interleaving other commands, so concurrent requests can never
+ * jointly exceed any of the four limits, and a request rejected by one limit consumes none.
  *
  * A successful reservation is final (no refunds; see `CHAT_QUOTA_POLICY`). Fail closed: every
  * path that is not a validated result from Redis is `unavailable`, never `reserved`.
@@ -91,46 +83,13 @@ export type GenerationReservation =
       durationMs: number;
     };
 
-/** TEMPORARY (removed in Task 3.5.4): the result of `reserveChatQuota()`, visitor limits only. */
-export type QuotaDecision =
-  | {
-      outcome: 'reserved';
-      tier: ChatQuotaTier;
-      /** Admitted attempts today, including this one. */
-      dailyUsed: number;
-      dailyLimit: number;
-      /** Redis clock − app clock (midpoint of the call), for observability. Approximate. */
-      clockSkewMs: number;
-      durationMs: number;
-    }
-  | {
-      outcome: 'limited';
-      tier: ChatQuotaTier;
-      /** `daily` takes precedence: an exhausted day is reported even if the minute is full. */
-      limit: 'minute' | 'daily';
-      /**
-       * Exact, on the Redis clock: when the blocking entry leaves the window (the oldest
-       * unless the log holds more than the limit, e.g. after a lowered limit) / 00:00 UTC.
-       */
-      retryAfterSeconds: number;
-      clockSkewMs: number;
-      durationMs: number;
-    }
-  | {
-      outcome: 'unavailable';
-      tier: ChatQuotaTier;
-      errorKind: QuotaUnavailableKind;
-      durationMs: number;
-    };
-
 /**
  * KEYS[1]     the visitor's minute log (member: reservation ID, score: admission time in ms)
  * KEYS[2..4]  the visitor's day counter for the app's UTC day − 1, day, day + 1
  * KEYS[5]     the global generation minute log
  * KEYS[6..8]  the global generation day counter for the app's UTC day − 1, day, day + 1
  * ARGV  perMinute, perDay, windowMs, appStartMs, reservationId, timeOverrideMs ('' = Redis TIME),
- *       maxClockSkewMs, globalPerMinute, globalPerDay, enforceGlobal ('1' | '0'; '0' is the
- *       temporary compatibility mode: the global keys are declared but never read or written)
+ *       maxClockSkewMs, globalPerMinute, globalPerDay
  *
  * Returns integers only (the same codes as the pre-count admission script):
  *   {1, nowMs, used}      reserved (`used` = the visitor's count today, including this one)
@@ -174,12 +133,11 @@ end
 
 local perMinute, perDay, windowMs = int(ARGV[1]), int(ARGV[2]), int(ARGV[3])
 local appStartMs, reservationId, maxSkewMs = int(ARGV[4]), ARGV[5], int(ARGV[7])
-local gPerMinute, gPerDay, enforceGlobal = int(ARGV[8]), int(ARGV[9]), ARGV[10]
+local gPerMinute, gPerDay = int(ARGV[8]), int(ARGV[9])
 if not perMinute or perMinute < 1 or not perDay or perDay < 1 or not windowMs or windowMs < 1
   or not appStartMs or type(reservationId) ~= 'string' or #reservationId < 1
   or #reservationId > 64 or not maxSkewMs or maxSkewMs > 86400000
-  or not gPerMinute or gPerMinute < 1 or not gPerDay or gPerDay < 1
-  or (enforceGlobal ~= '1' and enforceGlobal ~= '0') then
+  or not gPerMinute or gPerMinute < 1 or not gPerDay or gPerDay < 1 then
   return {10}
 end
 
@@ -224,17 +182,13 @@ if vBlocking == -1 then return {11, nowMs} end
 if vBlocking then return {2, nowMs, vBlocking} end
 
 -- 2. Application-wide generation capacity.
-local global = enforceGlobal == '1'
 local globalDayKey = KEYS[7 + offset]
-local gUsed = 0
-if global then
-  gUsed = counter(globalDayKey)
-  if not gUsed then return {11, nowMs} end
-  if gUsed >= gPerDay then return {5, nowMs, gUsed} end
-  local gBlocking = blockingEntry(KEYS[5], gPerMinute)
-  if gBlocking == -1 then return {11, nowMs} end
-  if gBlocking then return {4, nowMs, gBlocking} end
-end
+local gUsed = counter(globalDayKey)
+if not gUsed then return {11, nowMs} end
+if gUsed >= gPerDay then return {5, nowMs, gUsed} end
+local gBlocking = blockingEntry(KEYS[5], gPerMinute)
+if gBlocking == -1 then return {11, nowMs} end
+if gBlocking then return {4, nowMs, gBlocking} end
 
 -- 3. Reserve both together. Day counters first: a later failure can only over-count.
 -- Each minute-log insert is followed at once by its trim and expiry, so a later failure
@@ -247,9 +201,9 @@ local function insert(key)
 end
 local expireAt = (day + 1) * 86400
 redis.call('SET', visitorDayKey, used + 1, 'EXAT', expireAt)
-if global then redis.call('SET', globalDayKey, gUsed + 1, 'EXAT', expireAt) end
+redis.call('SET', globalDayKey, gUsed + 1, 'EXAT', expireAt)
 if not insert(KEYS[1]) then return {13, nowMs} end
-if global and not insert(KEYS[5]) then return {13, nowMs} end
+if not insert(KEYS[5]) then return {13, nowMs} end
 return {1, nowMs, used + 1}
 `;
 
@@ -327,29 +281,9 @@ export type ReserveOptions = {
  * four allow it, reserves one visitor attempt and one global attempt together. Reservation IDs
  * are generated here (random UUIDs); callers cannot supply them. Never throws.
  */
-export function reserveGeneration(
+export async function reserveGeneration(
   subject: QuotaSubject,
   options: ReserveOptions = {},
-): Promise<GenerationReservation> {
-  return runReservation(subject, true, options);
-}
-
-/**
- * TEMPORARY compatibility path for the current `/api/chat` (removed in Task 3.5.4): the same
- * script with the global limits switched off, mapped to the original `QuotaDecision`. Never
- * throws.
- */
-export async function reserveChatQuota(
-  subject: QuotaSubject,
-  options: ReserveOptions = {},
-): Promise<QuotaDecision> {
-  return toLegacyDecision(await runReservation(subject, false, options));
-}
-
-async function runReservation(
-  subject: QuotaSubject,
-  enforceGlobal: boolean,
-  options: ReserveOptions,
 ): Promise<GenerationReservation> {
   const { tier } = subject;
   const startedAt = performance.now();
@@ -394,7 +328,6 @@ async function runReservation(
           String(CHAT_QUOTA_POLICY.maxClockSkewMs),
           String(global.requestsPerMinute),
           String(global.requestsPerDay),
-          enforceGlobal ? '1' : '0',
         ],
       ),
       CHAT_QUOTA_POLICY.operationTimeoutMs,
@@ -406,7 +339,6 @@ async function runReservation(
       appStartMs,
       appMidpointMs,
       durationMs: elapsed(),
-      enforceGlobal,
     });
   } catch (error) {
     return unavailable(
@@ -435,15 +367,12 @@ const SCRIPT_ERRORS: Record<number, QuotaUnavailableKind> = {
   13: 'duplicate-reservation',
 };
 
-/**
- * Exported for tests. Anything outside the script's contract is `unavailable`; with
- * `enforceGlobal: false` the global codes (4, 5) are outside it.
- */
+/** Exported for tests. Anything outside the script's contract is `unavailable`. */
 export function toGenerationReservation(
   result: unknown,
-  context: DecisionContext & { enforceGlobal: boolean },
+  context: DecisionContext,
 ): GenerationReservation {
-  const { tier, appStartMs, appMidpointMs, durationMs, enforceGlobal } = context;
+  const { tier, appStartMs, appMidpointMs, durationMs } = context;
   const unavailable = (errorKind: QuotaUnavailableKind): GenerationReservation => ({
     outcome: 'unavailable',
     tier,
@@ -494,10 +423,8 @@ export function toGenerationReservation(
         value >= dailyLimit ? dailyRetryAfterSeconds(nowMs) : undefined,
       );
     case 4:
-      if (!enforceGlobal) return unavailable('invalid-result');
       return limited('capacity-limited', 'minute', minuteRetryAfterSeconds(value, nowMs));
     case 5:
-      if (!enforceGlobal) return unavailable('invalid-result');
       return limited(
         'capacity-limited',
         'daily',
@@ -506,27 +433,4 @@ export function toGenerationReservation(
     default:
       return unavailable('invalid-result');
   }
-}
-
-/** TEMPORARY (removed in Task 3.5.4): maps to the original visitor-only `QuotaDecision`. */
-function toLegacyDecision(decision: GenerationReservation): QuotaDecision {
-  switch (decision.outcome) {
-    case 'reserved':
-    case 'unavailable':
-      return decision;
-    case 'visitor-limited':
-      return { ...decision, outcome: 'limited' };
-    case 'capacity-limited': // impossible with the global limits off: outside the contract
-      return {
-        outcome: 'unavailable',
-        tier: decision.tier,
-        errorKind: 'invalid-result',
-        durationMs: decision.durationMs,
-      };
-  }
-}
-
-/** TEMPORARY (removed in Task 3.5.4). Exported for tests: the compatibility-mode reply mapping. */
-export function toQuotaDecision(result: unknown, context: DecisionContext): QuotaDecision {
-  return toLegacyDecision(toGenerationReservation(result, { ...context, enforceGlobal: false }));
 }

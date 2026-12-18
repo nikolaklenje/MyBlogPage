@@ -47,12 +47,15 @@ export type ChatErrorCode = (typeof CHAT_ERROR_CODES)[number];
  * - Per-IP limiter (`rate_limited`): an ESTIMATE — the end of the limiter's current fixed
  *   window. Its sliding-window weighting can still reject a request sent at that time.
  * - Per-visitor quota (`rate_limited` or `daily_quota_exceeded`): exact on the Redis clock —
- *   when the oldest admitted request leaves the rolling minute, or 00:00 UTC. A retry at that
- *   time can still be rejected by the other limit or lose to a concurrent request.
+ *   when the blocking entry leaves the rolling minute (the oldest admitted request, unless
+ *   the log holds more entries than the limit, e.g. after a lowered limit), or 00:00 UTC. A
+ *   retry at that time can still be rejected by the other limit or lose to a concurrent
+ *   request.
  */
 export type ChatErrorResponse =
   | { error: string; code?: ChatErrorCode; retryAfterSeconds?: number }
-  | InputBudgetExceededResponse;
+  | InputBudgetExceededResponse
+  | CapacityExhaustedResponse;
 
 /**
  * 413 body when the provider-calculated preflight input count (server instructions + whole
@@ -66,4 +69,23 @@ export type InputBudgetExceededResponse = {
   error: 'Conversation too long';
   code: typeof INPUT_BUDGET_EXCEEDED_CODE;
   maxInputTokens: number;
+};
+
+/**
+ * 503 body when application-wide capacity is used up (shared by every visitor; not the
+ * visitor's own quota). Deliberately NOT a `ChatErrorCode`: it is not a 429, and the browser's
+ * 429 allowlist stays limited to the visitor's own limits. Every capacity rejection has this
+ * one schema and message whichever global limit (token counting or generation, minute or
+ * day) ran out, and never a counter or limit; two bodies are identical when their
+ * `retryAfterSeconds` match. Only the retry timing differs by window, so a client could infer
+ * at most minute vs day from its size. `retryAfterSeconds` mirrors the `Retry-After` header:
+ * exact on the Redis clock — when the blocking entry leaves the rolling minute, or 00:00 UTC
+ * — but other visitors may take that slot first.
+ */
+export const CAPACITY_EXHAUSTED_CODE = 'capacity_exhausted' as const;
+export const CAPACITY_EXHAUSTED_MESSAGE = 'The assistant is temporarily unavailable';
+export type CapacityExhaustedResponse = {
+  error: typeof CAPACITY_EXHAUSTED_MESSAGE;
+  code: typeof CAPACITY_EXHAUSTED_CODE;
+  retryAfterSeconds: number;
 };

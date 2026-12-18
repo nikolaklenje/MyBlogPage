@@ -34,7 +34,7 @@ async function load() {
   vi.resetModules();
   const admission = await import('@/library/rateLimit/chatAdmission');
   const quota = await import('@/library/rateLimit/chatQuota');
-  return { ...admission, reserveChatQuota: quota.reserveChatQuota };
+  return { ...admission, reserveGeneration: quota.reserveGeneration };
 }
 
 function parseScriptCall(command: RedisCommand) {
@@ -89,11 +89,11 @@ describe('admitTokenCount (real SDK, fake Upstash)', () => {
     ]);
   });
 
-  it('uses exactly the visitor keys that reserveChatQuota reserves', async () => {
-    const { admitTokenCount, reserveChatQuota } = await load();
+  it('uses exactly the visitor keys that reserveGeneration reserves', async () => {
+    const { admitTokenCount, reserveGeneration } = await load();
     await admitTokenCount(USER);
     fake.handler = reply([1, NOW, 1]);
-    await reserveChatQuota(USER);
+    await reserveGeneration(USER);
     const admission = parseScriptCall(fake.commands[0]).keys.slice(0, 4);
     const reservation = parseScriptCall(fake.commands[1]).keys.slice(0, 4);
     expect(admission).toEqual(reservation);
@@ -366,8 +366,8 @@ describe('fake Upstash admission model (contract)', () => {
   });
 
   it('reports the visitor’s own limits without writing, and reserves nothing for them', async () => {
-    const { admitTokenCount, reserveChatQuota } = await load();
-    for (let i = 0; i < 2; i++) expect((await reserveChatQuota(ANON)).outcome).toBe('reserved');
+    const { admitTokenCount, reserveGeneration } = await load();
+    for (let i = 0; i < 2; i++) expect((await reserveGeneration(ANON)).outcome).toBe('reserved');
     const before = structuredClone([...fake.quota.minutes]);
 
     expect(await admitTokenCount(ANON)).toMatchObject({

@@ -11,13 +11,18 @@
  *            (`helpers/apiServer.ts` — NOT Next.js or a Vercel deployment); `countChatTokens`
  *            → Gemini `countTokens`; `streamText` → Gemini `streamGenerateContent` with the
  *            route's own settings (tier output cap, minimal thinking, `maxRetries: 0`); the IP
- *            limiter and the quota script on the real Upstash database.
+ *            limiter, the count admission and the generation reservation scripts on the real
+ *            Upstash database.
  * Simulated: the client IP (`x-real-ip` with VERCEL=1/VERCEL_ENV=preview stubbed in-process);
  *            the AUTHENTICATED identity (a sentinel bearer token maps to a random user ID — no
  *            Supabase test account is configured, so genuine Supabase sessions are NOT covered).
  *            Anonymous requests take the real `verifyIdentity` path, which makes no network
  *            call when there is no Authorization header.
- * Pinned:    the Redis key namespace (`nicode:test`) and a random per-run HMAC secret.
+ * Pinned:    the Redis key namespace — ONE random scope per suite execution
+ *            (`nicode:test:gem<12 hex>`, shared by all its scenarios) — and a random per-run
+ *            HMAC secret. The route enforces application-wide counting and generation limits
+ *            whose counters live under the namespace, so random identities alone would not keep
+ *            two concurrent executions apart; their scopes do.
  *
  * Cost bound, enforced before anything is sent (a refused call is never forwarded):
  *   at most 4 `countTokens` + 2 streaming generations (`GEMINI_BUDGET`) — and 0 non-streaming
@@ -29,7 +34,8 @@
  *   outgoing request is classified by exact parsed origin, and only URL strings or URL objects
  *   are accepted (never a `Request`). Gemini: exact endpoints of the pinned model, POST only,
  *   budget, output cap. Upstash: the configured database's exact origin and command path (no
- *   /pipeline), POST, allowlisted commands, keys inside `nicode:test:`. Local: only the test
+ *   /pipeline), POST, allowlisted commands, keys inside this execution's scope (never another
+ *   scope's, nor the bare `nicode:test:` namespace). Local: only the test
  *   server's `/api/chat`. Redirects are never followed. Anything else is refused. Cleanup
  *   deletes exactly the keys this suite sent — never a pattern or FLUSH.
  * Output: counts, statuses and timings only — never content, keys, IPs, IDs or provider text.
@@ -42,6 +48,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createGeminiLiveFetch, LiveFetchRefusedError } from '@/__tests__/helpers/geminiLiveFetch';
 import {
   classifyLiveDestination,
+  createLiveTestScope,
   createUpstashLiveFetch,
   LiveNetworkRefusedError,
 } from '@/__tests__/helpers/liveNetworkGuard';
@@ -59,6 +66,8 @@ import { getRedisClient } from '@/library/redis/client';
 const enabled = process.env.RUN_GEMINI_LIVE_TESTS === '1';
 const GEMINI_BUDGET = { countTokens: 4, generate: 0, stream: 2 };
 const TEST_NAMESPACE = 'nicode:test';
+/** This execution's own key scope: every scenario shares it; no other execution can. */
+const SUITE_NAMESPACE = createLiveTestScope('gem');
 
 const shared = vi.hoisted(() => ({
   /** `Authorization: Bearer <prefix><uuid>` → a SIMULATED authenticated user. Test-only. */
@@ -67,10 +76,19 @@ const shared = vi.hoisted(() => ({
 
 // Test-only namespace: the route runs with NODE_ENV=development (its guard is kept), which
 // would otherwise put keys under `nicode:development`, where real development counters live.
+// Set once below to this execution's scope; reading it earlier is a bug, so it fails loudly.
+const suiteScope = vi.hoisted(() => ({ current: '' }));
 vi.mock('@/library/rateLimit/keys', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/rateLimit/keys')>();
-  return { ...actual, getKeyNamespace: () => 'nicode:test' };
+  return {
+    ...actual,
+    getKeyNamespace: () => {
+      if (!suiteScope.current) throw new Error('live suite scope not set');
+      return suiteScope.current;
+    },
+  };
 });
+suiteScope.current = SUITE_NAMESPACE;
 
 vi.mock('@/library/auth/verifyIdentity', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/auth/verifyIdentity')>();
@@ -97,7 +115,8 @@ type NetCall = {
   service: 'gemini' | 'upstash';
   /** Gemini endpoint kind, or the Redis command. */
   name: string;
-  kind: 'countTokens' | 'stream' | 'ip-limiter' | 'quota' | 'other';
+  /** `admission`: the count admission script; `quota`: the generation reservation script. */
+  kind: 'countTokens' | 'stream' | 'ip-limiter' | 'admission' | 'quota' | 'other';
   start: number;
   /** Response headers received (a stream's body continues after this). */
   end: number;
@@ -117,11 +136,13 @@ let gemini: ReturnType<typeof createGeminiLiveFetch> | undefined;
 let upstash: ReturnType<typeof createUpstashLiveFetch> | undefined;
 
 const redisKind = (keys: string[]): NetCall['kind'] =>
-  keys.some((key) => key.includes(':quota:chat:'))
-    ? 'quota'
-    : keys.some((key) => key.includes(':rl:chat:ip'))
-      ? 'ip-limiter'
-      : 'other';
+  keys.some((key) => key.includes(':quota:chat:global:count:'))
+    ? 'admission'
+    : keys.some((key) => key.includes(':quota:chat:'))
+      ? 'quota'
+      : keys.some((key) => key.includes(':rl:chat:ip'))
+        ? 'ip-limiter'
+        : 'other';
 
 /** Reads only the numeric output cap from a Gemini request body (the body is never kept). */
 function sentOutputCap(init?: RequestInit): number | undefined {
@@ -143,7 +164,7 @@ function installNetworkGuard(serverOrigin: () => string) {
   gemini = createGeminiLiveFetch(GEMINI_BUDGET, realFetch);
   upstash = createUpstashLiveFetch({
     restUrl: upstashRestUrl,
-    namespace: TEST_NAMESPACE,
+    namespace: SUITE_NAMESPACE, // this execution's scope only
     allowedCommands: ALLOWED_REDIS,
     forward: realFetch,
   });
@@ -345,8 +366,9 @@ function measure(sample: Sample, extra: Record<string, unknown>) {
     'count ms (client)': extra.countMs,
     'count HTTP ms': round(duration(callsOf(sample, 'countTokens'))),
     'IP limiter ms': round(duration(callsOf(sample, 'ip-limiter'))),
-    'quota ms': round(duration(callsOf(sample, 'quota'))),
-    'admission ms': round(stream ? stream.start - sample.startedAt : undefined),
+    'count admission ms': round(duration(callsOf(sample, 'admission'))),
+    'reservation ms': round(duration(callsOf(sample, 'quota'))),
+    'until stream ms': round(stream ? stream.start - sample.startedAt : undefined),
     'Gemini stream headers ms': round(stream ? stream.end - stream.start : undefined),
     'first text ms': round(sample.firstTextMs),
     'total ms': round(sample.totalMs),
@@ -453,14 +475,18 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
     expect(sample.status).toBe(200);
     expect(sample.body.includes('"type":"text-delta"'), 'stream carried text').toBe(true);
     expect(sample.body.includes('"type":"error"'), 'stream reported an error').toBe(false);
-    // Order on the wire: IP limiter → countTokens → one quota reservation → Gemini stream.
+    // Order on the wire: IP limiter → count admission → countTokens → one generation
+    // reservation → Gemini stream.
     const [limiter] = callsOf(sample, 'ip-limiter');
+    const admission = callsOf(sample, 'admission');
     const [count] = callsOf(sample, 'countTokens');
     const quota = callsOf(sample, 'quota');
     const stream = callsOf(sample, 'stream');
+    expect(admission.filter((c) => c.name === 'evalsha')).toHaveLength(1);
     expect(quota.filter((c) => c.name === 'evalsha')).toHaveLength(1);
     expect(stream).toHaveLength(1);
-    expect(limiter.end).toBeLessThanOrEqual(count.start);
+    expect(limiter.end).toBeLessThanOrEqual(admission[0].start);
+    expect(admission.at(-1)?.end ?? Infinity).toBeLessThanOrEqual(count.start);
     expect(count.end).toBeLessThanOrEqual(quota[0].start);
     expect(quota.at(-1)?.end ?? Infinity).toBeLessThanOrEqual(stream[0].start);
     expect(stream[0].status).toBe(200);
@@ -498,7 +524,8 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
       maxInputTokens,
     };
     expect(isDeepStrictEqual(parseJson(sample.body), expected), 'exact 413 body').toBe(true);
-    expect(callsOf(sample, 'quota')).toHaveLength(0); // no reservation attempted
+    expect(callsOf(sample, 'admission').length).toBeGreaterThanOrEqual(1); // admitted, counted…
+    expect(callsOf(sample, 'quota')).toHaveLength(0); // …but no reservation attempted
     expect(callsOf(sample, 'stream')).toHaveLength(0); // no generation
     const state = await quotaState(subject);
     expect(state).toEqual({ minuteEntries: 0, dayCount: 0 });
