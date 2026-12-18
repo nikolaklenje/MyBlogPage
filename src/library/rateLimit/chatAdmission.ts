@@ -7,7 +7,14 @@ import {
   getKeyNamespace,
   readPseudonymSecret,
 } from '@/library/rateLimit/keys';
-import { dayKey, getChatQuotaKeyBase, minuteKey, utcDay } from '@/library/rateLimit/chatQuota';
+import {
+  dailyRetryAfterSeconds,
+  dayKey,
+  getChatQuotaKeyBase,
+  minuteKey,
+  minuteRetryAfterSeconds,
+  utcDay,
+} from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject, QuotaUnavailableKind } from '@/library/rateLimit/chatQuota';
 import { CHAT_GLOBAL_POLICY, CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
 import type { ChatQuotaTier } from '@/library/rateLimit/policy';
@@ -29,8 +36,6 @@ import type { ChatQuotaTier } from '@/library/rateLimit/policy';
  *
  * Fail closed: anything that is not a validated reply is `unavailable`, never `admitted`.
  */
-
-const DAY_MS = 86_400_000;
 
 export type CountAdmissionDecision =
   | {
@@ -311,19 +316,12 @@ export function toAdmissionDecision(
     return unavailable('invalid-result');
   }
 
-  const windowMs = CHAT_QUOTA_POLICY.minuteWindowMs;
   const clockSkewMs = Math.round(nowMs - appMidpointMs);
   const visitorDaily = CHAT_QUOTA_POLICY.tiers[tier].messagesPerDay;
   const globalDaily = CHAT_GLOBAL_POLICY.counting.requestsPerDay;
 
-  /** When the blocking entry leaves the window; a Redis clock step back is capped at a window. */
-  const minuteRetry = (entryMs: number): number | undefined => {
-    const retryMs = entryMs + windowMs - nowMs;
-    if (retryMs <= 0 || retryMs > 2 * windowMs) return undefined;
-    return Math.min(Math.ceil(retryMs / 1000), windowMs / 1000);
-  };
-  /** Until 00:00 UTC on the Redis clock: in (0, 1 day]. */
-  const dailyRetry = () => Math.ceil(((utcDay(nowMs) + 1) * DAY_MS - nowMs) / 1000);
+  const minuteRetry = (entryMs: number) => minuteRetryAfterSeconds(entryMs, nowMs);
+  const dailyRetry = () => dailyRetryAfterSeconds(nowMs);
   const limited = (
     outcome: 'visitor-limited' | 'capacity-limited',
     limit: 'minute' | 'daily',

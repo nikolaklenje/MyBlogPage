@@ -63,7 +63,7 @@ afterEach(() => {
 });
 
 describe('reserveChatQuota (real SDK, fake Upstash)', () => {
-  it('runs one EVALSHA with the minute key and the three candidate day keys', async () => {
+  it('runs one EVALSHA with the visitor and global generation minute and candidate day keys', async () => {
     const { reserveChatQuota } = await loadQuota();
 
     const decision = await reserveChatQuota(ANON);
@@ -76,6 +76,11 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
       `${base}:day:2026-11-28`,
       `${base}:day:2026-11-29`,
       `${base}:day:2026-11-30`,
+      // Declared in compatibility mode too, but never read or written there.
+      'nicode:test:quota:chat:global:gen:min',
+      'nicode:test:quota:chat:global:gen:day:2026-11-28',
+      'nicode:test:quota:chat:global:gen:day:2026-11-29',
+      'nicode:test:quota:chat:global:gen:day:2026-11-30',
     ]);
   });
 
@@ -159,7 +164,8 @@ describe('reserveChatQuota (real SDK, fake Upstash)', () => {
     await reserveChatQuota(ANON);
 
     const { keys, args } = parseScriptCall(fake.commands[0]);
-    expect(keys.slice(1).map((key) => key.slice(-10))).toEqual(days);
+    expect(keys.slice(1, 4).map((key) => key.slice(-10))).toEqual(days);
+    expect(keys.slice(5).map((key) => key.slice(-10))).toEqual(days);
     expect(args[3]).toBe(String(now)); // the app start time, in ms
   });
 
