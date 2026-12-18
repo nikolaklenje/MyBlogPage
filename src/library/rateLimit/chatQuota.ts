@@ -108,7 +108,10 @@ export type QuotaDecision =
       tier: ChatQuotaTier;
       /** `daily` takes precedence: an exhausted day is reported even if the minute is full. */
       limit: 'minute' | 'daily';
-      /** Exact, on the Redis clock: when the oldest entry leaves the window / 00:00 UTC. */
+      /**
+       * Exact, on the Redis clock: when the blocking entry leaves the window (the oldest
+       * unless the log holds more than the limit, e.g. after a lowered limit) / 00:00 UTC.
+       */
       retryAfterSeconds: number;
       clockSkewMs: number;
       durationMs: number;
@@ -157,7 +160,9 @@ export type QuotaDecision =
  * before any write, and an ordinary rejection writes nothing. The first writes are the two day
  * counters (SET with EXAT: value and expiry in one command), so any later failure — e.g. a
  * duplicate reservation ID, {13} — can only over-count, and every non-{1} reply is a refusal:
- * no generation is ever admitted without both reservations.
+ * no generation is ever admitted without both reservations. Each minute-log ZADD is followed
+ * immediately by that log's trim and PEXPIRE, so every key the script writes has a TTL even
+ * when it stops part-way (PR #76 review).
  */
 /** Exported for the live suite (argument validation and partial-failure checks on real Redis). */
 export const RESERVE_SCRIPT = `
@@ -232,19 +237,19 @@ if global then
 end
 
 -- 3. Reserve both together. Day counters first: a later failure can only over-count.
+-- Each minute-log insert is followed at once by its trim and expiry, so a later failure
+-- never leaves a log without a TTL (a log the visitor ZADD just created, for one).
+local function insert(key)
+  if redis.call('ZADD', key, 'NX', nowMs, reservationId) == 0 then return false end
+  redis.call('ZREMRANGEBYSCORE', key, '-inf', windowStart)
+  redis.call('PEXPIRE', key, windowMs)
+  return true
+end
 local expireAt = (day + 1) * 86400
 redis.call('SET', visitorDayKey, used + 1, 'EXAT', expireAt)
 if global then redis.call('SET', globalDayKey, gUsed + 1, 'EXAT', expireAt) end
-if redis.call('ZADD', KEYS[1], 'NX', nowMs, reservationId) == 0 then return {13, nowMs} end
-if global and redis.call('ZADD', KEYS[5], 'NX', nowMs, reservationId) == 0 then
-  return {13, nowMs}
-end
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', windowStart)
-redis.call('PEXPIRE', KEYS[1], windowMs)
-if global then
-  redis.call('ZREMRANGEBYSCORE', KEYS[5], '-inf', windowStart)
-  redis.call('PEXPIRE', KEYS[5], windowMs)
-end
+if not insert(KEYS[1]) then return {13, nowMs} end
+if global and not insert(KEYS[5]) then return {13, nowMs} end
 return {1, nowMs, used + 1}
 `;
 

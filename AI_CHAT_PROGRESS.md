@@ -8,9 +8,46 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
 - **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**, **3.4.4 token-budget enforcement in `/api/chat` (Session 25; reviewed, approved and merged into `dev` through PR #73)**, **3.4.5 frontend token-budget verification and opt-in live Gemini verification (Sessions 26–27; reviewed, approved and merged into `dev` through PR #74)**. Task 3.4 is complete. **3.5.1 aggregate abuse protection research and architecture (Session 28; reviewed and approved with adjustments)**, **3.5.2 global counting policy and atomic pre-count admission (Sessions 29–30; reviewed, approved and merged into `dev` through PR #75)**.
-- **Done (pending review):** Task 3.5.3, atomic global generation quota reservation (Session 31, branch `feature/ai-chat-global-generation-quota`, local and uncommitted). `/api/chat` still uses the compatibility path: no global limit is enforced by the route yet.
-- **Next:** review of Task 3.5.3. Then Task 3.5.4 (route integration) waits for approval. Then Task 3.5.3 (global generation limits inside the visitor reservation script) waits for approval. `/api/chat` stays **development only**.
+- **In review:** Task 3.5.3, atomic global generation quota reservation (Session 31), is in **PR #76** (branch `feature/ai-chat-global-generation-quota`). The review approved the architecture subject to two findings; both are fixed in Session 32 and await follow-up review. `/api/chat` still uses the compatibility path: no global limit is enforced by the route yet.
+- **Next:** follow-up review of PR #76. Then Task 3.5.4 (route integration) waits for approval. `/api/chat` stays **development only**.
 - **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-17 — Session 32 (PR #76 review follow-ups)
+
+The review approved the Task 3.5.3 architecture subject to two findings. No route, policy-value or dependency change; no Gemini requests.
+
+### 1. Minute-log expiry on a partial failure (`chatQuota.ts`)
+
+**Problem:** both ZADDs ran before either minute log got its trim and PEXPIRE. When the visitor ZADD succeeded and the global ZADD then hit a duplicate reservation ID (`{13}`), the script returned before the visitor log's PEXPIRE. A minute log the script had just created was left **without a TTL** (PTTL −1), a key that would never expire.
+
+**Fix:** a local `insert(key)` helper runs ZADD NX and, only if that succeeded, ZREMRANGEBYSCORE and PEXPIRE on the same log. The visitor log goes through it first, then (global mode) the global log. A failed ZADD inserted nothing into a log that already existed with its own TTL, so it needs no expiry. Unchanged: all four checks before any write, precedence, day counters written first (SET … EXAT), fail closed on every non-`{1}` reply, conservative over-counting, compatibility mode, 14 / 8 commands and 1 HTTP request per call. The fake already inserted and trimmed one log at a time (it does not model TTLs); a comment now says so.
+
+**Regression test** (`reserveGeneration.live.test.ts`, duplicate ID in the global log, real Redis): it now also asserts the visitor minute key did not exist beforehand, the reply is `{13}`, the counters are over-counted exactly as before (visitor day 1, visitor log 1 entry, global day 1, global log only the seed), and the new visitor log has 0 < PTTL ≤ 60,000 ms.
+
+- Against the previous script: **fails** (`expected -1 to be greater than 0`).
+- With the fix: **passes**.
+
+### 2. Documentation cleanup
+
+- Status: Task 3.5.3 is in PR #76 awaiting follow-up review (was "local and uncommitted"). The repeated 3.5.3 line in Current status and the duplicated 3.5.4/3.5.5/3.6 items in Next session are removed.
+- `fakeUpstash.ts`: the duplicated reservation-model doc comment is removed.
+- `chatQuota.ts`: the legacy `QuotaDecision` Retry-After comment now says "the blocking entry" (the oldest unless a lowered limit leaves more entries than the limit), not "the oldest entry".
+
+### Results
+
+| Check                                           | Result                                                                                        |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `reserveGeneration.live` (3 consecutive runs)   | **33/33** each; 821 keys recorded, 0 remaining, 0 isolation violations; still 1 HTTP per call |
+| `yarn test`                                     | **770/770**                                                                                   |
+| `yarn test:live` (Gemini disabled)              | **120 passed, 8 skipped** (the Auth test-account skip and 7 opt-in Gemini tests)              |
+| `yarn tsc --noEmit` / `tsc -p scripts/research` | pass / pass                                                                                   |
+| Prettier                                        | pass, except the pre-existing `scripts/jobscout/seen.json`                                    |
+
+### Remaining limitations
+
+Those of Session 31. A global log _seeded without a TTL_ by something other than this script would still have none after a failed global ZADD; the script never creates such a key, and the live suite's seeds are removed by exact-key cleanup.
 
 ---
 
@@ -38,7 +75,7 @@ The visitor reservation script now also checks and reserves the application-wide
 ### 3. Atomicity and failure handling
 
 - All reads and validation for all four limits come before the first write (GET / ZCOUNT / ZRANGEBYSCORE raise WRONGTYPE before any write). An ordinary rejection writes nothing to either quota.
-- Writes: both day counters first (SET … EXAT), then the visitor's ZADD NX, then the global ZADD NX, then trims and PEXPIRE. Lua does not roll back, so a later failure (a duplicate reservation ID → `{13}`) leaves only over-counts, and every non-`{1}` reply is a refusal: a generation is never admitted without both reservations (verified live with a seeded duplicate ID in the global log).
+- Writes: both day counters first (SET … EXAT), then the visitor's ZADD NX with its trim and PEXPIRE, then the global ZADD NX with its trim and PEXPIRE (order corrected in Session 32). Lua does not roll back, so a later failure (a duplicate reservation ID → `{13}`) leaves only over-counts, and every non-`{1}` reply is a refusal: a generation is never admitted without both reservations (verified live with a seeded duplicate ID in the global log).
 - Unchanged: the 1 s operation deadline, no automatic retries, no refunds, server-generated UUIDs, the test clock refused outside `NODE_ENV=test`, strict reply validation (in compatibility mode the global codes are out of contract), sanitized error kinds.
 
 ### 4. TypeScript contract
@@ -2466,8 +2503,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Review of Session 31 (Task 3.5.3: atomic global generation quota reservation).
-2. **After approval only:** Task 3.5.4 — route integration: call `admitTokenCount()` before `countTokens` and `reserveGeneration()` instead of `reserveChatQuota()`, map `capacity-limited` to 503 `capacity_exhausted` with Retry-After, then delete the compatibility path (`reserveChatQuota`, `QuotaDecision`, `toQuotaDecision`, the script's `enforceGlobal`). Then 3.5.5: optional frontend copy and live route verification. Task 3.6: spend control and the emergency disable switch. Then 3.5.4: route integration (admission before `countTokens`, 503 `capacity_exhausted`), and 3.5.5: optional frontend copy and live route verification. Task 3.6: spend control and the emergency disable switch.
+1. Follow-up review of PR #76 (Task 3.5.3, Session 31) with the Session 32 review fixes.
+2. **After approval only:** Task 3.5.4 — route integration: call `admitTokenCount()` before `countTokens` and `reserveGeneration()` instead of `reserveChatQuota()`, map `capacity-limited` to 503 `capacity_exhausted` with Retry-After, then delete the compatibility path (`reserveChatQuota`, `QuotaDecision`, `toQuotaDecision`, the script's `enforceGlobal`). Then 3.5.5: optional frontend copy and live route verification. Task 3.6: spend control and the emergency disable switch.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 

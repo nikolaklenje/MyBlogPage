@@ -95,7 +95,6 @@ export function installFakeUpstash() {
   };
 
   /** The reservation script's contract, mirrored step by step (same order of checks). */
-  /** The reservation script's contract, mirrored step by step (same order of checks). */
   const quotaScript: Handler = (command) => {
     // ["evalsha" | "eval", sha | script, 8, vMin, vDay−1, vDay, vDay+1, gMin, gDay−1..+1,
     //  ...ARGV(10): perMinute, perDay, windowMs, appStart, id, timeOverride, maxSkew,
@@ -157,6 +156,7 @@ export function installFakeUpstash() {
 
     quota.days.set(visitorDayKey, used + 1);
     if (global) quota.days.set(globalDayKey, gUsed + 1);
+    // Per log, as in the script: insert, then trim (and, in Redis, PEXPIRE) before the next.
     for (const key of global ? [keys[0], keys[4]] : [keys[0]]) {
       const log = quota.minutes.get(key) ?? new Map<string, number>();
       if (log.has(reservationId)) return reply([13, nowMs]);

@@ -582,6 +582,7 @@ describe('combined generation reservation script (live Upstash)', () => {
       const keys = t.scriptKeys(subject);
       const id = randomUUID();
       await t.redis.zadd(t.gen.minute, { score: t.sim.noon - 1_000, member: id });
+      expect(await t.redis.exists(t.visitorKeys(subject).minute)).toBe(0); // created by the script
 
       expect(await t.redis.eval(t.RESERVE_SCRIPT, keys, t.scriptArgs(t.sim.noon, id))).toEqual([
         13,
@@ -592,6 +593,10 @@ describe('combined generation reservation script (live Upstash)', () => {
       expect(Number(await t.redis.get(t.visitorKeys(subject).day(t.sim.day)))).toBe(1);
       expect(await t.redis.zcard(t.visitorKeys(subject).minute)).toBe(1);
       expect(await t.genState(t.sim.day)).toEqual({ day: 1, minute: 1 }); // the seed only
+      // ...but the visitor's new minute log still expires (PR #76 review): never PTTL −1.
+      const pttl = await t.redis.pttl(t.visitorKeys(subject).minute);
+      expect(pttl).toBeGreaterThan(0);
+      expect(pttl).toBeLessThanOrEqual(60_000);
     });
 
     it('a duplicate ID in the visitor log: refused before the global log is touched', async () => {
