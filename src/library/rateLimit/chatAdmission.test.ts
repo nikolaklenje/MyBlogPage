@@ -95,7 +95,7 @@ describe('admitTokenCount (real SDK, fake Upstash)', () => {
     fake.handler = reply([1, NOW, 1]);
     await reserveChatQuota(USER);
     const admission = parseScriptCall(fake.commands[0]).keys.slice(0, 4);
-    const reservation = parseScriptCall(fake.commands[1]).keys;
+    const reservation = parseScriptCall(fake.commands[1]).keys.slice(0, 4);
     expect(admission).toEqual(reservation);
   });
 

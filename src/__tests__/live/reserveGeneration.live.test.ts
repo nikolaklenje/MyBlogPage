@@ -1,0 +1,679 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createUpstashLiveFetch,
+  LiveNetworkRefusedError,
+} from '@/__tests__/helpers/liveNetworkGuard';
+import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
+
+/**
+ * Live checks of the combined generation reservation script (`chatQuota.ts`, Task 3.5.3:
+ * visitor limits + global generation limits, reserved together) against the real Upstash
+ * database (`yarn test:live`). Atomicity under real concurrency, rolling windows, UTC
+ * rollover, expiry, state validation and partial failures are verified here; the unit suites
+ * only run the TypeScript side against a fake.
+ *
+ * Isolation (as in `chatAdmission.live.test.ts`): every test runs under its own random key
+ * scope (`nicode:test:gen<hex>`, a test-only mock of `getKeyNamespace`), so the global
+ * counters are fresh per test and parallel runs never share them. All Redis traffic goes
+ * through `createUpstashLiveFetch` (exact origin and path, command allowlist, keys inside
+ * `nicode:test:`, no redirects); exactly the recorded keys are deleted after the suite.
+ * Clocks: most tests freeze the app clock and pass the test-only script time on SIM_DAY (two
+ * UTC days after Redis's date); concurrency and TTL tests also run on Redis TIME and handle a
+ * straddled 00:00 UTC explicitly. Output: counts and timings only.
+ */
+
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const TEST_PREFIX = 'nicode:test';
+const ALLOWED = new Set([
+  'evalsha',
+  'eval',
+  'time',
+  'get',
+  'set',
+  'zadd',
+  'zcard',
+  'zrange',
+  'ttl',
+  'pttl',
+  'del',
+  'exists',
+]);
+
+const scope = vi.hoisted(() => ({ current: 'nicode:test' }));
+vi.mock('@/library/rateLimit/keys', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/library/rateLimit/keys')>();
+  return { ...actual, getKeyNamespace: () => scope.current };
+});
+
+const anon = (): QuotaSubject => ({
+  tier: 'anonymous',
+  ipSubject: `2001:db8:${randomBytes(2).toString('hex')}:${randomBytes(2).toString('hex')}::/64`,
+});
+const user = (): QuotaSubject => ({ tier: 'authenticated', userId: randomUUID() });
+const round = (ms: number) => Math.round(ms * 10) / 10;
+const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+const tally = (decisions: { outcome: string; limit?: string }[]) =>
+  decisions.reduce<Record<string, number>>((acc, d) => {
+    const key = d.limit ? `${d.outcome}:${d.limit}` : d.outcome;
+    acc[key] = (acc[key] ?? 0) + 1;
+    return acc;
+  }, {});
+
+// --- Network guard (installed once; keys recorded for exact cleanup) -------------------------
+
+const net = { http: 0, commands: [] as string[], violations: 0 };
+let guard: ReturnType<typeof createUpstashLiveFetch> | undefined;
+const realFetch = globalThis.fetch;
+
+function installGuard() {
+  guard ??= createUpstashLiveFetch({
+    restUrl: process.env.UPSTASH_REDIS_REST_URL?.trim() ?? '',
+    namespace: TEST_PREFIX,
+    allowedCommands: ALLOWED,
+    forward: (input, init) => {
+      net.http++;
+      return realFetch(input, init);
+    },
+  });
+  const send = guard.send;
+  vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+    try {
+      const { command, response } = await send(input, init);
+      net.commands.push(command.name);
+      return response;
+    } catch (error) {
+      if (error instanceof LiveNetworkRefusedError) net.violations++;
+      throw error;
+    }
+  });
+}
+
+async function withAppClock<T>(ms: number, fn: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ['Date'], now: ms });
+  try {
+    return await fn();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+async function load() {
+  vi.resetModules();
+  const quota = await import('@/library/rateLimit/chatQuota');
+  const admission = await import('@/library/rateLimit/chatAdmission');
+  const { getRedisClient } = await import('@/library/redis/client');
+  const redis = getRedisClient();
+  const secret = Buffer.from(process.env.RATE_LIMIT_IP_HMAC_SECRET ?? '', 'base64');
+  const { minuteKey, dayKey, utcDay } = quota;
+
+  const redisNowMs = async () => {
+    const [seconds, micros] = await redis.time();
+    return seconds * 1000 + Math.floor(micros / 1000);
+  };
+  const visitorKeys = (subject: QuotaSubject) => {
+    const base = quota.getChatQuotaKeyBase(subject, secret);
+    if (!base) throw new Error('invalid test subject');
+    return { minute: minuteKey(base), day: (day: number) => dayKey(base, day) };
+  };
+  const genBase = quota.getGlobalGenerationKeyBase();
+  const gen = { minute: minuteKey(genBase), day: (day: number) => dayKey(genBase, day) };
+  const countBase = admission.getGlobalCountKeyBase();
+  const count = { minute: minuteKey(countBase), day: (day: number) => dayKey(countBase, day) };
+
+  const simDay = utcDay(await redisNowMs()) + 2;
+  const sim = { day: simDay, noon: simDay * DAY_MS + 12 * HOUR_MS, start: simDay * DAY_MS };
+  /** Both clocks at `ms`. */
+  const simReserve = (subject: QuotaSubject, ms: number) =>
+    withAppClock(ms, () => quota.reserveGeneration(subject, { scriptTimeMs: ms }));
+  const simReserveAll = (subjects: QuotaSubject[], times: number[], appMs = times[0]) =>
+    withAppClock(appMs, () =>
+      Promise.all(subjects.map((s, i) => quota.reserveGeneration(s, { scriptTimeMs: times[i] }))),
+    );
+  const visitorState = async (subject: QuotaSubject, day: number) => {
+    const keys = visitorKeys(subject);
+    return {
+      day: await redis.get(keys.day(day)),
+      minute: await redis.zrange(keys.minute, 0, -1, { withScores: true }),
+    };
+  };
+  const genState = async (day: number) => ({
+    day: Number((await redis.get(gen.day(day))) ?? 0),
+    minute: await redis.zcard(gen.minute),
+  });
+  /** The script's declared keys for a subject on SIM_DAY (for direct EVAL checks). */
+  const scriptKeys = (subject: QuotaSubject) => {
+    const v = visitorKeys(subject);
+    const days = [sim.day - 1, sim.day, sim.day + 1];
+    return [v.minute, ...days.map(v.day), gen.minute, ...days.map(gen.day)];
+  };
+  const scriptArgs = (ms: number, id = randomUUID(), enforce = '1') => [
+    '2',
+    '5',
+    '60000',
+    String(ms),
+    id,
+    String(ms),
+    '86400000',
+    '10',
+    '100',
+    enforce,
+  ];
+  const seed = { ex: 3_600 }; // seeds expire even if cleanup never ran
+
+  return {
+    ...quota,
+    admitTokenCount: admission.admitTokenCount,
+    redis,
+    redisNowMs,
+    visitorKeys,
+    gen,
+    count,
+    sim,
+    simReserve,
+    simReserveAll,
+    visitorState,
+    genState,
+    scriptKeys,
+    scriptArgs,
+    seed,
+  };
+}
+
+beforeEach(() => {
+  vi.stubEnv('NODE_ENV', 'test');
+  scope.current = `${TEST_PREFIX}:gen${randomBytes(6).toString('hex')}`;
+  installGuard();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+afterAll(async () => {
+  installGuard(); // cleanup goes through the same guard
+  let remaining = Number.NaN;
+  const keys = [...(guard?.keys ?? [])];
+  try {
+    const { redis } = await load();
+    for (let i = 0; i < keys.length; i += 50) await redis.del(...keys.slice(i, i + 50));
+    remaining = 0;
+    for (let i = 0; i < keys.length; i += 50) {
+      remaining += await redis.exists(...keys.slice(i, i + 50));
+    }
+    console.info('[generation live] cleanup', {
+      keysRecorded: keys.length,
+      remaining,
+      isolationViolations: net.violations,
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(remaining, 'test keys remain after cleanup').toBe(0);
+  expect(net.violations, 'isolation violations').toBe(0);
+});
+
+describe('combined generation reservation script (live Upstash)', () => {
+  describe('concurrency', () => {
+    it('Redis clock: 30 distinct visitors at once → exactly 10 reserved, each counted once', async () => {
+      const t = await load();
+      const subjects = Array.from({ length: 30 }, anon);
+      const before = await t.redisNowMs();
+      const decisions = await Promise.all(subjects.map((s) => t.reserveGeneration(s)));
+      const after = await t.redisNowMs();
+
+      expect(tally(decisions)).toEqual({ reserved: 10, 'capacity-limited:minute': 20 });
+      expect(await t.redis.zcard(t.gen.minute)).toBe(10); // rolling: exact across midnight too
+      const reservedSubjects = subjects.filter((_, i) => decisions[i].outcome === 'reserved');
+      const rejectedSubjects = subjects.filter((_, i) => decisions[i].outcome !== 'reserved');
+      for (const s of reservedSubjects) {
+        expect(await t.redis.zcard(t.visitorKeys(s).minute)).toBe(1);
+      }
+      for (const s of rejectedSubjects) {
+        expect(await t.redis.exists(t.visitorKeys(s).minute)).toBe(0); // nothing written
+      }
+      if (t.utcDay(before) === t.utcDay(after)) {
+        const day = t.utcDay(after);
+        expect(Number(await t.redis.get(t.gen.day(day)))).toBe(10);
+        for (const s of reservedSubjects) {
+          expect(Number(await t.redis.get(t.visitorKeys(s).day(day)))).toBe(1);
+        }
+        for (const s of rejectedSubjects) {
+          expect(await t.redis.exists(t.visitorKeys(s).day(day))).toBe(0);
+        }
+      } else {
+        console.info('[generation live] straddled 00:00 UTC; day counts not asserted exactly');
+      }
+    });
+
+    it('mixed anonymous and authenticated visitors share the same global capacity', async () => {
+      const t = await load();
+      const subjects = Array.from({ length: 16 }, (_, i) => (i % 2 === 0 ? anon() : user()));
+      const decisions = await t.simReserveAll(
+        subjects,
+        subjects.map(() => t.sim.noon),
+      );
+      expect(tally(decisions)).toEqual({ reserved: 10, 'capacity-limited:minute': 6 });
+      expect(await t.genState(t.sim.day)).toEqual({ day: 10, minute: 10 });
+      const tiers = decisions.flatMap((d) => (d.outcome === 'reserved' ? [d.tier] : []));
+      expect(new Set(tiers).size).toBe(2); // both tiers drew on the one pool
+    });
+
+    it('global day at 97 of 100: 20 concurrent distinct visitors reserve exactly 3', async () => {
+      const t = await load();
+      await t.redis.set(t.gen.day(t.sim.day), '97', t.seed);
+      const decisions = await t.simReserveAll(
+        Array.from({ length: 20 }, anon),
+        Array.from({ length: 20 }, () => t.sim.noon),
+      );
+      expect(tally(decisions)).toEqual({ reserved: 3, 'capacity-limited:daily': 17 });
+      expect(await t.genState(t.sim.day)).toEqual({ day: 100, minute: 3 });
+    });
+
+    it('one authenticated visitor ×10 at once: exactly 5 reserved (the visitor limit)', async () => {
+      const t = await load();
+      const subject = user();
+      const decisions = await t.simReserveAll(
+        Array.from({ length: 10 }, () => subject),
+        Array.from({ length: 10 }, () => t.sim.noon),
+      );
+      expect(tally(decisions)).toEqual({ reserved: 5, 'visitor-limited:minute': 5 });
+      expect(await t.genState(t.sim.day)).toEqual({ day: 5, minute: 5 });
+      expect(Number(await t.redis.get(t.visitorKeys(subject).day(t.sim.day)))).toBe(5);
+    });
+
+    it('a concurrent burst straddling 00:00 UTC: one rolling minute, separate day counters', async () => {
+      const t = await load();
+      const before = t.sim.start + DAY_MS - 10; // 23:59:59.990
+      const after = t.sim.start + DAY_MS; // 00:00:00.000
+      const subjects = Array.from({ length: 24 }, anon);
+      const times = subjects.map((_, i) => (i % 2 === 0 ? before : after));
+      const decisions = await t.simReserveAll(subjects, times, before);
+
+      expect(tally(decisions)).toEqual({ reserved: 10, 'capacity-limited:minute': 14 });
+      const reservedAt = (ms: number) =>
+        decisions.filter((d, i) => d.outcome === 'reserved' && times[i] === ms).length;
+      expect(Number((await t.redis.get(t.gen.day(t.sim.day))) ?? 0)).toBe(reservedAt(before));
+      expect(Number((await t.redis.get(t.gen.day(t.sim.day + 1))) ?? 0)).toBe(reservedAt(after));
+      // Each reserved visitor counted once, on the Redis day of its own call.
+      for (const [i, s] of subjects.entries()) {
+        if (decisions[i].outcome !== 'reserved') continue;
+        const day = times[i] === before ? t.sim.day : t.sim.day + 1;
+        expect(Number(await t.redis.get(t.visitorKeys(s).day(day)))).toBe(1);
+      }
+    });
+  });
+
+  describe('both quotas move together, or neither does', () => {
+    it('success increments the visitor and the global quota exactly once each', async () => {
+      const t = await load();
+      const subject = user();
+      expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({
+        outcome: 'reserved',
+        dailyUsed: 1,
+        dailyLimit: 30,
+      });
+      expect(Number(await t.redis.get(t.visitorKeys(subject).day(t.sim.day)))).toBe(1);
+      expect(await t.redis.zcard(t.visitorKeys(subject).minute)).toBe(1);
+      expect(await t.genState(t.sim.day)).toEqual({ day: 1, minute: 1 });
+    });
+
+    it('a global rejection leaves the visitor quota unchanged', async () => {
+      const t = await load();
+      const subject = anon();
+      expect((await t.simReserve(subject, t.sim.noon - 30_000)).outcome).toBe('reserved');
+      for (let i = 0; i < 10; i++) {
+        await t.redis.zadd(t.gen.minute, { score: t.sim.noon - 20_000 + i, member: `s${i}` });
+      }
+      const visitorBefore = await t.visitorState(subject, t.sim.day);
+      const genBefore = await t.genState(t.sim.day);
+
+      expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({
+        outcome: 'capacity-limited',
+        limit: 'minute',
+        // 11 live entries (the visitor's earlier one + 10 seeds) against 10: the 2nd oldest,
+        // noon − 20 s, frees a slot at noon + 40 s.
+        retryAfterSeconds: 40,
+      });
+      expect(await t.visitorState(subject, t.sim.day)).toEqual(visitorBefore);
+      expect(await t.genState(t.sim.day)).toEqual(genBefore);
+    });
+
+    it('a visitor rejection leaves the global quota unchanged', async () => {
+      const t = await load();
+      const subject = anon();
+      await t.redis.set(t.visitorKeys(subject).day(t.sim.day), '5', t.seed);
+      expect((await t.simReserve(anon(), t.sim.noon)).outcome).toBe('reserved');
+      const genBefore = await t.genState(t.sim.day);
+      const visitorBefore = await t.visitorState(subject, t.sim.day);
+
+      expect(await t.simReserve(subject, t.sim.noon + 1)).toMatchObject({
+        outcome: 'visitor-limited',
+        limit: 'daily',
+        retryAfterSeconds: 43_200,
+      });
+      expect(await t.genState(t.sim.day)).toEqual(genBefore);
+      expect(await t.visitorState(subject, t.sim.day)).toEqual(visitorBefore);
+    });
+
+    it('precedence: visitor daily → visitor minute → global daily → global minute', async () => {
+      const t = await load();
+      const subject = user();
+      for (let i = 0; i < 5; i++) await t.simReserve(subject, t.sim.noon + i); // visitor minute full
+      for (let i = 0; i < 10; i++) {
+        await t.redis.zadd(t.gen.minute, { score: t.sim.noon + 10 + i, member: `s${i}` });
+      }
+      await t.redis.set(t.gen.day(t.sim.day), '100', t.seed); // global day and minute full
+      expect(await t.simReserve(subject, t.sim.noon + 100)).toMatchObject({
+        outcome: 'visitor-limited',
+        limit: 'minute',
+      });
+      await t.redis.set(t.visitorKeys(subject).day(t.sim.day), '30', t.seed);
+      expect(await t.simReserve(subject, t.sim.noon + 101)).toMatchObject({
+        outcome: 'visitor-limited',
+        limit: 'daily',
+      });
+      expect(await t.simReserve(anon(), t.sim.noon + 102)).toMatchObject({
+        outcome: 'capacity-limited',
+        limit: 'daily',
+      });
+      await t.redis.set(t.gen.day(t.sim.day), '15', t.seed);
+      expect(await t.simReserve(anon(), t.sim.noon + 103)).toMatchObject({
+        outcome: 'capacity-limited',
+        limit: 'minute',
+      });
+    });
+  });
+
+  describe('windows, days and expiry', () => {
+    it('the global minute is an exact rolling window (exclusive at 60 s), across :00', async () => {
+      const t = await load();
+      const t0 = t.sim.noon + 59_000; // late in a fixed minute
+      for (let i = 0; i < 10; i++) {
+        expect((await t.simReserve(anon(), t0 + i * 100)).outcome).toBe('reserved');
+      }
+      // 12:01:00.500 — a fixed window would have reset; the rolling log has not.
+      expect(await t.simReserve(anon(), t.sim.noon + 60_500)).toMatchObject({
+        outcome: 'capacity-limited',
+        limit: 'minute',
+        retryAfterSeconds: 59,
+      });
+      expect((await t.simReserve(anon(), t0 + 59_999)).outcome).toBe('capacity-limited');
+      expect((await t.simReserve(anon(), t0 + 60_000)).outcome).toBe('reserved'); // t0 left
+      expect(await t.redis.zcard(t.gen.minute)).toBe(10); // trimmed: bounded by the limit
+    });
+
+    it('resets at 00:00 UTC with a new day key', async () => {
+      const t = await load();
+      await t.redis.set(t.gen.day(t.sim.day), '100', t.seed);
+      expect(await t.simReserve(anon(), t.sim.start + DAY_MS - 1)).toMatchObject({
+        outcome: 'capacity-limited',
+        limit: 'daily',
+        retryAfterSeconds: 1,
+      });
+      expect((await t.simReserve(anon(), t.sim.start + DAY_MS)).outcome).toBe('reserved');
+      expect(Number(await t.redis.get(t.gen.day(t.sim.day + 1)))).toBe(1);
+      expect(Number(await t.redis.get(t.gen.day(t.sim.day)))).toBe(100);
+    });
+
+    it('Retry-After after a lowered limit: the blocking entry, for both minute logs', async () => {
+      const t = await load();
+      const t0 = t.sim.noon;
+      for (let i = 0; i < 15; i++) {
+        await t.redis.zadd(t.gen.minute, { score: t0 + i * 1_000, member: `g${i}` });
+      }
+      // 15 live against 10: 6 must leave; the 6th oldest (t0 + 5 s) frees a slot at t0 + 65 s.
+      expect(await t.simReserve(anon(), t0 + 15_000)).toMatchObject({
+        outcome: 'capacity-limited',
+        limit: 'minute',
+        retryAfterSeconds: 50, // the oldest would say 45
+      });
+      expect((await t.simReserve(anon(), t0 + 64_999)).outcome).toBe('capacity-limited');
+      expect((await t.simReserve(anon(), t0 + 65_000)).outcome).toBe('reserved');
+
+      const subject = anon();
+      for (let i = 0; i < 4; i++) {
+        await t.redis.zadd(t.visitorKeys(subject).minute, {
+          score: t0 + 70_000 + i * 10_000,
+          member: `v${i}`,
+        });
+      }
+      // 4 live against anonymous 2: the 3rd oldest (t0 + 90 s) frees a slot at t0 + 150 s.
+      expect(await t.simReserve(subject, t0 + 100_000)).toMatchObject({
+        outcome: 'visitor-limited',
+        limit: 'minute',
+        retryAfterSeconds: 50,
+      });
+      expect((await t.simReserve(subject, t0 + 149_999)).outcome).toBe('visitor-limited');
+      expect((await t.simReserve(subject, t0 + 150_000)).outcome).toBe('reserved');
+    });
+
+    it('the compatibility path (reserveChatQuota) gets the same visitor Retry-After fix', async () => {
+      const t = await load();
+      const subject = anon();
+      for (let i = 0; i < 4; i++) {
+        await t.redis.zadd(t.visitorKeys(subject).minute, {
+          score: t.sim.noon + i * 10_000,
+          member: `v${i}`,
+        });
+      }
+      const decision = await withAppClock(t.sim.noon + 30_000, () =>
+        t.reserveChatQuota(subject, { scriptTimeMs: t.sim.noon + 30_000 }),
+      );
+      expect(decision).toMatchObject({
+        outcome: 'limited',
+        limit: 'minute',
+        retryAfterSeconds: 50,
+      });
+    });
+
+    it('Redis clock: day keys expire at the next 00:00 UTC, minute logs after 60 s', async () => {
+      const t = await load();
+      const subject = anon();
+      const before = await t.redisNowMs();
+      expect((await t.reserveGeneration(subject)).outcome).toBe('reserved');
+      const after = await t.redisNowMs();
+      const day = t.utcDay(after);
+      for (const key of [t.gen.minute, t.visitorKeys(subject).minute]) {
+        const pttl = await t.redis.pttl(key);
+        expect(pttl).toBeGreaterThan(55_000);
+        expect(pttl).toBeLessThanOrEqual(60_000);
+      }
+      if (t.utcDay(before) === day) {
+        const untilMidnight = Math.ceil(((day + 1) * DAY_MS - after) / 1000);
+        for (const key of [t.gen.day(day), t.visitorKeys(subject).day(day)]) {
+          expect(Math.abs((await t.redis.ttl(key)) - untilMidnight)).toBeLessThanOrEqual(5);
+        }
+      } else {
+        console.info('[generation live] TTL check straddled 00:00 UTC');
+      }
+    });
+
+    it('counting and generation capacity are independent', async () => {
+      const t = await load();
+      await t.redis.set(t.count.day(t.sim.day), '200', t.seed); // counting exhausted
+      expect((await t.simReserve(anon(), t.sim.noon)).outcome).toBe('reserved');
+      await t.redis.set(t.gen.day(t.sim.day), '100', t.seed); // generation exhausted
+      await t.redis.set(t.count.day(t.sim.day), '0', t.seed);
+      const admitted = await withAppClock(t.sim.noon + 1, () =>
+        t.admitTokenCount(anon(), { scriptTimeMs: t.sim.noon + 1 }),
+      );
+      expect(admitted.outcome).toBe('admitted');
+      expect(Number(await t.redis.get(t.gen.day(t.sim.day)))).toBe(100); // untouched by counting
+      expect(Number(await t.redis.get(t.count.day(t.sim.day)))).toBe(1);
+    });
+
+    it('compatibility mode never reads or writes the global generation keys', async () => {
+      const t = await load();
+      await t.redis.set(t.gen.day(t.sim.day), '100', t.seed);
+      const decision = await withAppClock(t.sim.noon, () =>
+        t.reserveChatQuota(anon(), { scriptTimeMs: t.sim.noon }),
+      );
+      expect(decision.outcome).toBe('reserved');
+      expect(await t.genState(t.sim.day)).toEqual({ day: 100, minute: 0 });
+    });
+  });
+
+  describe('state validation, arguments and partial failures', () => {
+    it.each([
+      ['a corrupt global day counter', 'gen-day', 'abc'],
+      ['a fractional global day counter', 'gen-day', '2.5'],
+      ['a corrupt visitor day counter', 'visitor-day', 'x'],
+    ] as const)('%s → invalid-state, nothing written', async (_l, target, value) => {
+      const t = await load();
+      const subject = anon();
+      const key =
+        target === 'gen-day' ? t.gen.day(t.sim.day) : t.visitorKeys(subject).day(t.sim.day);
+      await t.redis.set(key, value, t.seed);
+      expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({
+        outcome: 'unavailable',
+        errorKind: 'invalid-state',
+      });
+      expect(await t.redis.exists(t.gen.minute, t.visitorKeys(subject).minute)).toBe(0);
+      expect(
+        await t.redis.exists(
+          target === 'gen-day' ? t.visitorKeys(subject).day(t.sim.day) : t.gen.day(t.sim.day),
+        ),
+      ).toBe(0);
+    });
+
+    it.each(['gen-day', 'gen-minute', 'visitor-minute'] as const)(
+      'a %s key of the wrong type → Redis error before any write',
+      async (target) => {
+        const t = await load();
+        const subject = anon();
+        if (target === 'gen-day') {
+          await t.redis.zadd(t.gen.day(t.sim.day), { score: 1, member: 'x' });
+        } else {
+          const key = target === 'gen-minute' ? t.gen.minute : t.visitorKeys(subject).minute;
+          await t.redis.set(key, 'not-a-zset', t.seed);
+        }
+        expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({
+          outcome: 'unavailable',
+          errorKind: 'response',
+        });
+        expect(await t.redis.exists(t.visitorKeys(subject).day(t.sim.day))).toBe(0);
+        if (target !== 'gen-day') expect(await t.redis.exists(t.gen.day(t.sim.day))).toBe(0);
+      },
+    );
+
+    it.each([
+      ['a zero global minute limit', 7, '0'],
+      ['a zero global daily limit', 8, '0'],
+      ['an unknown enforceGlobal value', 9, 'yes'],
+      ['a missing enforceGlobal value', 9, ''],
+      ['a fractional visitor limit', 0, '1.5'],
+      ['an empty reservation ID', 4, ''],
+      ['a skew cutoff above 24 h', 6, '86400001'],
+    ])('rejects %s ({10}) and writes nothing', async (_l, index, bad) => {
+      const t = await load();
+      const keys = t.scriptKeys(anon());
+      const args = t.scriptArgs(t.sim.noon);
+      args[index] = bad;
+      expect(await t.redis.eval(t.RESERVE_SCRIPT, keys, args)).toEqual([10]);
+      expect(await t.redis.exists(...keys)).toBe(0);
+    });
+
+    it('partial failure (ID already in the global log): refused, and only over-counted', async () => {
+      const t = await load();
+      const subject = anon();
+      const keys = t.scriptKeys(subject);
+      const id = randomUUID();
+      await t.redis.zadd(t.gen.minute, { score: t.sim.noon - 1_000, member: id });
+      expect(await t.redis.exists(t.visitorKeys(subject).minute)).toBe(0); // created by the script
+
+      expect(await t.redis.eval(t.RESERVE_SCRIPT, keys, t.scriptArgs(t.sim.noon, id))).toEqual([
+        13,
+        t.sim.noon,
+      ]);
+      // Writes before the failing ZADD remain (no rollback): both day counters and the
+      // visitor's minute entry. Every one is an over-count; the reply refuses the generation.
+      expect(Number(await t.redis.get(t.visitorKeys(subject).day(t.sim.day)))).toBe(1);
+      expect(await t.redis.zcard(t.visitorKeys(subject).minute)).toBe(1);
+      expect(await t.genState(t.sim.day)).toEqual({ day: 1, minute: 1 }); // the seed only
+      // ...but the visitor's new minute log still expires (PR #76 review): never PTTL −1.
+      const pttl = await t.redis.pttl(t.visitorKeys(subject).minute);
+      expect(pttl).toBeGreaterThan(0);
+      expect(pttl).toBeLessThanOrEqual(60_000);
+    });
+
+    it('a duplicate ID in the visitor log: refused before the global log is touched', async () => {
+      const t = await load();
+      const subject = anon();
+      const keys = t.scriptKeys(subject);
+      const id = randomUUID();
+      expect(await t.redis.eval(t.RESERVE_SCRIPT, keys, t.scriptArgs(t.sim.noon, id))).toEqual([
+        1,
+        t.sim.noon,
+        1,
+      ]);
+      expect(await t.redis.eval(t.RESERVE_SCRIPT, keys, t.scriptArgs(t.sim.noon + 1, id))).toEqual([
+        13,
+        t.sim.noon + 1,
+      ]);
+      expect(Number(await t.redis.get(t.visitorKeys(subject).day(t.sim.day)))).toBe(2);
+      expect(await t.genState(t.sim.day)).toEqual({ day: 2, minute: 1 });
+    });
+
+    it('24 h skew cutoff (inclusive); an app clock 25 h ahead on Redis time writes nothing', async () => {
+      const t = await load();
+      const app = t.sim.noon;
+      const ok = await withAppClock(app, () =>
+        t.reserveGeneration(anon(), { scriptTimeMs: app + DAY_MS }),
+      );
+      expect(ok.outcome).toBe('reserved');
+      const skewed = await withAppClock(app, () =>
+        t.reserveGeneration(anon(), { scriptTimeMs: app + DAY_MS + 1 }),
+      );
+      expect(skewed).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
+      expect(await t.genState(t.sim.day + 1)).toEqual({ day: 1, minute: 1 });
+
+      const now = await t.redisNowMs();
+      const real = await withAppClock(now + 25 * HOUR_MS, () => t.reserveGeneration(anon()));
+      expect(real).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
+    });
+  });
+
+  it('measures latency and HTTP requests per outcome', async () => {
+    const t = await load();
+    const rows: Record<string, unknown>[] = [];
+    const measure = async (label: string, run: () => Promise<{ outcome: string }>) => {
+      const ms: number[] = [];
+      const http: number[] = [];
+      for (let i = 0; i < 5; i++) {
+        const httpBefore = net.http;
+        const startedAt = performance.now();
+        const decision = await run();
+        ms.push(performance.now() - startedAt);
+        http.push(net.http - httpBefore);
+        expect(decision.outcome).not.toBe('unavailable');
+      }
+      rows.push({
+        outcome: label,
+        samples: 5,
+        'median ms': round(median(ms)),
+        'min ms': round(Math.min(...ms)),
+        'max ms': round(Math.max(...ms)),
+        'HTTP per call': [...new Set(http)].join('/'),
+      });
+    };
+
+    await measure('reserved (Redis clock)', () => t.reserveGeneration(anon()));
+    await measure('compatibility reserved (Redis clock)', () => t.reserveChatQuota(anon()));
+    const daily = anon();
+    await t.redis.set(t.visitorKeys(daily).day(t.sim.day), '5', t.seed);
+    await measure('visitor daily-limited', () => t.simReserve(daily, t.sim.noon));
+    const minute = anon();
+    for (let i = 0; i < 2; i++) await t.simReserve(minute, t.sim.noon + i);
+    await measure('visitor minute-limited', () => t.simReserve(minute, t.sim.noon + 10));
+    await t.redis.set(t.gen.day(t.sim.day + 1), '100', t.seed);
+    await measure('capacity daily-limited', () => t.simReserve(anon(), t.sim.noon + DAY_MS));
+    for (let i = 0; i < 8; i++) await t.simReserve(anon(), t.sim.noon + 1_000 + i);
+    await measure('capacity minute-limited', () => t.simReserve(anon(), t.sim.noon + 2_000));
+
+    console.info('[generation live] per-outcome latency and HTTP requests (not a benchmark)');
+    console.table(rows);
+  });
+});

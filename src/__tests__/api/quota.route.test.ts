@@ -24,7 +24,7 @@ import {
 import type { FakeUpstash, RedisCommand } from '@/__tests__/helpers/fakeUpstash';
 import { installFakeSupabaseAuth, makeToken } from '@/__tests__/helpers/fakeSupabaseAuth';
 import type { FakeSupabaseAuth } from '@/__tests__/helpers/fakeSupabaseAuth';
-import { dayKey, getChatQuotaKeyBase, utcDay } from '@/library/rateLimit/chatQuota';
+import { dayKey, getChatQuotaKeyBase, utcDay, utcDayLabel } from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
 import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
@@ -247,6 +247,21 @@ describe('/api/chat tier quotas: identity and reservation', () => {
     expect(logEntries('[chat] quota reserved')).toEqual([
       expect.objectContaining({ tier: 'authenticated' }),
     ]);
+  });
+
+  it('does not enforce the global generation limits yet (compatibility mode until Task 3.5.4)', async () => {
+    const globalDay = `nicode:preview:quota:chat:global:gen:day:${utcDayLabel(utcDay(redisNow))}`;
+    upstash.quota.days.set(globalDay, 100); // the global generation day is exhausted
+
+    const outcome = await send();
+
+    expect(outcome.status).toBe(200); // unchanged route behaviour
+    expect(providerCalls).toBe(1);
+    expect(upstash.quotaCalls()[0].args[9]).toBe('0'); // enforceGlobal off
+    expect(upstash.quotaCalls()[0].keys[4]).toBe('nicode:preview:quota:chat:global:gen:min');
+    expect(upstash.quota.days.get(globalDay)).toBe(100); // never read into a reservation
+    expect(upstash.quota.minutes.has('nicode:preview:quota:chat:global:gen:min')).toBe(false);
+    expect(upstash.admissionCalls()).toHaveLength(0); // the pre-count admission is not wired in
   });
 
   it('ignores client-supplied identity, tier and quota settings', async () => {
