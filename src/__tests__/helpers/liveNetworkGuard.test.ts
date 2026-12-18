@@ -339,3 +339,49 @@ describe('checkScriptOperation: one quota stage = one EVALSHA (+ one EVAL after 
     expect(checkScriptOperation(second, true)).toBe('ok');
   });
 });
+
+describe('createUpstashLiveFetch: ZCOUNT (active minute-log entries)', () => {
+  const withZcount = (scope: string) => {
+    const forward = vi.fn<typeof fetch>(async () => new Response('{"result":1}'));
+    const allowed = new Set([...ALLOWED].filter((c) => c !== 'zcard').concat('zcount'));
+    return {
+      forward,
+      ...createUpstashLiveFetch({
+        restUrl: REST,
+        namespace: scope,
+        allowedCommands: allowed,
+        forward,
+      }),
+    };
+  };
+
+  it('forwards ZCOUNT on an in-scope key and records only the key, never the bounds', async () => {
+    const scope = createLiveTestScope('gem');
+    const guard = withZcount(scope);
+    const key = `${scope}:quota:chat:global:gen:min`;
+    await guard.send(REST, command(['zcount', key, '(5000', '+inf']));
+    expect(guard.forward).toHaveBeenCalledTimes(1);
+    expect([...guard.keys]).toEqual([key]);
+  });
+
+  it("refuses ZCOUNT on another scope's key", async () => {
+    const guard = withZcount(createLiveTestScope('gem'));
+    const foreign = `${createLiveTestScope('gem')}:quota:chat:global:count:min`;
+    expect(await refusal(() => guard.send(REST, command(['zcount', foreign, '(0', '+inf'])))).toBe(
+      'key-outside-namespace',
+    );
+    expect(guard.forward).not.toHaveBeenCalled();
+  });
+
+  it('refuses ZCOUNT where it is not allowlisted, and ZCARD where only ZCOUNT is', async () => {
+    const plain = setup();
+    expect(
+      await refusal(() => plain.send(REST, command(['zcount', `${NS}:k`, '(0', '+inf']))),
+    ).toBe('command-not-allowed');
+    const scope = createLiveTestScope('gem');
+    const guard = withZcount(scope);
+    expect(await refusal(() => guard.send(REST, command(['zcard', `${scope}:k`])))).toBe(
+      'command-not-allowed',
+    );
+  });
+});
