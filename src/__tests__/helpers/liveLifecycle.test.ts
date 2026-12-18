@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  activeWindowBounds,
   checkConsumption,
+  countActive,
   checkLifecycle,
   dayCounterDelta,
   type LifecycleExpectation,
@@ -219,5 +221,73 @@ describe('checkConsumption', () => {
     expect(checkConsumption({ counting: 2, generation: 0, visitor: 0 }, ONE_EACH, false)).toEqual([
       'counting: 2 (expected 1)',
     ]);
+  });
+});
+
+describe('checkLifecycle: a NOSCRIPT fallback starts after its EVALSHA finished', () => {
+  const at = (kind: WireCall['kind'], name: string, start: number, end: number): WireCall => ({
+    service: kind === 'countTokens' || kind === 'stream' ? 'gemini' : 'upstash',
+    kind,
+    name,
+    start,
+    end,
+  });
+  /** A full admitted request whose `kind` stage is EVALSHA [20, 30] + EVAL [evalStart, …]. */
+  function withFallback(kind: 'ip-limiter' | 'admission' | 'quota', evalStart: number) {
+    const order = ['ip-limiter', 'admission', 'countTokens', 'quota', 'stream'] as const;
+    return order.flatMap((stage, i) => {
+      const base = i * 100;
+      const name = stage === 'countTokens' || stage === 'stream' ? stage : 'evalsha';
+      if (stage !== kind) return [at(stage, name, base + 20, base + 30)];
+      return [
+        at(stage, 'evalsha', base + 20, base + 30),
+        at(stage, 'eval', base + evalStart, base + evalStart + 5),
+      ];
+    });
+  }
+
+  it.each(['ip-limiter', 'admission', 'quota'] as const)(
+    '%s: rejects an overlapping EVAL',
+    (kind) => {
+      expect(checkLifecycle(withFallback(kind, 21), ADMITTED)).toEqual([
+        `${kind}: overlapping-fallback`,
+      ]);
+    },
+  );
+
+  it.each(['ip-limiter', 'admission', 'quota'] as const)(
+    '%s: accepts a sequential fallback, including end === start',
+    (kind) => {
+      expect(checkLifecycle(withFallback(kind, 31), ADMITTED)).toEqual([]);
+      expect(checkLifecycle(withFallback(kind, 30), ADMITTED)).toEqual([]);
+    },
+  );
+
+  it('still reports duplicates and unexpected commands as before', () => {
+    const duplicate = [...withFallback('admission', 31)];
+    duplicate.splice(3, 0, at('admission', 'evalsha', 150, 160));
+    expect(checkLifecycle(duplicate, ADMITTED)).toContain('admission: duplicate-evalsha');
+    const foreign = [...withFallback('quota', 31), at('quota', 'get', 360, 365)];
+    expect(checkLifecycle(foreign, ADMITTED)).toContain('quota: unexpected-command');
+  });
+});
+
+describe('active minute-log entries (ZCOUNT bounds) vs stored entries', () => {
+  const WINDOW = 60_000;
+
+  it('uses an exclusive lower bound of now − window, as the production scripts do', () => {
+    expect(activeWindowBounds(65_000, WINDOW)).toEqual(['(5000', '+inf']);
+  });
+
+  it('counts expired-but-untrimmed entries as stored, not active', () => {
+    const stored = [0, 25_000]; // reservations at 0 s and 25 s, read at 65 s
+    expect(stored).toHaveLength(2);
+    expect(countActive(stored, 65_000, WINDOW)).toBe(1);
+  });
+
+  it('an entry exactly one window old has expired; one ms younger is still active', () => {
+    expect(countActive([0], 60_000, WINDOW)).toBe(0);
+    expect(countActive([0], 59_999, WINDOW)).toBe(1);
+    expect(countActive([1], 60_000, WINDOW)).toBe(1);
   });
 });

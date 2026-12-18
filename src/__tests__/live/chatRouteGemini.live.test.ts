@@ -53,6 +53,7 @@ import {
   LiveNetworkRefusedError,
 } from '@/__tests__/helpers/liveNetworkGuard';
 import {
+  activeWindowBounds,
   checkConsumption,
   checkLifecycle,
   dayCounterDelta,
@@ -66,6 +67,7 @@ import { CHAT_MODEL_ID } from '@/library/ai/model';
 import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
 import { CHAT_TOKEN_POLICY } from '@/library/ai/tokenPolicy';
 import { getGlobalCountKeyBase } from '@/library/rateLimit/chatAdmission';
+import { CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
 import {
   dayKey,
   getChatQuotaKeyBase,
@@ -140,7 +142,8 @@ type NetCall = {
   phase: 'request' | 'setup';
 };
 
-const ALLOWED_REDIS = new Set(['evalsha', 'eval', 'time', 'get', 'zcard', 'del', 'exists']);
+// ZCOUNT (not ZCARD): minute logs are measured by ACTIVE entries, never stored ones.
+const ALLOWED_REDIS = new Set(['evalsha', 'eval', 'time', 'get', 'zcount', 'del', 'exists']);
 const net = {
   calls: [] as NetCall[],
   phase: 'request' as NetCall['phase'],
@@ -389,22 +392,36 @@ function measure(sample: Sample, extra: Record<string, unknown>) {
   });
 }
 
-/** Reads the minute log and today's day counter for a subject, outside the request path. */
+/** Milliseconds on the Redis clock, derived from TIME exactly as the production scripts do. */
+async function redisNowMs(): Promise<number> {
+  const [seconds, micros] = await getRedisClient().time();
+  return Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+}
+
+/** Entries of a minute log still inside the rolling window at `nowMs` (not stored entries). */
+const activeEntries = (key: string, nowMs: number) =>
+  getRedisClient().zcount(key, ...activeWindowBounds(nowMs, CHAT_QUOTA_POLICY.minuteWindowMs));
+
+/**
+ * A visitor's active minute-log entries and today's day counter, outside the request path.
+ * `minuteEntries` counts active entries at the Redis time read just before.
+ */
 async function quotaState(subject: QuotaSubject) {
   const base = keyBase(subject);
-  const [seconds] = await setup(() => getRedisClient().time());
-  const day = utcDay(Number(seconds) * 1000);
+  const nowMs = await setup(redisNowMs);
   const [minuteEntries, dayCount] = await setup(() =>
     Promise.all([
-      getRedisClient().zcard(minuteKey(base)),
-      getRedisClient().get<number>(dayKey(base, day)),
+      activeEntries(minuteKey(base), nowMs),
+      getRedisClient().get<number>(dayKey(base, utcDay(nowMs))),
     ]),
   );
   return { minuteEntries, dayCount: Number(dayCount ?? 0) };
 }
 
 /**
- * Day counters (cumulative reservations today) and minute-log sizes (currently active entries)
+ * Day counters (cumulative reservations today) and ACTIVE minute-log entries (ZCOUNT inside the
+ * rolling window at the snapshot's Redis time — not ZCARD, which also counts expired entries
+ * that no script has trimmed yet)
  * for the two global limits and one visitor, read outside the request path with the production
  * key builders. TIME is read before and after the reads; a snapshot that straddles 00:00 UTC is
  * discarded and taken again, so every value belongs to `day`.
@@ -421,22 +438,18 @@ async function snapshot(subject: QuotaSubject): Promise<Snapshot> {
   const visitor = keyBase(subject);
   const counting = getGlobalCountKeyBase();
   const generation = getGlobalGenerationKeyBase();
-  const nowMs = async () => {
-    const [seconds, micros] = await redis.time();
-    return Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
-  };
   for (let attempt = 0; attempt < 3; attempt++) {
     const taken = await setup(async () => {
-      const redisMs = await nowMs();
+      const redisMs = await redisNowMs();
       const day = utcDay(redisMs);
       const [c, g, v, countingActive, generationActive] = await Promise.all([
         redis.get<number>(dayKey(counting, day)),
         redis.get<number>(dayKey(generation, day)),
         redis.get<number>(dayKey(visitor, day)),
-        redis.zcard(minuteKey(counting)),
-        redis.zcard(minuteKey(generation)),
+        activeEntries(minuteKey(counting), redisMs),
+        activeEntries(minuteKey(generation), redisMs),
       ]);
-      if (utcDay(await nowMs()) !== day) return undefined; // straddled midnight: read again
+      if (utcDay(await redisNowMs()) !== day) return undefined; // straddled midnight: read again
       return {
         day,
         redisMs,

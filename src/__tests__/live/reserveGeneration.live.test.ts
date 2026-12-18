@@ -4,7 +4,9 @@ import {
   createUpstashLiveFetch,
   LiveNetworkRefusedError,
 } from '@/__tests__/helpers/liveNetworkGuard';
+import { activeWindowBounds, countActive } from '@/__tests__/helpers/liveLifecycle';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
+import { CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
 
 /**
  * Live checks of the combined generation reservation script (`chatQuota.ts`, Task 3.5.3:
@@ -34,6 +36,7 @@ const ALLOWED = new Set([
   'set',
   'zadd',
   'zcard',
+  'zcount',
   'zrange',
   'ttl',
   'pttl',
@@ -215,6 +218,22 @@ afterAll(async () => {
 });
 
 describe('combined generation reservation script (live Upstash)', () => {
+  it('ZCOUNT active-window bounds: expired entries stay stored but are not active (real Redis)', async () => {
+    const t = await load();
+    const W = CHAT_QUOTA_POLICY.minuteWindowMs;
+    const now = t.sim.noon;
+    // Stored, never trimmed: exactly one window old, one window old minus 1 ms, 35 s and 0 s old.
+    const scores = [now - W, now - W + 1, now - 35_000, now];
+    for (const [i, score] of scores.entries()) {
+      await t.redis.zadd(t.gen.minute, { score, member: `m${i}` });
+    }
+    expect(await t.redis.zcard(t.gen.minute)).toBe(4); // stored
+    const active = await t.redis.zcount(t.gen.minute, ...activeWindowBounds(now, W));
+    expect(active).toBe(3); // the entry exactly one window old has expired
+    expect(active).toBe(countActive(scores, now, W)); // Redis agrees with the reference model
+    expect(await t.redis.zcount(t.gen.minute, ...activeWindowBounds(now + 1, W))).toBe(2);
+  });
+
   describe('concurrency', () => {
     it('Redis clock: 30 distinct visitors at once → exactly 10 reserved, each counted once', async () => {
       const t = await load();

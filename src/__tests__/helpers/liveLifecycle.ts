@@ -30,7 +30,8 @@ const STAGES = ['ip-limiter', 'admission', 'countTokens', 'quota', 'stream'] as 
  * Checks one sequential request's wire calls against the route's order:
  * IP limiter → count admission → Gemini countTokens → generation reservation → Gemini stream.
  * Each Redis stage reached is exactly one logical script operation (one EVALSHA, plus at most
- * one EVAL after NOSCRIPT — `checkScriptOperation`); each Gemini stage reached is exactly one
+ * one EVAL after NOSCRIPT — `checkScriptOperation` — that starts only once the EVALSHA has
+ * finished); each Gemini stage reached is exactly one
  * call; unreached stages made no call; nothing else was sent; and each stage finished before
  * the next began. Returns problems as fixed labels (never call data); empty = as expected.
  */
@@ -42,11 +43,17 @@ export function checkLifecycle(
   const of = (kind: WireCall['kind']) =>
     calls.filter((c) => c.kind === kind).sort((a, b) => a.start - b.start);
   const redis = (kind: 'ip-limiter' | 'admission' | 'quota', reached: boolean) => {
+    const stage = of(kind);
     const verdict = checkScriptOperation(
-      of(kind).map((c) => c.name),
+      stage.map((c) => c.name),
       reached,
     );
     if (verdict !== 'ok') problems.push(`${kind}: ${verdict}`);
+    // A NOSCRIPT fallback is sent only after the EVALSHA's reply arrived: overlapping calls
+    // are two concurrent operations, not one operation and its fallback. Equal times are fine.
+    else if (stage.length === 2 && stage[0].end > stage[1].start) {
+      problems.push(`${kind}: overlapping-fallback`);
+    }
   };
   const gemini = (kind: 'countTokens' | 'stream', reached: boolean) => {
     const count = of(kind).length;
@@ -109,4 +116,19 @@ export function checkConsumption(
       : observed[counter] >= 0 && observed[counter] <= expected[counter];
     return ok ? [] : [`${counter}: ${observed[counter]} (expected ${expected[counter]})`];
   });
+}
+
+/**
+ * Minute logs: STORED entries (ZCARD) are not ACTIVE entries. The production scripts treat an
+ * entry as active while its score is strictly greater than `now − window` (ZCOUNT from
+ * `(now − window` to `+inf`) and trim older entries only when they next write, so a log can
+ * physically hold expired entries. These are the ZCOUNT bounds for "active at `nowMs`".
+ */
+export function activeWindowBounds(nowMs: number, windowMs: number): [`(${number}`, '+inf'] {
+  return [`(${nowMs - windowMs}`, '+inf'];
+}
+
+/** Reference model of the same rule over raw scores (for deterministic tests). */
+export function countActive(scores: readonly number[], nowMs: number, windowMs: number): number {
+  return scores.filter((score) => score > nowMs - windowMs).length;
 }

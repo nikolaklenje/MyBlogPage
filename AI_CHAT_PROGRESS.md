@@ -8,9 +8,35 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
 - **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**, **3.4.4 token-budget enforcement in `/api/chat` (Session 25; reviewed, approved and merged into `dev` through PR #73)**, **3.4.5 frontend token-budget verification and opt-in live Gemini verification (Sessions 26–27; reviewed, approved and merged into `dev` through PR #74)**. Task 3.4 is complete. **3.5.1 aggregate abuse protection research and architecture (Session 28; reviewed and approved with adjustments)**, **3.5.2 global counting policy and atomic pre-count admission (Sessions 29–30; reviewed, approved and merged into `dev` through PR #75)**, **3.5.3 atomic global generation quota reservation (Sessions 31–32; reviewed, approved and merged into `dev` through PR #76)**, **3.5.4 global abuse protection integrated into `/api/chat` (Sessions 33–34; reviewed, approved and merged into `dev` through PR #77)**.
-- **Awaiting independent review:** Task 3.5.5, final frontend and live Gemini verification of global abuse protection (Session 35, branch `feature/ai-chat-global-quota-verification`, local and uncommitted). Verification passed; Task 3.5 is not marked complete until the review.
-- **Next:** independent review of Task 3.5.5. Task 3.6 waits for approval. `/api/chat` stays **development only**.
+- **In review:** Task 3.5.5, final frontend and live Gemini verification of global abuse protection (Session 35), is in **PR #78** (branch `feature/ai-chat-global-quota-verification`). The review approved it subject to two test findings, fixed in Session 36 and awaiting follow-up review. Task 3.5 is not marked complete until then.
+- **Next:** follow-up review of PR #78. Task 3.6 waits for approval. `/api/chat` stays **development only**.
 - **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-18 — Session 36 (PR #78 review follow-ups)
+
+The review approved Task 3.5.5 subject to two test findings. Test and documentation changes only; no production change; no Gemini requests (the authorized budget was used in Session 35).
+
+1. **Active vs stored minute-log entries.**
+   - ZCARD counts _stored_ entries. Expired entries stay stored until a script next trims the log (reservations at 0 s and 25 s, read at 65 s: ZCARD 2, active 1).
+   - The Gemini suite now measures _active_ entries with ZCOUNT. It uses the production rule (score > now − window, i.e. `(now − window` to `+inf`) at the snapshot's Redis TIME (TIME → ms as in the scripts); the midnight retake is unchanged.
+   - The visitor check `quotaState` uses the same rule.
+   - The suite's allowlist swaps `zcard` for `zcount`. The guard needed no change: ZCOUNT's only key is its first argument.
+   - New helpers `activeWindowBounds` and `countActive` (a reference model).
+   - Coverage:
+     - Deterministic tests: the 0 s / 25 s / 65 s example, and the exact boundary (one window old = expired; 1 ms younger = active).
+     - Guard tests: an in-scope ZCOUNT is forwarded and only its key recorded; a foreign scope is refused; ZCOUNT is refused where it isn't allowlisted, and ZCARD where only ZCOUNT is.
+     - A real-Redis test (`reserveGeneration.live`): 4 stored entries including one exactly a window old → ZCOUNT 3, equal to the reference model.
+2. **Fallback ordering.**
+   - `checkLifecycle` now requires a stage's EVAL to start no earlier than its EVALSHA ended. Overlapping calls are reported as `<stage>: overlapping-fallback`. This applies to the IP limiter, the admission and the reservation.
+   - Tests cover overlap, sequential fallback and end = start for all three stages, plus unchanged duplicate and unexpected-command reporting.
+3. **Validation:**
+   - `yarn test` 854/854.
+   - `yarn test:live` (Gemini disabled): 119 passed, 9 skipped; 0 keys left, 0 isolation violations.
+   - App and research `tsc` pass; Prettier (changed files) passes.
+   - Mutations: 7/7 caught (overlap check removed; equal end/start rejected; start-vs-start comparison; inclusive lower bound; stored count via `-inf`; inclusive reference model; bound off by one window).
+4. **Limitation:** the Gemini suite's ZCOUNT snapshot hasn't run against Gemini, because no further Gemini requests were authorized. Its pieces are verified separately (helpers, guard, a real-Redis ZCOUNT, the TypeScript build).
 
 ---
 
@@ -31,7 +57,7 @@ Verification task. Test-only changes; no production code, policy, model, budget 
   - The order and count assertions now use `checkLifecycle`.
   - Each scenario snapshots, outside the request path, the global counting and generation day counters, the visitor day counter and both global minute logs. It uses the production key builders and Redis TIME before and after the reads (a snapshot straddling midnight is retaken).
   - It asserts each scenario's consumption, plus a suite total of 4 / 2 / 2.
-  - Cumulative reservations (day counters) are kept separate from active entries (minute logs). The active entries must equal the cumulative count only when the suite spans less than one rolling window; otherwise they are a bound.
+  - Cumulative reservations (day counters) are kept separate from minute-log entries. The minute-log figure must equal the cumulative count only when the suite spans less than one rolling window; otherwise it is a bound. (As run here it used ZCARD, i.e. _stored_ entries; Session 36 switched to ZCOUNT _active_ entries.)
 - `chatRoute.live` seeded capacity tests use `checkLifecycle`, so the IP limiter must be reached exactly once.
 
 ### Live Gemini run (once, authorized; 13:59 UTC; no midnight crossing, suite span < 60 s)
@@ -43,7 +69,7 @@ Verification task. Test-only changes; no production code, policy, model, budget 
 | authenticated (simulated) · MEDIUM | 200    | 6,593 = 6,593              | 1,000           | 1 / 1 / 1                       |
 | authenticated (simulated) · LARGE  | 413    | 12,555 (count only)        | —               | 1 / 0 / 0                       |
 
-- Totals: 4 / 2 / 2 as expected (exact). The active minute-log entries at the end were 4 counting and 2 generation.
+- Totals: 4 / 2 / 2 as expected (exact). The minute logs held 4 counting and 2 generation entries at the end (ZCARD, stored entries; with the suite spanning < 60 s, all of them were also active).
 - Gemini: 4 `countTokens` + 2 streams + 0 non-streaming (= budget). Output tokens 1 each, reasoning 0, finish `stop`.
 - Upstash: 10 request-path HTTP calls (3 per admitted request, 2 per 413), 0 EVAL fallbacks, 70 setup calls; 32 keys recorded, 0 left after exact deletion, 0 isolation violations. Privacy checks passed.
 - Latency (one sample each, not a benchmark):
@@ -2703,7 +2729,7 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Independent review of Task 3.5.5 (Session 35). On approval, Task 3.5 is complete.
+1. Follow-up review of PR #78 (Task 3.5.5, Sessions 35–36). On approval, Task 3.5 is complete.
 2. **After approval only:** Task 3.6 — spend control and the emergency disable switch.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
