@@ -1,0 +1,178 @@
+# AI Chat — Decision records
+
+Lightweight architecture decision records (ADRs) for the AI chat. Each records a decision that is in force (or was, if marked superseded), why it was made, and what it costs. Sources are the project instructions ([CLAUDE.md](../../CLAUDE.md), [AI_CHAT_ROADMAP.md](../../AI_CHAT_ROADMAP.md)), the implementation, and the session reports in the archives ([Phase 1](archive/phase-1.md), [Phase 2](archive/phase-2.md), [Phase 3](archive/phase-3.md)). "Alternatives" lists only alternatives that were actually documented. How the result works today is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+**Maintaining this file:** add a record when a significant decision is made or reversed; never delete one — mark it `Superseded by ADR-xx` and add the new record. Keep each record short and link to the session that has the details.
+
+| ID                                                                        | Decision                                                  | Status                                |
+| ------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------- |
+| [ADR-01](#adr-01--keep-the-nextjs-pages-router)                           | Keep the Next.js Pages Router                             | Accepted                              |
+| [ADR-02](#adr-02--vercel-ai-sdk-no-langchain-yet)                         | Vercel AI SDK; no LangChain in the initial phases         | Accepted                              |
+| [ADR-03](#adr-03--one-pinned-gemini-model-with-minimal-thinking)          | One pinned Gemini model with minimal thinking             | Accepted                              |
+| [ADR-04](#adr-04--server-controlled-model-configuration-and-input)        | Server-controlled model configuration and input           | Accepted                              |
+| [ADR-05](#adr-05--streaming-over-the-ai-sdk-ui-message-protocol)          | Streaming over the AI SDK UI message protocol             | Accepted                              |
+| [ADR-06](#adr-06--server-side-identity-via-supabase-getuser)              | Server-side identity via Supabase `getUser`               | Accepted                              |
+| [ADR-07](#adr-07--upstash-redis-for-all-shared-limits)                    | Upstash Redis for all shared limits                       | Accepted                              |
+| [ADR-08](#adr-08--atomic-lua-scripts-redis-time-rolling-minutes-utc-days) | Atomic Lua scripts, Redis time, rolling minutes, UTC days | Accepted                              |
+| [ADR-09](#adr-09--tiered-visitor-quotas-pseudonymous-keys)                | Tiered visitor quotas, pseudonymous keys                  | Accepted                              |
+| [ADR-10](#adr-10--provider-preflight-token-counting-reject-over-budget)   | Provider preflight token counting; reject over budget     | Accepted                              |
+| [ADR-11](#adr-11--separate-global-counting-and-generation-limits)         | Separate global counting and generation limits            | Accepted                              |
+| [ADR-12](#adr-12--advisory-pre-count-admission-authoritative-reservation) | Advisory pre-count admission, authoritative reservation   | Accepted                              |
+| [ADR-13](#adr-13--fail-closed)                                            | Fail closed                                               | Accepted                              |
+| [ADR-14](#adr-14--no-automatic-retries)                                   | No automatic retries (provider and Redis)                 | Accepted (supersedes `maxRetries: 1`) |
+| [ADR-15](#adr-15--no-refunds-for-reservations)                            | No refunds for reservations                               | Accepted                              |
+| [ADR-16](#adr-16--client-error-contract-generic-capacity-message)         | Client error contract; generic capacity message           | Accepted                              |
+| [ADR-17](#adr-17--metadata-only-logging-and-stripped-provider-data)       | Metadata-only logging and stripped provider data          | Accepted                              |
+| [ADR-18](#adr-18--apichat-is-development-only-until-phase-3-is-complete)  | `/api/chat` is development-only until Phase 3 is complete | Accepted                              |
+
+---
+
+## ADR-01 — Keep the Next.js Pages Router
+
+- **Status:** Accepted (project instruction).
+- **Context:** the blog is an existing Next.js 16 Pages Router application.
+- **Decision:** implement the chat with Pages Router API routes; no App Router migration unless explicitly approved.
+- **Rationale:** preserve working code and conventions; the AI SDK supports Pages Router routes (verified in Session 3: UI message stream piped to the Node response).
+- **Consequences:** the `server-only` package has no effect, so secret safety relies on server-only imports and the absence of a `NEXT_PUBLIC_` prefix (Session 1). Route handlers use Node `req`/`res`, not Web `Request`/`Response`.
+- **References:** [CLAUDE.md](../../CLAUDE.md); [Session 1](archive/phase-1.md#2026-11-23--session-1); [Session 3](archive/phase-2.md#2026-11-27--session-3-phase-2-task-21).
+
+## ADR-02 — Vercel AI SDK; no LangChain yet
+
+- **Status:** Accepted (project instruction and roadmap).
+- **Context:** the first goal is a secure streaming chat; LangChain, LangGraph, Python services and vector stores belong to later phases.
+- **Decision:** `ai` (v7) + `@ai-sdk/google` on the server, `@ai-sdk/react` `useChat` in the browser. Token counting uses Gemini's REST `countTokens` directly (no extra dependency).
+- **Rationale:** one small, TypeScript-native layer for model calls and streaming; avoid frameworks for hypothetical requirements.
+- **Consequences:** when Phase 6 introduces LangChain, LangChain.js vs a Python service must be evaluated then.
+- **References:** [CLAUDE.md](../../CLAUDE.md), [roadmap](../../AI_CHAT_ROADMAP.md); [Session 1](archive/phase-1.md#2026-11-23--session-1); [Session 23](archive/phase-3.md#2026-12-14--session-23-task-343-gemini-token-counting-http-client).
+
+## ADR-03 — One pinned Gemini model with minimal thinking
+
+- **Status:** Accepted (chosen 2026-11-23).
+- **Context:** one model, no selector; cost and behaviour must change only by deliberate deploys.
+- **Decision:** `gemini-3.5-flash-lite`, pinned in one place ([`model.ts`](../../src/library/ai/model.ts)); never a `-latest` alias. `reasoning: 'minimal'` by default; output caps always set explicitly; reasoning tokens counted in usage (they are billed as output).
+- **Alternatives:** `gemini-2.5-flash-lite` (access limited to existing users) and `gemini-3.1-flash-lite` (earliest shutdown May 2027) — rejected in Session 1.
+- **Rationale:** stable, no announced shutdown, recommended by Google for new projects; minimal thinking keeps output cost low.
+- **Consequences:** re-check Google's deprecations page when revisiting the model. Thinking cannot be disabled ('none' maps to 'minimal').
+- **References:** [Session 1](archive/phase-1.md#2026-11-23--session-1), [Session 2](archive/phase-1.md#2026-11-27--session-2).
+
+## ADR-04 — Server-controlled model configuration and input
+
+- **Status:** Accepted.
+- **Context:** CLAUDE.md: never trust client-supplied identities, model configuration or system instructions.
+- **Decision:** the model, instructions, reasoning level, output cap, timeouts and retries are set only on the server. The request schema accepts only user/assistant text messages; unknown fields are stripped and `system` messages rejected.
+- **Rationale:** removes the most direct prompt-injection and cost-escalation vectors.
+- **Consequences:** the client still sends the whole history (including assistant turns it could fabricate); server-held history is Phase 4.
+- **References:** [Session 3](archive/phase-2.md#2026-11-27--session-3-phase-2-task-21); [`validation.ts`](../../src/library/ai/validation.ts).
+
+## ADR-05 — Streaming over the AI SDK UI message protocol
+
+- **Status:** Accepted.
+- **Decision:** `streamText` → `toUIMessageStream` → SSE consumed by `useChat`; client disconnects abort the provider request; timeouts surface as a generic `error` chunk; Stop, Retry (regenerate) and Clear in the UI.
+- **Rationale:** the roadmap's requirement for real-time replies; aborting on disconnect stops billable generation nobody will read.
+- **Consequences:** `resume-stream` is rejected until server-side stream storage exists.
+- **References:** Sessions [3](archive/phase-2.md#2026-11-27--session-3-phase-2-task-21)–[6](archive/phase-2.md#2026-11-27--session-6-task-22-review-follow-ups-edge-cases--hookcomponent-tests).
+
+## ADR-06 — Server-side identity via Supabase `getUser`
+
+- **Status:** Accepted.
+- **Context:** the Supabase session lives in the browser (localStorage); the server cannot read it from cookies.
+- **Decision:** the browser sends `Authorization: Bearer <access token>`; the server verifies it with `getUser(jwt)` (anon key, no service-role key). No credentials → anonymous; bad credentials → 401 (never silently anonymous); no automatic session recovery after a 401 (removed in Session 12).
+- **Alternatives:** `getClaims()` local verification — rejected: it accepts revoked sessions until `exp`, checks only signature and `exp`, and throws plain errors. Revisit only if Auth latency matters (~80 ms per signed-in request).
+- **Consequences:** one Auth round trip per authenticated request; an Auth outage returns 503.
+- **References:** [Session 10](archive/phase-3.md#2026-11-28--session-10-phase-3-task-32-authentication-and-identity), [Session 11](archive/phase-3.md#2026-11-28--session-11-task-32-review-fixes--live-verification), [Session 12](archive/phase-3.md#2026-11-28--session-12-task-32-remove-401-session-recovery).
+
+## ADR-07 — Upstash Redis for all shared limits
+
+- **Status:** Accepted.
+- **Context:** serverless instances share no memory; limits must hold across instances (CLAUDE.md: Redis-backed rate limiting).
+- **Decision:** Upstash Redis over REST; `@upstash/ratelimit` sliding window (10 per 60 s per IP) as the outer limiter, run before validation; custom scripts for quotas. Explicit client configuration, one client per instance, no SDK retries.
+- **Consequences:** the IP limiter is an approximation of a rolling window (up to 2× in a worst-case burst, Session 9); every request costs Redis commands (about 28–29 per admitted request, an estimate), so the plan's monthly allowance must be checked before launch.
+- **References:** [Session 7](archive/phase-3.md#2026-11-28--session-7-phase-3-task-311-redis-client--connectivity), [Session 8](archive/phase-3.md#2026-11-28--session-8-phase-3-task-312-distributed-rate-limiting), [Session 9](archive/phase-3.md#2026-11-28--session-9-task-312-review-follow-ups).
+
+## ADR-08 — Atomic Lua scripts, Redis time, rolling minutes, UTC days
+
+- **Status:** Accepted.
+- **Decision:** quota checks and reservations run in single Lua scripts (all checks before any write); Redis `TIME` is the clock (the app clock only bounds skew); minute limits are **exact rolling 60 s sliding logs** (not fixed windows); daily limits reset at 00:00 UTC; Retry-After comes from the blocking entry.
+- **Alternatives:** fixed minute windows — rejected for the quota and global limits in Session 28.
+- **Rationale:** atomicity prevents over-admission under concurrency across instances; one clock avoids instance skew.
+- **Consequences:** a minute log may hold expired entries until the next write; a backwards Redis clock jump is not detected; Google's RPD resets at midnight Pacific, so a daily global value must stay at most half of the provider's RPD.
+- **References:** [Session 13](archive/phase-3.md#2026-11-29--session-13-task-331-atomic-tier-quotas--store-only), [Session 28](archive/phase-3.md#2026-12-15--session-28-task-351-aggregate-abuse-protection-research-and-architecture), [Session 30](archive/phase-3.md#2026-12-15--session-30-pr-75-review-follow-ups), [Session 32](archive/phase-3.md#2026-12-17--session-32-pr-76-review-follow-ups).
+
+## ADR-09 — Tiered visitor quotas, pseudonymous keys
+
+- **Status:** Accepted.
+- **Decision:** anonymous 2 / min and 5 / day keyed by IP (IPv6 /64); authenticated 5 / min and 30 / day keyed by user ID; separate namespaces, so signing in starts the user's own count. Redis stores only HMAC-SHA256 pseudonyms; keys are namespaced per environment.
+- **Rationale:** the roadmap's initial limits; a plain hash of an IPv4 is brute-forceable, a keyed HMAC is not.
+- **References:** [roadmap Phase 3](../../AI_CHAT_ROADMAP.md#phase-3--security-rate-limiting-and-cost-control); [Session 8](archive/phase-3.md#2026-11-28--session-8-phase-3-task-312-distributed-rate-limiting), [Session 13](archive/phase-3.md#2026-11-29--session-13-task-331-atomic-tier-quotas--store-only).
+
+## ADR-10 — Provider preflight token counting; reject over budget
+
+- **Status:** Accepted (Session 21 revised Session 20).
+- **Decision:** count **every** valid request with Gemini `countTokens` on the exact request (instructions + messages) before generation; reject over budget with 413 (no trimming or summarizing). Budgets: anonymous 4,000 in / 500 out, authenticated 8,000 in / 1,000 out. Character and body limits stay as infrastructure caps. Counting unavailable → fail closed.
+- **Alternatives:** local estimation only (under-counts by up to 82%); a hybrid local bound with counting only near the limit (Session 20 recommendation) — withdrawn because no upper bound on undercounting is established; kept as a possible future optimization.
+- **Consequences:** about 80–150 ms and one provider call per request; the count is a preflight limit, not a documented billing guarantee; the character caps can stop ordinary English conversations before the 8,000-token budget.
+- **References:** [Session 20](archive/phase-3.md#2026-12-14--session-20-task-341-token-counting-research-and-calibration), [Session 21](archive/phase-3.md#2026-12-14--session-21-task-341-pr-70-review-follow-ups), [Session 25](archive/phase-3.md#2026-12-14--session-25-task-344-token-budget-enforcement-in-apichat).
+
+## ADR-11 — Separate global counting and generation limits
+
+- **Status:** Accepted.
+- **Context:** per-IP and per-account limits multiply with the number of IPs or accounts; Google applies rate limits per project, so one abuser can exhaust the provider for everyone.
+- **Decision:** application-wide ceilings per environment: counting 20 / min and 200 / day, generation 10 / min and 100 / day, as typed server constants. Exhaustion → 503 `capacity_exhausted`.
+- **Rationale:** bounds what distributed traffic can make the app send to Gemini; a bounded cost is preferred over availability.
+- **Consequences:** a flood can exhaust shared capacity for legitimate visitors; values are not verified provider quotas; anonymous-only caps deferred; a monetary limit is separate (Task 3.6).
+- **References:** [Session 28](archive/phase-3.md#2026-12-15--session-28-task-351-aggregate-abuse-protection-research-and-architecture), [Session 29](archive/phase-3.md#2026-12-15--session-29-task-352-global-counting-policy-and-atomic-pre-count-admission), [Session 31](archive/phase-3.md#2026-12-17--session-31-task-353-atomic-global-generation-quota-reservation), [Session 33](archive/phase-3.md#2026-12-17--session-33-task-354-global-abuse-protection-integrated-into-apichat).
+
+## ADR-12 — Advisory pre-count admission, authoritative reservation
+
+- **Status:** Accepted.
+- **Context:** counting ran before reservation, so an exhausted visitor could still trigger a `countTokens` per request (Session 25).
+- **Decision:** before counting, one script reads the visitor's quota (read-only) and reserves a global counting attempt. After counting and the budget check, a second script reserves the visitor and global generation limits together; only `reserved` reaches the model.
+- **Rationale:** a visitor at their limit costs no provider call, while an over-budget request never consumes a generation attempt.
+- **Consequences:** concurrent requests can all pass the advisory check; the authoritative decision is the reservation. An admitted request costs 3 Redis round trips.
+- **References:** [Session 28](archive/phase-3.md#2026-12-15--session-28-task-351-aggregate-abuse-protection-research-and-architecture), [Session 33](archive/phase-3.md#2026-12-17--session-33-task-354-global-abuse-protection-integrated-into-apichat).
+
+## ADR-13 — Fail closed
+
+- **Status:** Accepted.
+- **Decision:** every limiter, identity, counting or quota path that does not end in a validated success rejects the request: 503 for infrastructure, 500 for configuration, never a bypass. Operations have deadlines (Redis 1 s, Auth 1.5 s, counting 1.5 s); the rate-limit SDK's own fail-open timeout is disabled.
+- **Rationale:** an outage must not turn into unbounded spend.
+- **Consequences:** Redis, Supabase or counting outages make the chat unavailable.
+- **References:** [Session 8](archive/phase-3.md#2026-11-28--session-8-phase-3-task-312-distributed-rate-limiting), [Session 10](archive/phase-3.md#2026-11-28--session-10-phase-3-task-32-authentication-and-identity), [Session 21](archive/phase-3.md#2026-12-14--session-21-task-341-pr-70-review-follow-ups).
+
+## ADR-14 — No automatic retries
+
+- **Status:** Accepted. Supersedes the earlier `maxRetries: 1` for generation (Session 3).
+- **Decision:** `streamText` runs with `maxRetries: 0`; `countTokens` has no retries; the Redis client has retries disabled. The visitor retries explicitly.
+- **Rationale:** one reservation → one provider call from us; Redis counters are not idempotent, so a retry after a lost response would double-count.
+- **Consequences:** transient failures reach the visitor. Not a hard billing cap: the provider may bill a failed call — the spend limit (Task 3.6) must count or bound each provider call.
+- **References:** [Session 8](archive/phase-3.md#2026-11-28--session-8-phase-3-task-312-distributed-rate-limiting) (Redis client retries off), [Session 21](archive/phase-3.md#2026-12-14--session-21-task-341-pr-70-review-follow-ups), [Session 25](archive/phase-3.md#2026-12-14--session-25-task-344-token-budget-enforcement-in-apichat).
+
+## ADR-15 — No refunds for reservations
+
+- **Status:** Accepted.
+- **Decision:** a counting or generation attempt, once reserved, stays used — after cancellation, Stop, provider failure, timeout, a 413 or a later rejection. Retry/regenerate is a new attempt. Non-billable checks (model configuration, conversion, disconnects) run before reserving.
+- **Rationale:** no visible text does not mean no billable usage.
+- **Consequences:** a visitor can lose an attempt to a failure; exceptional script failures over-count rather than under-count.
+- **References:** [Session 13](archive/phase-3.md#2026-11-29--session-13-task-331-atomic-tier-quotas--store-only), [Session 15](archive/phase-3.md#2026-12-14--session-15-task-332-quota-integration-into-apichat), [Session 33](archive/phase-3.md#2026-12-17--session-33-task-354-global-abuse-protection-integrated-into-apichat).
+
+## ADR-16 — Client error contract; generic capacity message
+
+- **Status:** Accepted.
+- **Decision:** 429 bodies carry `code` (`rate_limited` / `daily_quota_exceeded`) and `retryAfterSeconds` mirroring `Retry-After`; the browser trusts only those two codes and a bounded integer. Capacity exhaustion is a 503 with code `capacity_exhausted`, one body for every stage and window, deliberately outside the 429 allowlist; the browser shows the generic "temporarily unavailable" message with no countdown. Rejected messages return to the composer; nothing is resent automatically.
+- **Rationale:** never show server or provider text; do not reveal which global limit ran out.
+- **References:** [Session 17](archive/phase-3.md#2026-12-14--session-17-task-333-frontend-quota-handling), [Session 33](archive/phase-3.md#2026-12-17--session-33-task-354-global-abuse-protection-integrated-into-apichat), [Session 35](archive/phase-3.md#2026-12-18--session-35-task-355-final-frontend-and-live-gemini-verification).
+
+## ADR-17 — Metadata-only logging and stripped provider data
+
+- **Status:** Accepted.
+- **Decision:** logs contain allowlisted fields only (outcomes, tiers, enum kinds, counts, durations, token usage); never content, identifiers, keys or raw errors. Reasoning text, sources and provider metadata (e.g. `thoughtSignature`) are not sent to the browser.
+- **Consequences:** debugging relies on enum kinds; Phase 5 (tool calling with thinking) must revisit preserving signatures, ideally from server-held history.
+- **References:** [Session 3](archive/phase-2.md#2026-11-27--session-3-phase-2-task-21), [Session 6](archive/phase-2.md#2026-11-27--session-6-task-22-review-follow-ups-edge-cases--hookcomponent-tests).
+
+## ADR-18 — `/api/chat` is development-only until Phase 3 is complete
+
+- **Status:** Accepted.
+- **Decision:** the route returns 404 unless `NODE_ENV === 'development'` (production, previews, `next start` and tests).
+- **Rationale:** the remaining cost controls (spend limit and emergency switch, Task 3.6) and deployment configuration are not done.
+- **Consequences:** lifting the guard is an explicit launch decision after Task 3.6 and the launch checklist.
+- **References:** [Session 3](archive/phase-2.md#2026-11-27--session-3-phase-2-task-21); [`chat.ts`](../../src/pages/api/chat.ts).
