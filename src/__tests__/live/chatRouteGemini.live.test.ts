@@ -52,13 +52,27 @@ import {
   createUpstashLiveFetch,
   LiveNetworkRefusedError,
 } from '@/__tests__/helpers/liveNetworkGuard';
+import {
+  checkConsumption,
+  checkLifecycle,
+  dayCounterDelta,
+  type Consumption,
+  type LifecycleExpectation,
+} from '@/__tests__/helpers/liveLifecycle';
 import { TOKEN_BUDGET_FIXTURES } from '@/__tests__/helpers/tokenBudgetFixtures';
 import type { TokenBudgetFixture } from '@/__tests__/helpers/tokenBudgetFixtures';
 import handler from '@/pages/api/chat';
 import { CHAT_MODEL_ID } from '@/library/ai/model';
 import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
 import { CHAT_TOKEN_POLICY } from '@/library/ai/tokenPolicy';
-import { dayKey, getChatQuotaKeyBase, minuteKey, utcDay } from '@/library/rateLimit/chatQuota';
+import { getGlobalCountKeyBase } from '@/library/rateLimit/chatAdmission';
+import {
+  dayKey,
+  getChatQuotaKeyBase,
+  getGlobalGenerationKeyBase,
+  minuteKey,
+  utcDay,
+} from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { toRateLimitSubject } from '@/library/rateLimit/clientIp';
 import { getRedisClient } from '@/library/redis/client';
@@ -389,6 +403,115 @@ async function quotaState(subject: QuotaSubject) {
   return { minuteEntries, dayCount: Number(dayCount ?? 0) };
 }
 
+/**
+ * Day counters (cumulative reservations today) and minute-log sizes (currently active entries)
+ * for the two global limits and one visitor, read outside the request path with the production
+ * key builders. TIME is read before and after the reads; a snapshot that straddles 00:00 UTC is
+ * discarded and taken again, so every value belongs to `day`.
+ */
+type Snapshot = Consumption & {
+  day: number;
+  redisMs: number;
+  countingActive: number;
+  generationActive: number;
+};
+
+async function snapshot(subject: QuotaSubject): Promise<Snapshot> {
+  const redis = getRedisClient();
+  const visitor = keyBase(subject);
+  const counting = getGlobalCountKeyBase();
+  const generation = getGlobalGenerationKeyBase();
+  const nowMs = async () => {
+    const [seconds, micros] = await redis.time();
+    return Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const taken = await setup(async () => {
+      const redisMs = await nowMs();
+      const day = utcDay(redisMs);
+      const [c, g, v, countingActive, generationActive] = await Promise.all([
+        redis.get<number>(dayKey(counting, day)),
+        redis.get<number>(dayKey(generation, day)),
+        redis.get<number>(dayKey(visitor, day)),
+        redis.zcard(minuteKey(counting)),
+        redis.zcard(minuteKey(generation)),
+      ]);
+      if (utcDay(await nowMs()) !== day) return undefined; // straddled midnight: read again
+      return {
+        day,
+        redisMs,
+        counting: Number(c ?? 0),
+        generation: Number(g ?? 0),
+        visitor: Number(v ?? 0),
+        countingActive,
+        generationActive,
+      };
+    });
+    if (taken) return taken;
+  }
+  throw new Error('could not read the counters within one UTC day');
+}
+
+/** Per-scenario consumption, measured from the day counters around each request. */
+const ledger: (Consumption & { scenario: string; exact: boolean })[] = [];
+let firstSnapshotMs: number | undefined;
+let lastSnapshot: Snapshot | undefined;
+/** Printed in afterAll, once the console spies are restored. */
+let activeReport: Record<string, number> | undefined;
+
+/**
+ * What one request consumed: day-counter deltas between snapshots taken just before and just
+ * after it. Same Redis day → exact; across 00:00 UTC → only an upper bound (`dayCounterDelta`).
+ */
+function expectConsumed(
+  scenario: string,
+  before: Snapshot,
+  after: Snapshot,
+  expected: Consumption,
+) {
+  const counters = ['counting', 'generation', 'visitor'] as const;
+  const deltas = counters.map((counter) =>
+    dayCounterDelta(
+      { day: before.day, value: before[counter] },
+      { day: after.day, value: after[counter] },
+    ),
+  );
+  const exact = deltas.every((delta) => delta.exact);
+  const [counting, generation, visitor] = deltas.map((delta) =>
+    delta.exact ? delta.delta : delta.afterMidnight,
+  );
+  const observed = { counting, generation, visitor };
+  ledger.push({ scenario, exact, ...observed });
+  firstSnapshotMs ??= before.redisMs;
+  lastSnapshot = after;
+  expect(checkConsumption(observed, expected, exact), `${scenario}: consumption`).toEqual([]);
+}
+
+const ADMITTED: LifecycleExpectation = {
+  admission: true,
+  countTokens: true,
+  reservation: true,
+  stream: true,
+};
+const OVER_BUDGET: LifecycleExpectation = {
+  admission: true,
+  countTokens: true,
+  reservation: false,
+  stream: false,
+};
+
+/** Request order and logical call counts on the wire (`checkLifecycle`). */
+function expectLifecycle(sample: Sample, expected: LifecycleExpectation) {
+  const wire = sample.calls.map(({ service, kind, name, start, end }) => ({
+    service,
+    kind,
+    name,
+    start,
+    end,
+  }));
+  expect(checkLifecycle(wire, expected), `${sample.scenario}: request lifecycle`).toEqual([]);
+}
+
 // --- Tests ------------------------------------------------------------------------------------
 
 describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-in)', () => {
@@ -425,6 +548,9 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
       console.table(rows);
       console.info('[gemini route live] preflight countTokens vs reported input');
       console.table(comparisons);
+      console.info('[gemini route live] reservations per scenario (day-counter deltas)');
+      console.table(ledger);
+      console.info('[gemini route live] active minute-log entries at the end', activeReport);
       const redis = getRedisClient();
       await setup(async () => {
         if (keys.length > 0) await redis.del(...keys);
@@ -475,20 +601,10 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
     expect(sample.status).toBe(200);
     expect(sample.body.includes('"type":"text-delta"'), 'stream carried text').toBe(true);
     expect(sample.body.includes('"type":"error"'), 'stream reported an error').toBe(false);
-    // Order on the wire: IP limiter → count admission → countTokens → one generation
-    // reservation → Gemini stream.
-    const [limiter] = callsOf(sample, 'ip-limiter');
-    const admission = callsOf(sample, 'admission');
-    const [count] = callsOf(sample, 'countTokens');
-    const quota = callsOf(sample, 'quota');
+    // IP limiter → count admission → countTokens → generation reservation → Gemini stream,
+    // each exactly once logically (a NOSCRIPT fallback EVAL is allowed), nothing else.
+    expectLifecycle(sample, ADMITTED);
     const stream = callsOf(sample, 'stream');
-    expect(admission.filter((c) => c.name === 'evalsha')).toHaveLength(1);
-    expect(quota.filter((c) => c.name === 'evalsha')).toHaveLength(1);
-    expect(stream).toHaveLength(1);
-    expect(limiter.end).toBeLessThanOrEqual(admission[0].start);
-    expect(admission.at(-1)?.end ?? Infinity).toBeLessThanOrEqual(count.start);
-    expect(count.end).toBeLessThanOrEqual(quota[0].start);
-    expect(quota.at(-1)?.end ?? Infinity).toBeLessThanOrEqual(stream[0].start);
     expect(stream[0].status).toBe(200);
     expect(stream[0].maxOutputTokens).toBe(maxOutputTokens); // the tier's cap reached Gemini
 
@@ -524,9 +640,8 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
       maxInputTokens,
     };
     expect(isDeepStrictEqual(parseJson(sample.body), expected), 'exact 413 body').toBe(true);
-    expect(callsOf(sample, 'admission').length).toBeGreaterThanOrEqual(1); // admitted, counted…
-    expect(callsOf(sample, 'quota')).toHaveLength(0); // …but no reservation attempted
-    expect(callsOf(sample, 'stream')).toHaveLength(0); // no generation
+    // Limited, admitted and counted once each — but no reservation attempted and no generation.
+    expectLifecycle(sample, OVER_BUDGET);
     const state = await quotaState(subject);
     expect(state).toEqual({ minuteEntries: 0, dayCount: 0 });
   }
@@ -536,23 +651,29 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
   it('anonymous, small conversation: counted, admitted and streamed with the 500 cap', async () => {
     const ip = randomIp();
     const { anonymous } = CHAT_TOKEN_POLICY.tiers;
+    const before = await snapshot(subjectFor(ip));
     const { sample, logIndex, inputTokens, countEntry } = await run(
       'anonymous · SMALL',
       'SMALL',
       ip,
     );
+    const after = await snapshot(subjectFor(ip));
     expect(inputTokens).toBeGreaterThan(0);
     expect(inputTokens).toBeLessThanOrEqual(anonymous.maxInputTokens);
     await expectAdmitted(sample, logIndex, inputTokens, subjectFor(ip), anonymous.maxOutputTokens);
+    expectConsumed(sample.scenario, before, after, { counting: 1, generation: 1, visitor: 1 });
     measure(sample, { inputTokens, countMs: countEntry?.durationMs });
   });
 
   it('anonymous, medium conversation: 413 with the anonymous budget, nothing reserved', async () => {
     const ip = randomIp();
+    const before = await snapshot(subjectFor(ip));
     const { sample, inputTokens, countEntry } = await run('anonymous · MEDIUM', 'MEDIUM', ip);
+    const after = await snapshot(subjectFor(ip));
     expect(inputTokens).toBeGreaterThan(CHAT_TOKEN_POLICY.tiers.anonymous.maxInputTokens);
     expect(inputTokens).toBeLessThanOrEqual(CHAT_TOKEN_POLICY.tiers.authenticated.maxInputTokens);
     await expectRejected(sample, subjectFor(ip), 4_000);
+    expectConsumed(sample.scenario, before, after, { counting: 1, generation: 0, visitor: 0 });
     mediumAnonymousCount = inputTokens;
     measure(sample, { inputTokens, countMs: countEntry?.durationMs });
   });
@@ -561,12 +682,14 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
     const ip = randomIp();
     const user = simulatedUser();
     const { authenticated } = CHAT_TOKEN_POLICY.tiers;
+    const before = await snapshot(subjectFor(ip, user.id));
     const { sample, logIndex, inputTokens, countEntry } = await run(
       'authenticated (simulated) · MEDIUM',
       'MEDIUM',
       ip,
       user.token,
     );
+    const after = await snapshot(subjectFor(ip, user.id));
     // Same content, same count; only the server-selected tier differs.
     expect(inputTokens).toBe(mediumAnonymousCount);
     expect(countEntry?.maxInputTokens).toBe(authenticated.maxInputTokens);
@@ -577,21 +700,59 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
       subjectFor(ip, user.id),
       authenticated.maxOutputTokens,
     );
+    expectConsumed(sample.scenario, before, after, { counting: 1, generation: 1, visitor: 1 });
     measure(sample, { inputTokens, countMs: countEntry?.durationMs });
   });
 
   it('authenticated (SIMULATED identity), large conversation: 413 with the 8,000 budget', async () => {
     const ip = randomIp();
     const user = simulatedUser();
+    const before = await snapshot(subjectFor(ip, user.id));
     const { sample, inputTokens, countEntry } = await run(
       'authenticated (simulated) · LARGE',
       'LARGE',
       ip,
       user.token,
     );
+    const after = await snapshot(subjectFor(ip, user.id));
     expect(inputTokens).toBeGreaterThan(CHAT_TOKEN_POLICY.tiers.authenticated.maxInputTokens);
     await expectRejected(sample, subjectFor(ip, user.id), 8_000);
+    expectConsumed(sample.scenario, before, after, { counting: 1, generation: 0, visitor: 0 });
     measure(sample, { inputTokens, countMs: countEntry?.durationMs });
+  });
+
+  it('consumed 4 counting, 2 generation and 2 visitor reservations in total', () => {
+    expect(ledger.map((entry) => entry.scenario)).toHaveLength(4);
+    const total = ledger.reduce(
+      (sum, entry) => ({
+        counting: sum.counting + entry.counting,
+        generation: sum.generation + entry.generation,
+        visitor: sum.visitor + entry.visitor,
+      }),
+      { counting: 0, generation: 0, visitor: 0 },
+    );
+    const exact = ledger.every((entry) => entry.exact);
+    // Cumulative: exact unless a scenario straddled 00:00 UTC (then an upper bound).
+    expect(
+      checkConsumption(total, { counting: 4, generation: 2, visitor: 2 }, exact),
+      'suite total',
+    ).toEqual([]);
+    // Currently active minute-log entries: every reservation while the suite has spanned less
+    // than one rolling window, otherwise only those still inside it (never more).
+    const spanMs = (lastSnapshot?.redisMs ?? 0) - (firstSnapshotMs ?? 0);
+    const active = {
+      counting: lastSnapshot?.countingActive ?? -1,
+      generation: lastSnapshot?.generationActive ?? -1,
+    };
+    activeReport = { ...active, spanMs: Math.round(spanMs) };
+    if (spanMs < 60_000) {
+      expect(active).toEqual({ counting: 4, generation: 2 });
+    } else {
+      expect(active.counting).toBeGreaterThanOrEqual(0);
+      expect(active.counting).toBeLessThanOrEqual(4);
+      expect(active.generation).toBeGreaterThanOrEqual(0);
+      expect(active.generation).toBeLessThanOrEqual(2);
+    }
   });
 
   it('logged and returned nothing sensitive', () => {

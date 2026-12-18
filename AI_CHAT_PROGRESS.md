@@ -7,10 +7,69 @@ Tracks progress against `AI_CHAT_ROADMAP.md`. Update at the end of each session.
 ## Current status
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are done.
-- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**, **3.4.4 token-budget enforcement in `/api/chat` (Session 25; reviewed, approved and merged into `dev` through PR #73)**, **3.4.5 frontend token-budget verification and opt-in live Gemini verification (Sessions 26–27; reviewed, approved and merged into `dev` through PR #74)**. Task 3.4 is complete. **3.5.1 aggregate abuse protection research and architecture (Session 28; reviewed and approved with adjustments)**, **3.5.2 global counting policy and atomic pre-count admission (Sessions 29–30; reviewed, approved and merged into `dev` through PR #75)**, **3.5.3 atomic global generation quota reservation (Sessions 31–32; reviewed, approved and merged into `dev` through PR #76)**.
-- **In review:** Task 3.5.4, global abuse protection integrated into `/api/chat` (Session 33), is in **PR #77** (branch `feature/ai-chat-global-quota-integration`). The review approved the production implementation and architecture subject to two live-test reliability findings; both are fixed in Session 34 and await follow-up review.
-- **Next:** follow-up review of PR #77. Then Task 3.5.5 waits for approval. `/api/chat` stays **development only**.
+- **Done:** 3.1.1 Redis client, 3.1.2 distributed IP rate limiting (PR #63), 3.2 authentication and identity (PR #64; browser smoke tests pending), **3.3.1 atomic tier quota store (Sessions 13–14; reviewed, approved and merged into `dev` through PR #65)**, **3.3.2 quota integration into `/api/chat` (Sessions 15–16; reviewed, approved and merged into `dev` through PR #67)**, **3.3.3 frontend quota handling (Session 17; reviewed, approved and merged into `dev` through PR #68)**, **3.3.4 live end-to-end quota verification (Sessions 18–19; reviewed, approved and merged into `dev` through PR #69)**. Task 3.3 is complete. **3.4.1 token-counting research and calibration (Sessions 20–21; reviewed, approved and merged into `dev` through PR #70)**, **3.4.2 token policy and Gemini count-request builder (Session 22; reviewed, approved and merged into `dev` through PR #71)**, **3.4.3 Gemini `countTokens` client (Sessions 23–24; reviewed, approved and merged into `dev` through PR #72)**, **3.4.4 token-budget enforcement in `/api/chat` (Session 25; reviewed, approved and merged into `dev` through PR #73)**, **3.4.5 frontend token-budget verification and opt-in live Gemini verification (Sessions 26–27; reviewed, approved and merged into `dev` through PR #74)**. Task 3.4 is complete. **3.5.1 aggregate abuse protection research and architecture (Session 28; reviewed and approved with adjustments)**, **3.5.2 global counting policy and atomic pre-count admission (Sessions 29–30; reviewed, approved and merged into `dev` through PR #75)**, **3.5.3 atomic global generation quota reservation (Sessions 31–32; reviewed, approved and merged into `dev` through PR #76)**, **3.5.4 global abuse protection integrated into `/api/chat` (Sessions 33–34; reviewed, approved and merged into `dev` through PR #77)**.
+- **Awaiting independent review:** Task 3.5.5, final frontend and live Gemini verification of global abuse protection (Session 35, branch `feature/ai-chat-global-quota-verification`, local and uncommitted). Verification passed; Task 3.5 is not marked complete until the review.
+- **Next:** independent review of Task 3.5.5. Task 3.6 waits for approval. `/api/chat` stays **development only**.
 - **Still pending:** manual browser authentication smoke tests (Task 3.2), and live coverage of a genuine signed-in session (no dedicated Supabase test account is configured; the live Auth suite's one skip).
+
+---
+
+## 2026-12-18 — Session 35 (Task 3.5.5: final frontend and live Gemini verification)
+
+Verification task. Test-only changes; no production code, policy, model, budget or dependency change.
+
+### Frontend decision
+
+`capacity_exhausted` keeps the generic 503 text ("The chat is temporarily unavailable. Your message is back in the box — please try again shortly."). Reviewed, no change needed: `describeChatError` returns a fixed string for any 503 and never reads the body. The existing real-route test (`useChatSession.test.tsx`, "shared capacity") covers: the message returns to the composer once, merged with a draft typed meanwhile; earlier turns are kept; no Retry; no automatic resend (backend requests and provider calls unchanged after 200 ms); recovery once capacity returns. The 429/413/401 tests are unchanged and pass.
+
+### Test changes
+
+- New `src/__tests__/helpers/liveLifecycle.ts` (pure, 21 network-free tests):
+  - `checkLifecycle` checks one request's wire calls. Order: IP limiter → admission → countTokens → reservation → stream. Each reached Redis stage is one logical operation (`checkScriptOperation`: EVALSHA plus at most one EVAL). Each reached Gemini stage is one call. Unreached stages make no calls, and nothing else is allowed.
+  - `dayCounterDelta` / `checkConsumption`: an exact delta on the same Redis UTC day; only an upper bound across 00:00 UTC (the old day's key has expired).
+- Gemini suite:
+  - The order and count assertions now use `checkLifecycle`.
+  - Each scenario snapshots, outside the request path, the global counting and generation day counters, the visitor day counter and both global minute logs. It uses the production key builders and Redis TIME before and after the reads (a snapshot straddling midnight is retaken).
+  - It asserts each scenario's consumption, plus a suite total of 4 / 2 / 2.
+  - Cumulative reservations (day counters) are kept separate from active entries (minute logs). The active entries must equal the cumulative count only when the suite spans less than one rolling window; otherwise they are a bound.
+- `chatRoute.live` seeded capacity tests use `checkLifecycle`, so the IP limiter must be reached exactly once.
+
+### Live Gemini run (once, authorized; 13:59 UTC; no midnight crossing, suite span < 60 s)
+
+| Scenario                           | Status | Preflight = reported input | Output cap sent | Counting / generation / visitor |
+| ---------------------------------- | ------ | -------------------------- | --------------- | ------------------------------- |
+| anonymous · SMALL                  | 200    | 129 = 129                  | 500             | 1 / 1 / 1                       |
+| anonymous · MEDIUM                 | 413    | 6,593 (count only)         | —               | 1 / 0 / 0                       |
+| authenticated (simulated) · MEDIUM | 200    | 6,593 = 6,593              | 1,000           | 1 / 1 / 1                       |
+| authenticated (simulated) · LARGE  | 413    | 12,555 (count only)        | —               | 1 / 0 / 0                       |
+
+- Totals: 4 / 2 / 2 as expected (exact). The active minute-log entries at the end were 4 counting and 2 generation.
+- Gemini: 4 `countTokens` + 2 streams + 0 non-streaming (= budget). Output tokens 1 each, reasoning 0, finish `stop`.
+- Upstash: 10 request-path HTTP calls (3 per admitted request, 2 per 413), 0 EVAL fallbacks, 70 setup calls; 32 keys recorded, 0 left after exact deletion, 0 isolation violations. Privacy checks passed.
+- Latency (one sample each, not a benchmark):
+  - IP limiter 19–22 ms; admission 18–24 ms; reservation 20–23 ms.
+  - `countTokens` 79–154 ms (the first includes connection setup).
+  - Total for an admitted request 540–635 ms; for a 413, ≈ 134 ms.
+- Authentication was SIMULATED (mocked `verifyIdentity`); a genuine Supabase session is still not covered.
+- After the run, the per-scenario table's print moved from the test to `afterAll` (the console spy had captured it); this reporting-only change was not re-run against Gemini.
+
+### Validation
+
+| Check                                                             | Result                                                                                                                                                                                                                                                           |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `yarn test`                                                       | 841/841 (30 files)                                                                                                                                                                                                                                               |
+| `yarn test:live` (Gemini disabled)                                | 118 passed, 9 skipped; 0 keys left, 0 isolation violations                                                                                                                                                                                                       |
+| Zero-budget dry run of the Gemini suite (temporary copy, deleted) | 0 Gemini calls forwarded; snapshots read real Upstash; 0 keys left                                                                                                                                                                                               |
+| app / research `tsc`                                              | pass / pass                                                                                                                                                                                                                                                      |
+| `next build`                                                      | pass                                                                                                                                                                                                                                                             |
+| Prettier (changed files)                                          | pass                                                                                                                                                                                                                                                             |
+| Mutations                                                         | 11/11 caught: missing IP limiter, missing / duplicate admission, missing / duplicate reservation, reservation before the input budget, foreign namespace, over-consumption accepted, midnight delta treated as exact, duplicate EVALSHA ignored, limiter ignored |
+
+### Remaining limitations
+
+- Simulated authentication only (no dedicated Supabase test account); manual browser auth smoke tests still pending.
+- The across-midnight consumption path is covered by unit tests, not a live crossing.
+- One live sample per scenario; latency figures are indicative.
 
 ---
 
@@ -2644,8 +2703,8 @@ Measured with `MockLanguageModelV4` against installed `ai@7.0.181`:
 
 ## Next session — exact starting point
 
-1. Follow-up review of PR #77 (Task 3.5.4, Session 33) with the Session 34 review fixes.
-2. **After approval only:** Task 3.5.5 — optional dedicated frontend copy for `capacity_exhausted` (today the generic 503 text) and the opt-in live Gemini route verification of the two-stage lifecycle (its fixture is already updated). Then Task 3.6: spend control and the emergency disable switch.
+1. Independent review of Task 3.5.5 (Session 35). On approval, Task 3.5 is complete.
+2. **After approval only:** Task 3.6 — spend control and the emergency disable switch.
 3. Still pending from 3.2: the manual browser auth smoke tests.
 4. Optional: a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`). It would enable the skipped live Auth test and a genuine-session authenticated route measurement.
 

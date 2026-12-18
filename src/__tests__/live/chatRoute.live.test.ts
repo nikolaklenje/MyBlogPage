@@ -33,7 +33,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { startApiServer } from '@/__tests__/helpers/apiServer';
 import type { TestApiServer } from '@/__tests__/helpers/apiServer';
 import { makeToken } from '@/__tests__/helpers/fakeSupabaseAuth';
-import { checkScriptOperation } from '@/__tests__/helpers/liveNetworkGuard';
+import { checkLifecycle, type WireCall } from '@/__tests__/helpers/liveLifecycle';
 import handler from '@/pages/api/chat';
 import { getChatModel } from '@/library/ai/model';
 import { dayKey, getChatQuotaKeyBase, minuteKey, utcDay } from '@/library/rateLimit/chatQuota';
@@ -531,28 +531,24 @@ function expectAdmitted(sample: Sample) {
 }
 
 /**
- * The quota stages a sequential request reached, as seen on the wire. Each reached stage is
- * exactly one EVALSHA plus at most one EVAL fallback (NOSCRIPT on a cold script cache);
- * a stage that must not run sent nothing; nothing but the IP limiter and the two quota
- * scripts was sent; and the stages ran in order (limiter → admission → reservation).
+ * The Redis stages a sequential request reached, as seen on the wire (`checkLifecycle`): the
+ * IP limiter always, then each reached quota stage exactly once logically (one EVALSHA, plus
+ * at most one EVAL after NOSCRIPT), unreached stages not at all, nothing else, in order
+ * limiter → admission → reservation. Token counting is simulated in this suite (never on the
+ * wire), so no Gemini call may appear.
  */
 function expectQuotaStages(sample: Sample, reached: { admission: boolean; reservation: boolean }) {
-  const inOrder = (kind: Kind) => [...upstashCalls(sample, kind)].sort((a, b) => a.start - b.start);
-  const stages = { admission: inOrder('admission'), reservation: inOrder('quota') };
-  for (const [stage, calls] of Object.entries(stages) as [keyof typeof stages, NetCall[]][]) {
-    const verdict = checkScriptOperation(
-      calls.map((c) => c.command),
-      reached[stage],
-    );
-    expect(verdict, `${stage} stage commands`).toBe('ok');
-  }
-  expect(upstashCalls(sample, 'other'), 'no unexpected Redis commands').toHaveLength(0);
-  const limiter = inOrder('ip-limiter');
-  const sequence = [limiter, stages.admission, stages.reservation].filter((c) => c.length > 0);
-  for (let i = 1; i < sequence.length; i++) {
-    const previousEnd = Math.max(...sequence[i - 1].map((c) => c.end));
-    expect(previousEnd, 'quota stages run in order').toBeLessThanOrEqual(sequence[i][0].start);
-  }
+  const wire: WireCall[] = sample.calls
+    .filter((c) => c.service === 'upstash')
+    .map((c) => ({
+      service: 'upstash',
+      kind: c.kind,
+      name: c.command,
+      start: c.start,
+      end: c.end,
+    }));
+  const problems = checkLifecycle(wire, { ...reached, countTokens: false, stream: false });
+  expect(problems, 'request-path Redis stages').toEqual([]);
 }
 
 function expectRejectedBeforeProvider(sample: Sample) {
