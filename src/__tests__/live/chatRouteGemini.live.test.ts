@@ -38,6 +38,9 @@
  *   scope's, nor the bare `nicode:test:` namespace). Local: only the test
  *   server's `/api/chat`. Redirects are never followed. Anything else is refused. Cleanup
  *   deletes exactly the keys this suite sent — never a pattern or FLUSH.
+ * Emergency switch (Task 3.6.2): the suite enables ONLY its own scope's control key once, in the
+ *   setup phase, with a safety expiry (`testControlKey`). The guard refuses any other control
+ *   key and any control-key SET without an expiry. The Gemini budget is unchanged.
  * Output: counts, statuses and timings only — never content, keys, IPs, IDs or provider text.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -51,6 +54,8 @@ import {
   createLiveTestScope,
   createUpstashLiveFetch,
   LiveNetworkRefusedError,
+  TEST_CONTROL_KEY_TTL_SECONDS,
+  testControlKey,
 } from '@/__tests__/helpers/liveNetworkGuard';
 import {
   activeWindowBounds,
@@ -143,7 +148,9 @@ type NetCall = {
 };
 
 // ZCOUNT (not ZCARD): minute logs are measured by ACTIVE entries, never stored ones.
-const ALLOWED_REDIS = new Set(['evalsha', 'eval', 'time', 'get', 'zcount', 'del', 'exists']);
+// SET: only the setup of this scope's own control key (the guard's control-key rule adds the
+// exact-scope and expiry checks).
+const ALLOWED_REDIS = new Set(['evalsha', 'eval', 'time', 'get', 'set', 'zcount', 'del', 'exists']);
 const net = {
   calls: [] as NetCall[],
   phase: 'request' as NetCall['phase'],
@@ -183,6 +190,7 @@ function installNetworkGuard(serverOrigin: () => string) {
     restUrl: upstashRestUrl,
     namespace: SUITE_NAMESPACE, // this execution's scope only
     allowedCommands: ALLOWED_REDIS,
+    controlScope: () => SUITE_NAMESPACE, // control keys: this execution's exact key only
     forward: realFetch,
   });
   const geminiFetch = gemini.fetch;
@@ -534,6 +542,12 @@ describe.skipIf(!enabled)('/api/chat live with real Gemini token counting (opt-i
     }
     installNetworkGuard(() => server?.baseUrl ?? 'http://unset.invalid');
     server = await startApiServer(handler);
+    // A fresh scope has a MISSING switch (503): enable this execution's own key only.
+    await setup(() =>
+      getRedisClient().set(testControlKey(SUITE_NAMESPACE), 'enabled', {
+        ex: TEST_CONTROL_KEY_TTL_SECONDS,
+      }),
+    );
   });
 
   beforeEach(() => {

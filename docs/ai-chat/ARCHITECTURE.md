@@ -1,6 +1,6 @@
 # AI Chat — Architecture
 
-How the chat works **today** (after Task 3.5, PR #78). This describes the current implementation; for status and open work see [AI_CHAT_PROGRESS.md](../../AI_CHAT_PROGRESS.md), for the reasons behind the design see [DECISIONS.md](DECISIONS.md), and for history see the [session archives](archive/phase-3.md).
+How the chat works **today** (after Task 3.5, PR #78, and the Task 3.6.2 emergency switch). This describes the current implementation; for status and open work see [AI_CHAT_PROGRESS.md](../../AI_CHAT_PROGRESS.md), for the reasons behind the design see [DECISIONS.md](DECISIONS.md), and for history see the [session archives](archive/phase-3.md).
 
 The source is the source of truth: where this document and the code disagree, the code wins and this document should be fixed.
 
@@ -41,12 +41,14 @@ flowchart TD
   H -- anonymous or authenticated --> I[Tier, token limits, quota subject]
   I --> J[Resolve model, convert messages]
   J --> K{Count admission script}
+  K -- switch off, missing or invalid --> R503s[503 Service unavailable]
   K -- visitor limit --> R429b[429 rate_limited / daily_quota_exceeded]
   K -- global counting capacity --> R503c[503 capacity_exhausted]
   K -- admitted --> L{Gemini countTokens}
   L -- unavailable --> R503d[503 / 500]
   L -- over input budget --> R413[413 input_budget_exceeded]
   L -- within budget --> M{Generation reservation script}
+  M -- switch off, missing or invalid --> R503t[503 Service unavailable]
   M -- visitor limit --> R429c[429 rate_limited / daily_quota_exceeded]
   M -- global generation capacity --> R503e[503 capacity_exhausted]
   M -- reserved --> N[streamText, tier output cap, no retries]
@@ -63,9 +65,9 @@ flowchart TD
 | 5   | Identity               | After the limiter and validation, so neither floods nor malformed bodies cost an Auth round trip. Then a disconnect check.                                                                                                |
 | 6   | Tier and subject       | Tier from the verified identity only. One `QuotaSubject` (user ID, or canonical IP) for both quota stages.                                                                                                                |
 | 7   | Model + conversion     | Non-billable failures (missing key, conversion error) happen before any quota is used. Then a disconnect check.                                                                                                           |
-| 8   | Count admission        | One atomic script: a read-only check of the visitor's own quota plus a reservation of one global counting attempt. Advisory for the visitor (see E).                                                                      |
+| 8   | Count admission        | One atomic script: the emergency switch, then a read-only check of the visitor's own quota plus a reservation of one global counting attempt. Advisory for the visitor (see E).                                           |
 | 9   | Token count + budget   | Exactly one `countTokens` of the exact generation request (instructions + all messages), 1.5 s deadline, no retries, cancelled on disconnect. `inputTokens <= maxInputTokens` passes.                                     |
-| 10  | Generation reservation | One atomic script: visitor minute + day and global generation minute + day, checked and reserved together. The only decision that admits a generation.                                                                    |
+| 10  | Generation reservation | One atomic script: the emergency switch again, then visitor minute + day and global generation minute + day, checked and reserved together. The only decision that admits a generation.                                   |
 | 11  | Generation             | `streamText` with server-controlled settings: `reasoning: 'minimal'`, the tier's `maxOutputTokens`, server instructions, `maxRetries: 0`, timeouts (60 s total, 15 s first chunk, 15 s between chunks), the abort signal. |
 | 12  | Stream to browser      | `toUIMessageStream` (no reasoning, no sources) piped as SSE; provider metadata stripped from every chunk; a timeout becomes a generic `error` chunk.                                                                      |
 | 13  | Completion log         | Exactly one per generation: `completed`, `failed`, `timed-out` or `aborted`, with token usage (see G).                                                                                                                    |
@@ -115,9 +117,11 @@ The global values are conservative application defaults, **not** verified provid
 | `{ns}:quota:chat:{anon\|user}:{HMAC}:day:YYYY-MM-DD`   | visitor day counter                                |
 | `{ns}:quota:chat:global:count:min` / `:day:YYYY-MM-DD` | global counting                                    |
 | `{ns}:quota:chat:global:gen:min` / `:day:YYYY-MM-DD`   | global generation                                  |
+| `{ns}:control:chat`                                    | emergency switch (string; operator-written only)   |
 
 **Scripts.** [`chatAdmission.ts`](../../src/library/rateLimit/chatAdmission.ts) and [`chatQuota.ts`](../../src/library/rateLimit/chatQuota.ts) each run one Lua script (EVALSHA, EVAL after NOSCRIPT) — atomic, so concurrent requests on any number of instances can never over-admit.
 
+- **Emergency switch** (Task 3.6.2, [ADR-19](DECISIONS.md#adr-19--redis-emergency-switch-checked-inside-both-quota-scripts)): both scripts declare `{ns}:control:chat` as `KEYS[9]` ([`getChatControlKey()`](../../src/library/rateLimit/chatQuota.ts)) and, right after validating their arguments and before `TIME` or any quota key, `GET` it: exactly `enabled` continues; `disabled` → `{7}`; missing → `{8}`; anything else (case, whitespace, other text) → `{14}`. A key of the wrong type makes `GET` raise WRONGTYPE, which surfaces as a script error (`response`, fail closed). The switch therefore wins over every quota check inside the scripts and a refused decision writes nothing; earlier route stages (dev guard, IP limiter, validation, identity) run as before. Code 6 is reserved for spend enforcement (Task 3.6.3). The scripts never write the key.
 - **Clock:** Redis `TIME` is authoritative; the app's clock is only a sanity check (|skew| > 24 h → fail closed, nothing written).
 - **Minute limits:** exact sliding logs. An entry is active while its score is greater than `now − 60 s`; Retry-After comes from the blocking entry. Expired entries are trimmed on the next write, so a log may physically hold expired entries.
 - **Day limits:** counters for the UTC day, `EXAT` next 00:00 UTC.
@@ -127,21 +131,40 @@ The global values are conservative application defaults, **not** verified provid
 - **No refunds:** a counting attempt stays used after a count failure, a 413, a later rejection or a disconnect; a generation attempt stays used after a provider failure, timeout or disconnect.
 - **Partial writes:** after its checks a script can only fail on an exceptional error (e.g. a duplicate reservation ID). It then over-counts rather than under-counts, and every key written still gets its expiry.
 
+### Emergency switch: operator runbook
+
+One persistent string key per environment: `nicode:production:control:chat`, `nicode:preview:control:chat`, `nicode:development:control:chat` (and `nicode:test:…` for local test runs). Changing one never affects another. Values are exactly `enabled` or `disabled`. There is no endpoint, environment variable or deploy involved: an operator writes the key with the Upstash console's CLI (or `redis-cli` with the database credentials, which are admin credentials — keep them out of shared shells and logs). Changes take effect on the next script call; no redeploy.
+
+| Step                    | Command                                    | Expected                                                                                                                                       |
+| ----------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Initialize (first time) | `SET nicode:<env>:control:chat enabled NX` | `OK`; or `nil` if the key already exists — then **do not** overwrite blindly: inspect it (below), because it may have been disabled on purpose |
+| Verify                  | `GET …` / `TYPE …` / `TTL …`               | `"enabled"` (or `"disabled"`) / `string` / `-1` (no expiry)                                                                                    |
+| Disable                 | `SET nicode:<env>:control:chat disabled`   | `OK`; new reservations refused at once                                                                                                         |
+| Re-enable               | `SET nicode:<env>:control:chat enabled`    | `OK` (plain SET on purpose: `NX` would not replace `disabled`); quotas continue from their stored counts                                       |
+
+- **Never** add `EX`/`PX`/`KEEPTTL` or `EXPIRE` to a real control key: it must not expire (an expired switch is missing, i.e. disabled). A plain `SET` also clears any expiry.
+- **Missing** (never initialized, deleted, data loss) → disabled, logged at `error` (`switch-missing`). Avoid `DEL` as a way to disable: it works, but is indistinguishable from data loss in the logs.
+- **Invalid** value (`Enabled`, `enabled `, `true`, …) → refused, logged at `error` (`invalid-switch`). **Wrong type** (e.g. a list) → script error, logged as `response`. Fix with a plain `SET` (after `DEL` for a wrong type).
+- **Fresh environments start disabled**, including local development: `/api/chat` answers 503 `{ "error": "Service unavailable" }` until `nicode:development:control:chat` is set to `enabled`. The application never creates or enables the key.
+- **Guarantee:** once the write is acknowledged, every **new** reservation (count admission or generation reservation) is refused. A request that has already passed count admission is refused at its generation reservation. A request that already holds a generation reservation may still start and finish its stream (bounded by the 60 s stream timeout); nothing is cancelled, and no reservation is refunded.
+- **Redis unavailable** → every request fails closed with the same generic 503, whatever the switch says.
+- **Consistency (Upstash docs, verified 2026-12-23):** a Lua script runs as one atomic step on the database, so the switch read and the quota writes of one call are ordered. Writes go to the primary; replication to other replicas is asynchronous (eventual consistency). Only `EVAL_RO` is documented as servable by read replicas, so the write-capable EVAL/EVALSHA used here are inferred — **not documented** — to run on the primary, which would see a switch write immediately. Not documented either: whether an acknowledged write can be lost on failover. Both are open questions for a live check; if the switch ever seems to lag, re-check after a few seconds and verify with `GET`. Eviction is off by default; if it is enabled, Upstash's policy targets keys with an expiry first, and the real switch has none.
+
 ## F. Error handling and frontend behaviour
 
 Server responses ([`chatContract.ts`](../../src/library/ai/chatContract.ts)) and what the browser shows ([`messages.ts`](../../src/library/chat/messages.ts)):
 
-| Status | Body                                                                                           | When                                           | Browser                                                                      |
-| ------ | ---------------------------------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------- |
-| 400    | `{ error }`                                                                                    | validation                                     | "too long" message; text back in the composer                                |
-| 401    | `{ error }` + `WWW-Authenticate`                                                               | invalid token                                  | asks to sign in again; text back                                             |
-| 413    | Next.js body-parser error (not our JSON schema)                                                | body > 64 KB, rejected before our handler runs | "too long — shorten or clear"; text back                                     |
-| 413    | `{ error: 'Conversation too long', code: 'input_budget_exceeded', maxInputTokens }`            | over the tier's input-token budget             | same generic 413 recovery (the body is not read)                             |
-| 429    | `{ error, code: 'rate_limited' \| 'daily_quota_exceeded', retryAfterSeconds }` + `Retry-After` | IP limiter or visitor quota                    | wait time from the allowlisted body; text back                               |
-| 503    | `{ error, code: 'capacity_exhausted', retryAfterSeconds }` + `Retry-After`                     | global capacity at either stage                | generic "temporarily unavailable"; text back (no countdown)                  |
-| 503    | `{ error: 'Service unavailable' }`                                                             | Redis, Auth or counting unavailable            | same generic message                                                         |
-| 500    | `{ error }`                                                                                    | configuration or defect                        | generic error                                                                |
-| 200    | SSE UI message stream; failures become a fixed `error` chunk                                   | generation                                     | streamed reply; on error/timeout the partial reply is kept and Retry offered |
+| Status | Body                                                                                           | When                                                                                             | Browser                                                                      |
+| ------ | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| 400    | `{ error }`                                                                                    | validation                                                                                       | "too long" message; text back in the composer                                |
+| 401    | `{ error }` + `WWW-Authenticate`                                                               | invalid token                                                                                    | asks to sign in again; text back                                             |
+| 413    | Next.js body-parser error (not our JSON schema)                                                | body > 64 KB, rejected before our handler runs                                                   | "too long — shorten or clear"; text back                                     |
+| 413    | `{ error: 'Conversation too long', code: 'input_budget_exceeded', maxInputTokens }`            | over the tier's input-token budget                                                               | same generic 413 recovery (the body is not read)                             |
+| 429    | `{ error, code: 'rate_limited' \| 'daily_quota_exceeded', retryAfterSeconds }` + `Retry-After` | IP limiter or visitor quota                                                                      | wait time from the allowlisted body; text back                               |
+| 503    | `{ error, code: 'capacity_exhausted', retryAfterSeconds }` + `Retry-After`                     | global capacity at either stage                                                                  | generic "temporarily unavailable"; text back (no countdown)                  |
+| 503    | `{ error: 'Service unavailable' }`                                                             | Redis, Auth or counting unavailable; emergency switch off, missing or invalid (no `Retry-After`) | same generic message                                                         |
+| 500    | `{ error }`                                                                                    | configuration or defect                                                                          | generic error                                                                |
+| 200    | SSE UI message stream; failures become a fixed `error` chunk                                   | generation                                                                                       | streamed reply; on error/timeout the partial reply is kept and Retry offered |
 
 Capacity responses share one schema and one fixed message; `retryAfterSeconds` (and `Retry-After`) can differ between requests and windows, and the body does not say which stage or limit was exhausted.
 
@@ -151,6 +174,7 @@ For every rejected request (400/401/413/429/503) the message returns to the comp
 
 - **Logs** are structured `console` calls with allowlisted fields only: fixed labels (`[chat] rate limited`, `[chat] auth rejected`, `[chat] count admission`, `[chat] token count`, `[chat] input budget exceeded`, `[chat] generation reservation`, `[chat] completion`, …), outcomes, tiers, enum error kinds, counts and durations.
 - **Never logged or returned:** message content, instructions, IPs, user IDs, tokens, HMAC pseudonyms, Redis keys and raw provider/Redis/Supabase errors. Responses also omit the model ID and provider metadata. `streamText`'s default `onError` (which would log the conversation) is overridden.
+- **Emergency switch decisions** are logged under the stage labels (`[chat] count admission` / `[chat] generation reservation`): `{ outcome: 'disabled', tier, reason: 'switch-off' }` at `warn`; `reason: 'switch-missing'` at `error`; an invalid value as `{ outcome: 'unavailable', errorKind: 'invalid-switch' }` at `error`. Never the key or the stored value.
 - **Usage:** the completion log records `preflightInputTokens`, `inputTokens`, `outputTokens` (which **already include** reasoning tokens) and `reasoningTokens` (a breakdown, not an addition), finish reason and duration. Reasoning text is never sent to the browser.
 - **Measurement limits:** aborted and timed-out generations end without final usage metadata, so the app does not know what they consumed; the preflight count equalled reported input in every measurement so far, but Google does not document it as the billed amount; there are no correlation IDs and no cost aggregation yet (Task 3.6).
 
@@ -184,7 +208,7 @@ So a missing final usage report (our aborted and timed-out generations) does not
 | Live Redis / Auth (`src/__tests__/live`)  | `yarn test:live`                                                   | Real Upstash and Supabase; Gemini suites skipped                                                                                                                                       |
 | Live Gemini                               | `RUN_GEMINI_LIVE_TESTS=1 yarn test:live <file>` (billable, opt-in) | Real Gemini `countTokens` and streaming, with a fixed call budget                                                                                                                      |
 
-Network protections differ per live suite; there is no single standard yet. The shared guards are [`liveNetworkGuard.ts`](../../src/__tests__/helpers/liveNetworkGuard.ts) (`classifyLiveDestination`: exact parsed origins; `createUpstashLiveFetch`: exact Upstash origin and command path, POST only, allowlisted commands, keys under a given prefix, `redirect: 'error'`) and [`geminiLiveFetch.ts`](../../src/__tests__/helpers/geminiLiveFetch.ts) (exact Gemini endpoints of the pinned model, POST only, call budget and output cap checked **before** sending, no redirects).
+Network protections differ per live suite; there is no single standard yet. **Control keys** (Task 3.6.2) have one shared rule in every Redis live suite (`checkControlKeyCommand` / `testControlKey` in `liveNetworkGuard.ts`): a command naming a control key is forwarded only for the **current test's exact random scope** (`nicode:test:<label><12 hex>:control:chat`, never the bare `nicode:test:control:chat`, a real environment's key or another test's), only for set/get/del/exists/ttl/pttl and the two scripts, and a `SET` only with a safety expiry of at most 6 h (`TEST_CONTROL_KEY_TTL_SECONDS`), so an interrupted run leaves nothing persistent. Suites enable their scope's switch in setup (never on the measured request path) and delete it while that scope is current. Refusals happen before anything is sent; deterministic tests cover them. The shared guards are [`liveNetworkGuard.ts`](../../src/__tests__/helpers/liveNetworkGuard.ts) (`classifyLiveDestination`: exact parsed origins; `createUpstashLiveFetch`: exact Upstash origin and command path, POST only, allowlisted commands, keys under a given prefix, `redirect: 'error'`) and [`geminiLiveFetch.ts`](../../src/__tests__/helpers/geminiLiveFetch.ts) (exact Gemini endpoints of the pinned model, POST only, call budget and output cap checked **before** sending, no redirects).
 
 | Suite                                          | Protection actually in place                                                                                                                                                                                                                                                                                                                    |
 | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -192,7 +216,7 @@ Network protections differ per live suite; there is no single standard yet. The 
 | `tokenCount.live` (opt-in, billable)           | Gemini guard (endpoints, budget, no redirects). No Redis.                                                                                                                                                                                                                                                                                       |
 | `chatAdmission.live`, `reserveGeneration.live` | Upstash guard with the `nicode:test:` prefix; each test also uses its own random scope (mocked namespace); exact-key cleanup.                                                                                                                                                                                                                   |
 | `chatRoute.live`                               | Custom instrumentation: refuses the Gemini host by substring; Upstash matched by URL **string prefix**, with a command allowlist and keys under `nicode:test:` (a random scope per test via the mocked namespace); no method or redirect checks; Supabase requests passed through and timed; other destinations not refused. Exact-key cleanup. |
-| `chatQuota.live`                               | Records keys for exact cleanup; random scope per test; no destination or command restrictions.                                                                                                                                                                                                                                                  |
+| `chatQuota.live`                               | Records keys for exact cleanup; random scope per test; the shared control-key rule at the fetch boundary; otherwise no destination or command restrictions.                                                                                                                                                                                     |
 | `rateLimit.live`                               | Counts Upstash requests; random subjects under `nicode:test:`; keys left to expire (no guard).                                                                                                                                                                                                                                                  |
 | `redis.live`                                   | `PING` only; no guard.                                                                                                                                                                                                                                                                                                                          |
 | `auth.live`                                    | Real Supabase Auth via `supabase-js`, no guard; never creates users.                                                                                                                                                                                                                                                                            |
@@ -203,7 +227,7 @@ Supabase requests are never guarded by the shared helpers. Authenticated route s
 
 Implemented: everything above. **Not implemented** (tracked in [AI_CHAT_PROGRESS.md](../../AI_CHAT_PROGRESS.md)):
 
-- Monetary spend limit and emergency disable switch (Task 3.6); `/api/chat` therefore stays development-only.
+- Monetary spend limit (Task 3.6.3) and cost observability (3.6.4); `/api/chat` therefore stays development-only. The emergency switch exists (3.6.2); an environment-variable kill switch at launch is a separate, later decision.
 - Any cost estimate or attribution, including for aborted/timed-out generations that report no usage; correlation IDs.
 - Deployment configuration (Vercel env vars, `maxDuration`), provider quota and Upstash allowance checks, paid Gemini tier.
 - Additional bot protection beyond the rate limits and quotas (a decision required before launch; no CAPTCHA or other technology approved); anonymous-only global caps.

@@ -4,26 +4,27 @@ Lightweight architecture decision records (ADRs) for the AI chat. Each records a
 
 **Maintaining this file:** add a record when a significant decision is made or reversed; never delete one — mark it `Superseded by ADR-xx` and add the new record. Keep each record short and link to the session that has the details.
 
-| ID                                                                        | Decision                                                  | Status                                |
-| ------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------- |
-| [ADR-01](#adr-01--keep-the-nextjs-pages-router)                           | Keep the Next.js Pages Router                             | Accepted                              |
-| [ADR-02](#adr-02--vercel-ai-sdk-no-langchain-yet)                         | Vercel AI SDK; no LangChain in the initial phases         | Accepted                              |
-| [ADR-03](#adr-03--one-pinned-gemini-model-with-minimal-thinking)          | One pinned Gemini model with minimal thinking             | Accepted                              |
-| [ADR-04](#adr-04--server-controlled-model-configuration-and-input)        | Server-controlled model configuration and input           | Accepted                              |
-| [ADR-05](#adr-05--streaming-over-the-ai-sdk-ui-message-protocol)          | Streaming over the AI SDK UI message protocol             | Accepted                              |
-| [ADR-06](#adr-06--server-side-identity-via-supabase-getuser)              | Server-side identity via Supabase `getUser`               | Accepted                              |
-| [ADR-07](#adr-07--upstash-redis-for-all-shared-limits)                    | Upstash Redis for all shared limits                       | Accepted                              |
-| [ADR-08](#adr-08--atomic-lua-scripts-redis-time-rolling-minutes-utc-days) | Atomic Lua scripts, Redis time, rolling minutes, UTC days | Accepted                              |
-| [ADR-09](#adr-09--tiered-visitor-quotas-pseudonymous-keys)                | Tiered visitor quotas, pseudonymous keys                  | Accepted                              |
-| [ADR-10](#adr-10--provider-preflight-token-counting-reject-over-budget)   | Provider preflight token counting; reject over budget     | Accepted                              |
-| [ADR-11](#adr-11--separate-global-counting-and-generation-limits)         | Separate global counting and generation limits            | Accepted                              |
-| [ADR-12](#adr-12--advisory-pre-count-admission-authoritative-reservation) | Advisory pre-count admission, authoritative reservation   | Accepted                              |
-| [ADR-13](#adr-13--fail-closed)                                            | Fail closed                                               | Accepted                              |
-| [ADR-14](#adr-14--no-automatic-retries)                                   | No automatic retries (provider and Redis)                 | Accepted (supersedes `maxRetries: 1`) |
-| [ADR-15](#adr-15--no-refunds-for-reservations)                            | No refunds for reservations                               | Accepted                              |
-| [ADR-16](#adr-16--client-error-contract-generic-capacity-message)         | Client error contract; generic capacity message           | Accepted                              |
-| [ADR-17](#adr-17--metadata-only-logging-and-stripped-provider-data)       | Metadata-only logging and stripped provider data          | Accepted                              |
-| [ADR-18](#adr-18--apichat-is-development-only-until-phase-3-is-complete)  | `/api/chat` is development-only until Phase 3 is complete | Accepted                              |
+| ID                                                                          | Decision                                                  | Status                                |
+| --------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------- |
+| [ADR-01](#adr-01--keep-the-nextjs-pages-router)                             | Keep the Next.js Pages Router                             | Accepted                              |
+| [ADR-02](#adr-02--vercel-ai-sdk-no-langchain-yet)                           | Vercel AI SDK; no LangChain in the initial phases         | Accepted                              |
+| [ADR-03](#adr-03--one-pinned-gemini-model-with-minimal-thinking)            | One pinned Gemini model with minimal thinking             | Accepted                              |
+| [ADR-04](#adr-04--server-controlled-model-configuration-and-input)          | Server-controlled model configuration and input           | Accepted                              |
+| [ADR-05](#adr-05--streaming-over-the-ai-sdk-ui-message-protocol)            | Streaming over the AI SDK UI message protocol             | Accepted                              |
+| [ADR-06](#adr-06--server-side-identity-via-supabase-getuser)                | Server-side identity via Supabase `getUser`               | Accepted                              |
+| [ADR-07](#adr-07--upstash-redis-for-all-shared-limits)                      | Upstash Redis for all shared limits                       | Accepted                              |
+| [ADR-08](#adr-08--atomic-lua-scripts-redis-time-rolling-minutes-utc-days)   | Atomic Lua scripts, Redis time, rolling minutes, UTC days | Accepted                              |
+| [ADR-09](#adr-09--tiered-visitor-quotas-pseudonymous-keys)                  | Tiered visitor quotas, pseudonymous keys                  | Accepted                              |
+| [ADR-10](#adr-10--provider-preflight-token-counting-reject-over-budget)     | Provider preflight token counting; reject over budget     | Accepted                              |
+| [ADR-11](#adr-11--separate-global-counting-and-generation-limits)           | Separate global counting and generation limits            | Accepted                              |
+| [ADR-12](#adr-12--advisory-pre-count-admission-authoritative-reservation)   | Advisory pre-count admission, authoritative reservation   | Accepted                              |
+| [ADR-13](#adr-13--fail-closed)                                              | Fail closed                                               | Accepted                              |
+| [ADR-14](#adr-14--no-automatic-retries)                                     | No automatic retries (provider and Redis)                 | Accepted (supersedes `maxRetries: 1`) |
+| [ADR-15](#adr-15--no-refunds-for-reservations)                              | No refunds for reservations                               | Accepted                              |
+| [ADR-16](#adr-16--client-error-contract-generic-capacity-message)           | Client error contract; generic capacity message           | Accepted                              |
+| [ADR-17](#adr-17--metadata-only-logging-and-stripped-provider-data)         | Metadata-only logging and stripped provider data          | Accepted                              |
+| [ADR-18](#adr-18--apichat-is-development-only-until-phase-3-is-complete)    | `/api/chat` is development-only until Phase 3 is complete | Accepted                              |
+| [ADR-19](#adr-19--redis-emergency-switch-checked-inside-both-quota-scripts) | Redis emergency switch checked inside both quota scripts  | Accepted                              |
 
 ---
 
@@ -173,6 +174,15 @@ Lightweight architecture decision records (ADRs) for the AI chat. Each records a
 
 - **Status:** Accepted.
 - **Decision:** the route returns 404 unless `NODE_ENV === 'development'` (production, previews, `next start` and tests).
-- **Rationale:** the remaining cost controls (spend limit and emergency switch, Task 3.6) and deployment configuration are not done.
+- **Rationale:** the remaining cost controls (spend limit and emergency switch, Task 3.6) and deployment configuration are not done. (The emergency switch exists since Task 3.6.2, [ADR-19](#adr-19--redis-emergency-switch-checked-inside-both-quota-scripts); the spend limit does not yet.)
 - **Consequences:** lifting the guard is an explicit launch decision after Task 3.6 and the launch checklist.
 - **References:** [Session 3](archive/phase-2.md#2026-11-27--session-3-phase-2-task-21); [`chat.ts`](../../src/pages/api/chat.ts).
+
+## ADR-19 — Redis emergency switch checked inside both quota scripts
+
+- **Status:** Accepted (Task 3.6.2, Session 40).
+- **Context:** an operator needs to stop new provider work quickly across every serverless instance, without a redeploy, a public admin endpoint or an extra Redis round trip per request.
+- **Decision:** one persistent string key per environment, `{namespace}:control:chat`, with the exact values `enabled` / `disabled`, read as `KEYS[9]` at the start of **both** atomic scripts (count admission and generation reservation), after argument validation and before the clock or any quota key. Codes: `{7}` disabled, `{8}` missing, `{14}` invalid; a wrong-type key raises WRONGTYPE (script error). **Missing means disabled**; invalid values and Redis failures fail closed. The application never writes, initializes or caches the key. A shutdown returns the generic 503 `{ "error": "Service unavailable" }` with no `Retry-After` and no code; logs distinguish `switch-off` (warn), `switch-missing` (error) and `invalid-switch` (error).
+- **Alternatives:** (A) a server-side environment variable — needs a redeploy (minutes), so it is too slow as the only switch, but it does not depend on Redis; deferred as a possible launch-time gate, not built now. (B) A standalone `GET` before each stage — an extra round trip and a check-then-act gap. (C) An in-memory cache of the switch — faster, but a disabled switch would take effect only after the cache expired on every instance. Missing-means-enabled was rejected: data loss or a new environment would silently open the chat.
+- **Consequences:** checking at both stages closes the window between counting and generation: a request already admitted for counting is refused at its reservation (its counting attempt stays consumed, ADR-15). Requests that already hold a generation reservation may still stream (≤ 60 s); there is no active cancellation. Every environment, including local development, is disabled until an operator sets its key (runbook in [ARCHITECTURE E](ARCHITECTURE.md#emergency-switch-operator-runbook)). The switch wins over quota checks inside the scripts, so during a shutdown visitors see the generic 503 rather than a 429. Whether a switch write is visible immediately to the scripts depends on Upstash routing write-capable scripts to the primary — inferred, not documented — and is recorded for live verification.
+- **References:** [`chatQuota.ts`](../../src/library/rateLimit/chatQuota.ts), [`chatAdmission.ts`](../../src/library/rateLimit/chatAdmission.ts), [`chat.ts`](../../src/pages/api/chat.ts); Session 40 in [AI_CHAT_PROGRESS.md](../../AI_CHAT_PROGRESS.md).

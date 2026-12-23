@@ -30,7 +30,7 @@ import { installFakeSupabaseAuth, makeToken } from '@/__tests__/helpers/fakeSupa
 import type { FakeSupabaseAuth } from '@/__tests__/helpers/fakeSupabaseAuth';
 import { dayKey, getChatQuotaKeyBase, utcDay } from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
-import { pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
+import { getKeyNamespace, pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
 import { fakeTokenCount, resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
 import { pinClockToWindowMiddle } from '@/__tests__/helpers/fakeUpstash';
 
@@ -141,6 +141,9 @@ beforeEach(async () => {
   providerFails = false;
   responseBodies.length = 0;
   upstash = installFakeUpstash();
+  // The fake starts with a MISSING switch (as a fresh environment): enable it explicitly
+  // for the namespace this code resolves, after the env stubs above.
+  upstash.setChatSwitch(getKeyNamespace(), 'enabled');
   redisNow = NOON;
   upstash.quota.nowMs = () => redisNow;
   auth = installFakeSupabaseAuth(); // delegates non-Auth URLs to the Upstash fake

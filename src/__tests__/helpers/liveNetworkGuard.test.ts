@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  checkControlKeyCommand,
   checkScriptOperation,
   classifyLiveDestination,
+  isControlKey,
   createLiveTestScope,
   createUpstashLiveFetch,
   LiveNetworkRefusedError,
+  TEST_CONTROL_KEY_TTL_SECONDS,
+  testControlKey,
   type LiveNetworkRefusal,
 } from '@/__tests__/helpers/liveNetworkGuard';
 import { installFakeUpstash, noScriptResponse } from '@/__tests__/helpers/fakeUpstash';
@@ -316,6 +320,7 @@ describe('checkScriptOperation: one quota stage = one EVALSHA (+ one EVAL after 
   it('accepts the real SDK sequences for a cold then warm cache (fake Upstash, no shared cache)', async () => {
     namespace.current = 'nicode:test';
     const fake = installFakeUpstash();
+    fake.setChatSwitch(namespace.current, 'enabled'); // the fake starts with a missing switch
     let cold = true;
     fake.admissionScript = (cmd, signal) => {
       if (cold && cmd[0] === 'evalsha') {
@@ -383,5 +388,156 @@ describe('createUpstashLiveFetch: ZCOUNT (active minute-log entries)', () => {
     expect(await refusal(() => guard.send(REST, command(['zcard', `${scope}:k`])))).toBe(
       'command-not-allowed',
     );
+  });
+});
+
+describe('emergency-switch control keys (Task 3.6.2): only the current random scope, with an expiry', () => {
+  const SCOPE = 'nicode:test:adm0123456789ab';
+  const OTHER_SCOPE = 'nicode:test:adm0123456789ac';
+  const KEY = `${SCOPE}:control:chat`;
+  const WIDE = new Set([...ALLOWED, 'set', 'zadd', 'expire', 'persist', 'getex', 'ttl', 'pttl']);
+
+  function guarded(controlScope?: () => string | undefined) {
+    const forward = vi.fn<typeof fetch>(async () => new Response('{"result":"OK"}'));
+    const guard = createUpstashLiveFetch({
+      restUrl: REST,
+      namespace: NS,
+      allowedCommands: WIDE,
+      forward,
+      ...(controlScope && { controlScope }),
+    });
+    return { forward, send: (body: unknown) => guard.send(REST, command(body)), guard };
+  }
+
+  it('testControlKey accepts only a random test scope', () => {
+    expect(testControlKey(SCOPE)).toBe(KEY);
+    expect(testControlKey(createLiveTestScope('gem'))).toMatch(
+      /^nicode:test:gem[0-9a-f]{12}:control:chat$/,
+    );
+    for (const scope of [
+      'nicode:test',
+      'nicode:test:',
+      'nicode:production',
+      'nicode:preview',
+      'nicode:development',
+      'nicode:test:adm',
+      'nicode:test:adm0123456789a', // 11 hex
+      'nicode:test:ADM0123456789ab',
+      'nicode:test:adm0123456789ab:x',
+      'nicode:production:adm0123456789ab',
+    ]) {
+      expect(() => testControlKey(scope), scope).toThrow('not a random live-test scope');
+    }
+  });
+
+  it('forwards a SET of the current scope with a bounded expiry (EX or PX)', async () => {
+    const { send, forward, guard } = guarded(() => SCOPE);
+    await send(['set', KEY, 'enabled', 'EX', TEST_CONTROL_KEY_TTL_SECONDS]);
+    await send(['set', KEY, 'disabled', 'px', TEST_CONTROL_KEY_TTL_SECONDS * 1000]);
+    await send(['get', KEY]);
+    await send(['del', KEY]);
+    expect(forward).toHaveBeenCalledTimes(4);
+    expect([...guard.keys]).toEqual([KEY]); // recorded for exact cleanup
+  });
+
+  it.each([
+    ['no expiry', ['set', KEY, 'enabled']],
+    ['KEEPTTL', ['set', KEY, 'enabled', 'KEEPTTL']],
+    [
+      'an expiry above the test TTL',
+      ['set', KEY, 'enabled', 'EX', TEST_CONTROL_KEY_TTL_SECONDS + 1],
+    ],
+    [
+      'a PX above the test TTL',
+      ['set', KEY, 'enabled', 'PX', TEST_CONTROL_KEY_TTL_SECONDS * 1000 + 1],
+    ],
+    ['a zero expiry', ['set', KEY, 'enabled', 'EX', 0]],
+    ['a fractional expiry', ['set', KEY, 'enabled', 'EX', 1.5]],
+    ['two expiries', ['set', KEY, 'enabled', 'EX', 60, 'PX', 60_000]],
+    ['an EX without a value', ['set', KEY, 'enabled', 'EX']],
+  ])('refuses a control-key SET with %s, before forwarding', async (_l, body) => {
+    const { send, forward } = guarded(() => SCOPE);
+    expect(await refusal(() => send(body))).toBe('control-key-without-expiry');
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['production', 'nicode:production:control:chat', 'key-outside-namespace'],
+    ['preview', 'nicode:preview:control:chat', 'key-outside-namespace'],
+    ['development', 'nicode:development:control:chat', 'key-outside-namespace'],
+    ['the bare test environment', 'nicode:test:control:chat', 'control-key-outside-scope'],
+    ["another execution's scope", `${OTHER_SCOPE}:control:chat`, 'control-key-outside-scope'],
+    ['a near-miss key in scope', `${SCOPE}:control`, 'control-key-outside-scope'],
+    ['a variant name in scope', `${SCOPE}:control:chat2`, 'control-key-outside-scope'],
+  ] as const)(
+    'refuses writing the %s switch (%s), before forwarding',
+    async (_l, key, expected) => {
+      const { send, forward } = guarded(() => SCOPE);
+      expect(await refusal(() => send(['set', key, 'enabled', 'EX', 60]))).toBe(expected);
+      expect(await refusal(() => send(['del', key]))).toBe(expected);
+      expect(forward).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['without a control scope', undefined],
+    ['when no scope is current', () => undefined],
+    ['when the current scope is the bare test namespace', () => 'nicode:test'],
+    ['when the current scope is malformed', () => 'nicode:test:x'],
+  ])('refuses even the exact key %s', async (_l, controlScope) => {
+    const { send, forward } = guarded(controlScope);
+    expect(await refusal(() => send(['set', KEY, 'enabled', 'EX', 60]))).toBe(
+      'control-key-outside-scope',
+    );
+    expect(await refusal(() => send(['get', KEY]))).toBe('control-key-outside-scope');
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  it("follows the current scope per command: a previous test's key is refused", async () => {
+    let current = SCOPE;
+    const { send, forward } = guarded(() => current);
+    await send(['set', KEY, 'enabled', 'EX', 60]);
+    current = OTHER_SCOPE;
+    expect(await refusal(() => send(['set', KEY, 'disabled', 'EX', 60]))).toBe(
+      'control-key-outside-scope',
+    );
+    expect(forward).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['zadd', 'expire', 'persist', 'getex'])(
+    'refuses %s on a control key (only SET carries an atomic expiry)',
+    async (name) => {
+      const { send, forward } = guarded(() => SCOPE);
+      const body = name === 'zadd' ? [name, KEY, 1, 'x'] : [name, KEY, 60];
+      expect(await refusal(() => send(body))).toBe('control-key-command-not-allowed');
+      expect(forward).not.toHaveBeenCalled();
+    },
+  );
+
+  it('forwards the quota scripts with the current scope as KEYS[9], and refuses another scope', async () => {
+    const { send, forward } = guarded(() => SCOPE);
+    const quotaKeys = Array.from({ length: 8 }, (_, i) => `${SCOPE}:quota:chat:k${i}`);
+    await send(['evalsha', 'sha', 9, ...quotaKeys, KEY, 'arg']);
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect(
+      await refusal(() =>
+        send(['evalsha', 'sha', 9, ...quotaKeys, `${OTHER_SCOPE}:control:chat`, 'arg']),
+      ),
+    ).toBe('control-key-outside-scope');
+    expect(forward).toHaveBeenCalledTimes(1);
+  });
+
+  it('isControlKey covers the switch and near-miss names, not quota keys', () => {
+    expect(isControlKey(KEY)).toBe(true);
+    expect(isControlKey('nicode:production:control:chat')).toBe(true);
+    expect(isControlKey(`${SCOPE}:control`)).toBe(true);
+    expect(isControlKey(`${SCOPE}:quota:chat:global:gen:min`)).toBe(false);
+    expect(isControlKey(`${SCOPE}:controls:chat`)).toBe(false);
+  });
+
+  it('checkControlKeyCommand ignores commands without a control key', () => {
+    expect(
+      checkControlKeyCommand('zadd', ['zadd', `${SCOPE}:quota:x`], [`${SCOPE}:quota:x`], undefined),
+    ).toBeUndefined();
   });
 });

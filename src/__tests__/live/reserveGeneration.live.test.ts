@@ -2,7 +2,10 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createUpstashLiveFetch,
+  isControlKey,
   LiveNetworkRefusedError,
+  TEST_CONTROL_KEY_TTL_SECONDS,
+  testControlKey,
 } from '@/__tests__/helpers/liveNetworkGuard';
 import { activeWindowBounds, countActive } from '@/__tests__/helpers/liveLifecycle';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
@@ -20,6 +23,8 @@ import { CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
  * counters are fresh per test and parallel runs never share them. All Redis traffic goes
  * through `createUpstashLiveFetch` (exact origin and path, command allowlist, keys inside
  * `nicode:test:`, no redirects); exactly the recorded keys are deleted after the suite.
+ * Emergency switch (Task 3.6.2): each test enables ONLY its own scope's control key, with a
+ * safety expiry; the guard refuses every other control key and any SET without an expiry.
  * Clocks: most tests freeze the app clock and pass the test-only script time on SIM_DAY (two
  * UTC days after Redis's date); concurrency and TTL tests also run on Redis TIME and handle a
  * straddled 00:00 UTC explicitly. Output: counts and timings only.
@@ -75,6 +80,7 @@ function installGuard() {
     restUrl: process.env.UPSTASH_REDIS_REST_URL?.trim() ?? '',
     namespace: TEST_PREFIX,
     allowedCommands: ALLOWED,
+    controlScope: () => scope.current, // control keys: this test's exact scope only
     forward: (input, init) => {
       net.http++;
       return realFetch(input, init);
@@ -124,6 +130,11 @@ async function load() {
   const gen = { minute: minuteKey(genBase), day: (day: number) => dayKey(genBase, day) };
   const countBase = admission.getGlobalCountKeyBase();
   const count = { minute: minuteKey(countBase), day: (day: number) => dayKey(countBase, day) };
+  /** This test's control key (KEYS[9] of both scripts); the app never writes it. */
+  const controlKey = testControlKey(scope.current);
+  if (quota.getChatControlKey() !== controlKey) throw new Error('control key outside the scope');
+  const setSwitch = (value: string) =>
+    redis.set(controlKey, value, { ex: TEST_CONTROL_KEY_TTL_SECONDS });
 
   const simDay = utcDay(await redisNowMs()) + 2;
   const sim = { day: simDay, noon: simDay * DAY_MS + 12 * HOUR_MS, start: simDay * DAY_MS };
@@ -145,12 +156,14 @@ async function load() {
     day: Number((await redis.get(gen.day(day))) ?? 0),
     minute: await redis.zcard(gen.minute),
   });
-  /** The script's declared keys for a subject on SIM_DAY (for direct EVAL checks). */
-  const scriptKeys = (subject: QuotaSubject) => {
+  /** The script's quota counters for a subject on SIM_DAY (KEYS[1..8]). */
+  const counterKeys = (subject: QuotaSubject) => {
     const v = visitorKeys(subject);
     const days = [sim.day - 1, sim.day, sim.day + 1];
     return [v.minute, ...days.map(v.day), gen.minute, ...days.map(gen.day)];
   };
+  /** The script's declared keys (for direct EVAL checks): the counters, then the switch. */
+  const scriptKeys = (subject: QuotaSubject) => [...counterKeys(subject), controlKey];
   const scriptArgs = (ms: number, id = randomUUID()) => [
     '2',
     '5',
@@ -170,6 +183,8 @@ async function load() {
     redis,
     redisNowMs,
     visitorKeys,
+    controlKey,
+    setSwitch,
     gen,
     count,
     sim,
@@ -177,27 +192,44 @@ async function load() {
     simReserveAll,
     visitorState,
     genState,
+    counterKeys,
     scriptKeys,
     scriptArgs,
     seed,
   };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.stubEnv('NODE_ENV', 'test');
   scope.current = `${TEST_PREFIX}:gen${randomBytes(6).toString('hex')}`;
   installGuard();
+  // A fresh scope has a MISSING switch (refused): enable this scope's own key, with an expiry.
+  const { getRedisClient } = await import('@/library/redis/client');
+  await getRedisClient().set(testControlKey(scope.current), 'enabled', {
+    ex: TEST_CONTROL_KEY_TTL_SECONDS,
+  });
 });
 
-afterEach(() => {
+let controlKeysRemaining = 0;
+
+afterEach(async () => {
   vi.useRealTimers();
-  vi.unstubAllGlobals();
+  try {
+    // This test's control key, deleted while its scope is still current (the guard refuses it
+    // afterwards). It also expires on its own if this never runs.
+    const { getRedisClient } = await import('@/library/redis/client');
+    const key = testControlKey(scope.current);
+    await getRedisClient().del(key);
+    controlKeysRemaining += await getRedisClient().exists(key);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 afterAll(async () => {
   installGuard(); // cleanup goes through the same guard
   let remaining = Number.NaN;
-  const keys = [...(guard?.keys ?? [])];
+  const keys = [...(guard?.keys ?? [])].filter((key) => !isControlKey(key)); // see afterEach
   try {
     const { redis } = await load();
     for (let i = 0; i < keys.length; i += 50) await redis.del(...keys.slice(i, i + 50));
@@ -214,6 +246,7 @@ afterAll(async () => {
     vi.unstubAllGlobals();
   }
   expect(remaining, 'test keys remain after cleanup').toBe(0);
+  expect(controlKeysRemaining, 'test control keys remain after cleanup').toBe(0);
   expect(net.violations, 'isolation violations').toBe(0);
 });
 
@@ -556,11 +589,13 @@ describe('combined generation reservation script (live Upstash)', () => {
       ['a skew cutoff above 24 h', 6, '86400001'],
     ])('rejects %s ({10}) and writes nothing', async (_l, index, bad) => {
       const t = await load();
-      const keys = t.scriptKeys(anon());
+      const subject = anon();
+      const keys = t.scriptKeys(subject);
       const args = t.scriptArgs(t.sim.noon);
       args[index] = bad;
       expect(await t.redis.eval(t.RESERVE_SCRIPT, keys, args)).toEqual([10]);
-      expect(await t.redis.exists(...keys)).toBe(0);
+      expect(await t.redis.exists(...t.counterKeys(subject))).toBe(0); // no quota counter
+      expect(await t.redis.get(t.controlKey)).toBe('enabled'); // the switch is untouched
     });
 
     it('partial failure (ID already in the global log): refused, and only over-counted', async () => {
@@ -661,5 +696,90 @@ describe('combined generation reservation script (live Upstash)', () => {
 
     console.info('[generation live] per-outcome latency and HTTP requests (not a benchmark)');
     console.table(rows);
+  });
+});
+
+describe('emergency switch in the reservation script (live Upstash, Task 3.6.2)', () => {
+  it('both scripts read the same control key (KEYS[9]); counting and generation counters stay separate', async () => {
+    const t = await load();
+    const keys = t.scriptKeys(anon());
+    expect(keys).toHaveLength(9);
+    expect(keys[8]).toBe(t.controlKey);
+    expect(t.controlKey).toBe(`${scope.current}:control:chat`);
+    expect(t.gen.minute).not.toBe(t.count.minute);
+    expect(t.gen.day(t.sim.day)).not.toBe(t.count.day(t.sim.day));
+  });
+
+  it.each([
+    ['disabled', 'switch-off'],
+    ['missing', 'switch-missing'],
+  ] as const)('%s: refused, no visitor or global counter written', async (state, reason) => {
+    const t = await load();
+    if (state === 'disabled') await t.setSwitch('disabled');
+    else await t.redis.del(t.controlKey);
+    const subject = user();
+    expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({ outcome: 'disabled', reason });
+    expect(await t.redis.exists(...t.counterKeys(subject))).toBe(0);
+    expect(await t.redis.get(t.controlKey)).toBe(state === 'disabled' ? 'disabled' : null);
+  });
+
+  it.each(['ENABLED', ' enabled', '1'])(
+    'the invalid value %j fails closed (invalid-switch) and writes nothing',
+    async (value) => {
+      const t = await load();
+      await t.setSwitch(value);
+      const subject = anon();
+      expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({
+        outcome: 'unavailable',
+        errorKind: 'invalid-switch',
+      });
+      expect(await t.redis.exists(...t.counterKeys(subject))).toBe(0);
+      expect(await t.redis.get(t.controlKey)).toBe(value);
+    },
+  );
+
+  it('a disabled switch wins over an exhausted visitor day and an exhausted global day', async () => {
+    const t = await load();
+    const subject = anon();
+    await t.redis.set(t.visitorKeys(subject).day(t.sim.day), 5, t.seed);
+    await t.redis.set(t.gen.day(t.sim.day), 100, t.seed);
+    await t.setSwitch('disabled');
+    expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({ outcome: 'disabled' });
+    await t.setSwitch('enabled');
+    expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({
+      outcome: 'visitor-limited',
+      limit: 'daily',
+    });
+  });
+
+  it('10 concurrent reservations while disabled: all refused; enabled again, the limits are exact', async () => {
+    const t = await load();
+    await t.setSwitch('disabled');
+    const subjects = Array.from({ length: 10 }, (_, i) => (i % 2 ? user() : anon()));
+    const refused = await t.simReserveAll(
+      subjects,
+      subjects.map(() => t.sim.noon),
+    );
+    expect(tally(refused)).toEqual({ disabled: 10 });
+    expect(await t.genState(t.sim.day)).toEqual({ day: 0, minute: 0 });
+
+    await t.setSwitch('enabled');
+    const more = Array.from({ length: 12 }, () => anon());
+    const decisions = await t.simReserveAll(
+      more,
+      more.map(() => t.sim.noon + 1),
+    );
+    expect(tally(decisions)).toEqual({ reserved: 10, 'capacity-limited:minute': 2 });
+  });
+
+  it('re-enabling continues from the stored counts', async () => {
+    const t = await load();
+    const subject = user();
+    expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({ dailyUsed: 1 });
+    await t.setSwitch('disabled');
+    expect((await t.simReserve(subject, t.sim.noon + 61_000)).outcome).toBe('disabled');
+    await t.setSwitch('enabled');
+    expect(await t.simReserve(subject, t.sim.noon + 122_000)).toMatchObject({ dailyUsed: 2 });
+    expect(await t.genState(t.sim.day)).toMatchObject({ day: 2 });
   });
 });

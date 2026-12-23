@@ -1,5 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  checkControlKeyCommand,
+  isControlKey,
+  LiveNetworkRefusedError,
+  TEST_CONTROL_KEY_TTL_SECONDS,
+  testControlKey,
+} from '@/__tests__/helpers/liveNetworkGuard';
 import type { GenerationReservation, QuotaSubject } from '@/library/rateLimit/chatQuota';
 
 /**
@@ -23,6 +30,12 @@ import type { GenerationReservation, QuotaSubject } from '@/library/rateLimit/ch
  *
  * Cleanup: every quota key sent to Redis (the script's declared keys, seeded keys) is recorded
  * at the `fetch` boundary and deleted after the suite.
+ *
+ * Emergency switch (Task 3.6.2): each test enables ONLY its own scope's control key
+ * (`testControlKey(scope)`, with a safety expiry). This suite has no full network guard, but
+ * every command passes the shared control-key check at the `fetch` boundary BEFORE it is sent:
+ * any other control key (the bare `nicode:test`, a real environment, another test) or a SET
+ * without an expiry is refused and counted as a violation.
  */
 
 const DAY_MS = 86_400_000;
@@ -50,6 +63,27 @@ const tally = (decisions: GenerationReservation[]) =>
   }, {});
 
 const createdKeys = new Set<string>();
+let controlViolations = 0;
+
+/** The shared control-key rule (`liveNetworkGuard.ts`), applied before anything is sent. */
+function refuseForeignControlKeys(body: BodyInit | null | undefined) {
+  let command: unknown;
+  try {
+    command = JSON.parse(String(body));
+  } catch {
+    return;
+  }
+  if (!Array.isArray(command)) return;
+  const name = String(command[0]).toLowerCase();
+  const keys = (
+    /^eval/.test(name) ? command.slice(3, 3 + Number(command[2])) : [command[1]]
+  ).filter((key): key is string => typeof key === 'string');
+  const refusal = checkControlKeyCommand(name, command, keys, scope.current);
+  if (refusal) {
+    controlViolations++;
+    throw new LiveNetworkRefusedError(refusal);
+  }
+}
 
 /** Records every quota key in a Redis command (declared script keys, or a command's key). */
 function recordKeys(body: BodyInit | null | undefined) {
@@ -139,26 +173,44 @@ async function load() {
   return { ...quota, redis, redisNowMs, keysOf, sim, simReserve, simReserveMany, expectDayCount };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.stubEnv('NODE_ENV', 'test');
   scope.current = `nicode:test:q${randomBytes(6).toString('hex')}`;
   const realFetch = globalThis.fetch;
   vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
+    refuseForeignControlKeys(init?.body); // throws before sending
     recordKeys(init?.body);
     return realFetch(input, init);
   });
+  // A fresh scope has a MISSING switch (refused): enable this scope's own key, with an expiry.
+  const { getRedisClient } = await import('@/library/redis/client');
+  await getRedisClient().set(testControlKey(scope.current), 'enabled', {
+    ex: TEST_CONTROL_KEY_TTL_SECONDS,
+  });
 });
 
-afterEach(() => {
+let controlKeysRemaining = 0;
+
+afterEach(async () => {
   vi.useRealTimers();
-  vi.unstubAllGlobals();
+  try {
+    // This test's control key, deleted (through the checked fetch) while its scope is current.
+    const { getRedisClient } = await import('@/library/redis/client');
+    const key = testControlKey(scope.current);
+    await getRedisClient().del(key);
+    controlKeysRemaining += await getRedisClient().exists(key);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 afterAll(async () => {
   const { redis } = await load();
-  const keys = [...createdKeys];
+  const keys = [...createdKeys].filter((key) => !isControlKey(key)); // deleted in afterEach
   for (let i = 0; i < keys.length; i += 50) await redis.del(...keys.slice(i, i + 50));
   console.info('[quota live] cleaned up keys', keys.length);
+  expect(controlViolations, 'control-key violations').toBe(0);
+  expect(controlKeysRemaining, 'test control keys remain after cleanup').toBe(0);
 });
 
 describe('chat quota script (live Upstash)', () => {

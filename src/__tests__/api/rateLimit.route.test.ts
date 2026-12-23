@@ -16,6 +16,7 @@ import {
   installFakeUpstash,
   json,
 } from '@/__tests__/helpers/fakeUpstash';
+import { getKeyNamespace } from '@/library/rateLimit/keys';
 import type { FakeUpstash } from '@/__tests__/helpers/fakeUpstash';
 import { resetFakeTokenCount } from '@/__tests__/helpers/fakeTokenCount';
 import { pinClockToWindowMiddle } from '@/__tests__/helpers/fakeUpstash';
@@ -87,6 +88,9 @@ beforeEach(async () => {
   vi.stubEnv('NODE_ENV', 'development');
   observeRequest = undefined;
   fake = installFakeUpstash();
+  // The fake starts with a MISSING switch (as a fresh environment): enable it explicitly
+  // for the namespace this code resolves, after the env stubs above.
+  fake.setChatSwitch(getKeyNamespace(), 'enabled');
   // These tests are about the outer IP limiter (10/min). The anonymous tier quota (2/min,
   // 5/day) would reject first, so here every quota reservation succeeds; the tier limits and
   // their interplay with this limiter are tested in quota.route.test.ts.

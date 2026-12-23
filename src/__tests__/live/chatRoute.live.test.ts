@@ -24,16 +24,26 @@
  * that refuses — throws, never forwards — any key outside `nicode:test:`. The HMAC secret is
  * random for this run, so no pseudonym can match a real visitor's. Only keys this suite sent
  * are recorded, and exactly those are deleted in `afterAll` (also when a test failed).
+ * Emergency switch (Task 3.6.2): each test enables ONLY its own scope's control key (setup
+ * phase, with a safety expiry); the guard also applies the shared control-key rule, refusing
+ * any other control key (the bare `nicode:test`, a real environment, an earlier test's scope)
+ * and any SET without an expiry, before sending.
  * Output: counts and timings only — never IPs, user IDs, tokens, keys or credentials.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { simulateReadableStream } from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startApiServer } from '@/__tests__/helpers/apiServer';
 import type { TestApiServer } from '@/__tests__/helpers/apiServer';
 import { makeToken } from '@/__tests__/helpers/fakeSupabaseAuth';
 import { checkLifecycle, type WireCall } from '@/__tests__/helpers/liveLifecycle';
+import {
+  checkControlKeyCommand,
+  isControlKey,
+  TEST_CONTROL_KEY_TTL_SECONDS,
+  testControlKey,
+} from '@/__tests__/helpers/liveNetworkGuard';
 import handler from '@/pages/api/chat';
 import { getChatModel } from '@/library/ai/model';
 import { dayKey, getChatQuotaKeyBase, minuteKey, utcDay } from '@/library/rateLimit/chatQuota';
@@ -163,6 +173,10 @@ function installNetworkGuard() {
       if (!isolated) {
         net.violations++;
         throw new IsolationViolation('Refused a Redis command outside the test namespace');
+      }
+      if (checkControlKeyCommand(name, command, keys, scope.current)) {
+        net.violations++;
+        throw new IsolationViolation('Refused a control-key command outside this test scope');
       }
       for (const key of keys) net.keys.add(key);
       const kind: Kind = keys.some((key) => key.includes(':quota:chat:global:count:'))
@@ -420,7 +434,7 @@ beforeAll(async () => {
   server = await startApiServer(handler);
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   scope.current = `${TEST_NAMESPACE}:r${randomBytes(6).toString('hex')}`;
   resetFakeTokenCount();
   // Restored after every test (`unstubEnvs`). The production guard in the route is unchanged:
@@ -435,11 +449,30 @@ beforeEach(() => {
       logLines.push(JSON.stringify(args));
     });
   }
+  // A fresh scope has a MISSING switch (503): enable this scope's own key (setup phase, so it
+  // is never attributed to a measured request), with the test safety expiry.
+  await setup(() =>
+    getRedisClient().set(testControlKey(scope.current), 'enabled', {
+      ex: TEST_CONTROL_KEY_TTL_SECONDS,
+    }),
+  );
+});
+
+let controlKeysRemaining = 0;
+
+// This test's control key, deleted while its scope is still current (the control-key rule
+// refuses it afterwards, so the end-of-suite cleanup leaves control keys out). It also expires.
+afterEach(async () => {
+  const key = testControlKey(scope.current);
+  controlKeysRemaining += await setup(async () => {
+    await getRedisClient().del(key);
+    return getRedisClient().exists(key);
+  });
 });
 
 afterAll(async () => {
   let remaining = Number.NaN;
-  const keys = [...net.keys];
+  const keys = [...net.keys].filter((key) => !isControlKey(key)); // see afterEach
   try {
     vi.restoreAllMocks(); // the last test's console spies would otherwise swallow the report
     await server?.close();
@@ -462,6 +495,7 @@ afterAll(async () => {
     vi.unstubAllGlobals(); // network instrumentation is removed even if cleanup failed
   }
   expect(remaining, 'test keys remain after cleanup').toBe(0);
+  expect(controlKeysRemaining, 'test control keys remain after cleanup').toBe(0);
   expect(net.violations, 'isolation violations').toBe(0);
 });
 
@@ -617,6 +651,68 @@ describe('/api/chat live: isolation', () => {
     ).rejects.toThrow(/outside the test namespace/);
     expect(net.calls.length).toBe(callsBefore); // refused before any request was sent
     net.violations = 0; // the probe was deliberate
+  });
+
+  it('refuses every control key but this test scope, and a control-key SET without expiry', async () => {
+    const callsBefore = net.calls.length;
+    const redis = getRedisClient();
+    const others = [
+      'nicode:test:control:chat',
+      `${TEST_NAMESPACE}:r000000000000:control:chat`, // another execution's scope
+    ];
+    for (const key of others) {
+      await expect(setup(() => redis.set(key, 'enabled', { ex: 60 }))).rejects.toThrow(
+        /outside this test scope/,
+      );
+    }
+    await expect(
+      setup(() => redis.set('nicode:production:control:chat', 'enabled', { ex: 60 })),
+    ).rejects.toThrow(/outside the test namespace/);
+    await expect(setup(() => redis.set(testControlKey(scope.current), 'enabled'))).rejects.toThrow(
+      /outside this test scope/,
+    );
+    expect(net.calls.length).toBe(callsBefore); // nothing was sent
+    net.violations = 0; // the probes were deliberate
+  });
+});
+
+describe('/api/chat live: emergency switch (Task 3.6.2)', () => {
+  const GENERIC_503 = JSON.stringify({ error: 'Service unavailable' });
+  const setSwitch = (value: string | null) =>
+    setup(async () => {
+      const key = testControlKey(scope.current);
+      if (value === null) await getRedisClient().del(key);
+      else await getRedisClient().set(key, value, { ex: TEST_CONTROL_KEY_TTL_SECONDS });
+    });
+
+  it.each([
+    ['disabled', 'disabled'],
+    ['missing', null],
+    ['invalid', 'Enabled'],
+  ] as const)(
+    '%s: generic 503 from count admission; no count, no reservation, no provider',
+    async (_l, value) => {
+      await setSwitch(value);
+      for (const token of [undefined, simulatedUser().token]) {
+        const sample = await send({ ip: randomIp(), token });
+        expect(sample.status).toBe(503);
+        expect(sample.body).toBe(GENERIC_503);
+        expect(sample.retryAfter).toBeNull();
+        expectRejectedBeforeProvider(sample);
+        expectQuotaStages(sample, { admission: true, reservation: false });
+      }
+      expect(await setup(() => getRedisClient().get<string>(testControlKey(scope.current)))).toBe(
+        value,
+      ); // the route never writes the switch
+    },
+  );
+
+  it('re-enabled: the next request is admitted normally', async () => {
+    await setSwitch('disabled');
+    const ip = randomIp();
+    expect((await send({ ip })).status).toBe(503);
+    await setSwitch('enabled');
+    expectAdmitted(await send({ ip }));
   });
 });
 

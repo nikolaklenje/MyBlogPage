@@ -10,8 +10,8 @@
  * Request-size limits: infrastructure safeguards that bound payload and work per request.
  * They are NOT token bounds. Characters per token varies widely: 24k characters measured from
  * about 4.4k tokens (English) to 18.5k tokens (random ASCII). Token limits are separate
- * (`tokenPolicy.ts`, measured with Gemini's `countTokens`; see AI_CHAT_PROGRESS.md
- * Sessions 20–22). The 64 KB body limit in `/api/chat` stays the outer cap.
+ * (`tokenPolicy.ts`, measured with Gemini's `countTokens`; see Sessions 20–22 in
+ * docs/ai-chat/archive/phase-3.md). The 64 KB body limit in `/api/chat` stays the outer cap.
  */
 export const CHAT_LIMITS = {
   maxMessages: 40,

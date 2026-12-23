@@ -17,6 +17,7 @@ import {
   installFakeUpstash,
   pinClockToWindowMiddle,
 } from '@/__tests__/helpers/fakeUpstash';
+import { getKeyNamespace } from '@/library/rateLimit/keys';
 import type { FakeUpstash } from '@/__tests__/helpers/fakeUpstash';
 import { installFakeSupabaseAuth, makeToken } from '@/__tests__/helpers/fakeSupabaseAuth';
 import type { FakeSupabaseAuth } from '@/__tests__/helpers/fakeSupabaseAuth';
@@ -137,6 +138,9 @@ beforeEach(async () => {
   models = [];
   providerError = undefined;
   upstash = installFakeUpstash();
+  // The fake starts with a MISSING switch (as a fresh environment): enable it explicitly
+  // for the namespace this code resolves, after the env stubs above.
+  upstash.setChatSwitch(getKeyNamespace(), 'enabled');
   auth = installFakeSupabaseAuth();
   consoleSpies = (['info', 'warn', 'error', 'log'] as const).map((level) =>
     vi.spyOn(console, level).mockImplementation(() => {}),

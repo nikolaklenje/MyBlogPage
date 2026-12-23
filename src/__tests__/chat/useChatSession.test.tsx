@@ -89,6 +89,13 @@ const CAPACITY_LIMITED: GenerationReservation = {
   clockSkewMs: 0,
   durationMs: 1,
 };
+// Emergency shutdown (Task 3.6.2): the route answers the generic 503 `{ error }`, no code.
+const SWITCH_OFF: GenerationReservation = {
+  outcome: 'disabled',
+  tier: 'anonymous',
+  reason: 'switch-off',
+  durationMs: 1,
+};
 const DAILY_LIMITED = quotaLimited('daily', 22_800); // 6 h 20 min until 00:00 UTC
 const ALLOWED: RateLimitDecision = { outcome: 'allowed', durationMs: 0 };
 const LIMITED: RateLimitDecision = {
@@ -357,6 +364,11 @@ describe('useChatSession quota rejections from the real route', () => {
     [
       'shared capacity (503 capacity_exhausted)',
       CAPACITY_LIMITED,
+      'The chat is temporarily unavailable. Your message is back in the box — please try again shortly.',
+    ],
+    [
+      'emergency shutdown (generic 503)',
+      SWITCH_OFF,
       'The chat is temporarily unavailable. Your message is back in the box — please try again shortly.',
     ],
   ])(

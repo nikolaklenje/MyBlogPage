@@ -658,7 +658,10 @@ describe('/api/chat quota decisions (both stages)', () => {
   const STAGES = ['admission', 'reservation'] as const;
   type Stage = (typeof STAGES)[number];
   type Rejection =
-    | Extract<CountAdmissionDecision, { outcome: 'visitor-limited' | 'capacity-limited' }>
+    | Extract<
+        CountAdmissionDecision,
+        { outcome: 'visitor-limited' | 'capacity-limited' | 'disabled' }
+      >
     | {
         outcome: 'unavailable';
         tier: 'anonymous' | 'authenticated';
@@ -745,6 +748,7 @@ describe('/api/chat quota decisions (both stages)', () => {
       ['invalid-subject', 503, 'Service unavailable'],
       ['invalid-result', 503, 'Service unavailable'],
       ['duplicate-reservation', 503, 'Service unavailable'],
+      ['invalid-switch', 503, 'Service unavailable'],
     ] as const)(
       'an unavailable store (%s) → %i, generic, no Retry-After',
       async (errorKind, status, error) => {
@@ -759,6 +763,35 @@ describe('/api/chat quota decisions (both stages)', () => {
         expect(await res.json()).toEqual({ error });
         expect(res.headers.get('retry-after')).toBeNull();
         expectStopped(stage, model);
+      },
+    );
+
+    it.each([
+      ['switch-off', 'warn'],
+      ['switch-missing', 'error'],
+    ] as const)(
+      'the emergency switch (%s) → 503 with the generic body only; logged at %s',
+      async (reason, level) => {
+        const spies = {
+          info: vi.spyOn(console, 'info').mockImplementation(() => {}),
+          warn: vi.spyOn(console, 'warn').mockImplementation(() => {}),
+          error: vi.spyOn(console, 'error').mockImplementation(() => {}),
+        };
+        const model = mockModel(textParts(['Hi']));
+        vi.mocked(getChatModel).mockReturnValue(model);
+        reject(stage, { outcome: 'disabled', tier: 'authenticated', reason, durationMs: 2 });
+
+        const res = await postChat({ messages: [userMessage('Hi')] });
+
+        expect(res.status).toBe(503);
+        expect(res.headers.get('retry-after')).toBeNull();
+        expect(await res.json()).toEqual({ error: 'Service unavailable' }); // no code, no reason
+        expectStopped(stage, model);
+        const label =
+          stage === 'admission' ? '[chat] count admission' : '[chat] generation reservation';
+        expect(
+          spies[level].mock.calls.filter(([first]) => first === label).map(([, e]) => e),
+        ).toEqual([{ outcome: 'disabled', tier: 'authenticated', reason, durationMs: 2 }]);
       },
     );
   });

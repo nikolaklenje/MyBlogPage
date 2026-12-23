@@ -13,6 +13,13 @@ import { GEMINI_ORIGIN } from '@/__tests__/helpers/geminiLiveFetch';
  *   anything else are refused; auto-pipelining is off in `redis/client.ts`), POST with a JSON
  *   command array, an allowlisted command, and keys inside the test namespace. Redirects are
  *   never followed (`redirect: 'error'`), so the token header can't be carried elsewhere.
+ * - Emergency-switch control keys (`…:control:chat`, Task 3.6.2) get a stricter rule than the
+ *   namespace prefix, because a real environment's switch is persistent and `nicode:test:` alone
+ *   would still admit `nicode:test:control:chat` (the bare test environment's switch) or another
+ *   execution's: `checkControlKeyCommand` allows a command naming a control key only for the
+ *   CURRENT random test scope's exact key, only a short list of commands, and a SET only with a
+ *   bounded expiry (`TEST_CONTROL_KEY_TTL_SECONDS`), so an interrupted run leaves nothing
+ *   persistent. Suites write it through `testControlKey(scope)`.
  *
  * Only URL strings and `URL` objects are accepted: a `Request` could carry its own method, body
  * and redirect mode past these checks. Refusals throw `LiveNetworkRefusedError` with a fixed
@@ -27,7 +34,10 @@ export type LiveNetworkRefusal =
   | 'unexpected-method'
   | 'invalid-command'
   | 'command-not-allowed'
-  | 'key-outside-namespace';
+  | 'key-outside-namespace'
+  | 'control-key-outside-scope'
+  | 'control-key-command-not-allowed'
+  | 'control-key-without-expiry';
 
 export class LiveNetworkRefusedError extends Error {
   readonly refusal: LiveNetworkRefusal;
@@ -111,11 +121,93 @@ function parseCommand(body: unknown): { name: string; raw: unknown[] } {
   return { name, raw };
 }
 
+/**
+ * Safety expiry of every TEST control key: generous (6 h) so no test ever sees its switch
+ * expire, yet an interrupted run cannot leave a persistent key. Real environment control keys
+ * have no expiry; tests never touch them.
+ */
+export const TEST_CONTROL_KEY_TTL_SECONDS = 21_600;
+
+/** A random scope from `createLiveTestScope` (or the suites' equivalent): never a bare prefix. */
+const TEST_SCOPE_PATTERN = /^nicode:test:[a-z]{1,8}[0-9a-f]{12}$/;
+/** Any key with a `control` segment counts as a control key (so near-misses are covered too). */
+const CONTROL_SEGMENT = /(^|:)control(:|$)/;
+/** Commands a suite may send for a control key: set up, read, verify, run the scripts, clean up. */
+const CONTROL_KEY_COMMANDS = new Set([
+  'set',
+  'get',
+  'del',
+  'exists',
+  'ttl',
+  'pttl',
+  'evalsha',
+  'eval',
+]);
+
+/**
+ * True for any key the control-key rule applies to. Suites whose scope changes per test delete
+ * each test's control key in `afterEach` (while that scope is current) and leave control keys
+ * out of their end-of-suite cleanup, which the rule would refuse.
+ */
+export function isControlKey(key: string): boolean {
+  return CONTROL_SEGMENT.test(key);
+}
+
+/**
+ * The emergency-switch key of ONE random live-test scope (`nicode:test:<label><12 hex>`).
+ * Throws for anything else — `nicode:test` itself, a real environment's namespace, a malformed
+ * scope — so a suite can never construct (and then write) another environment's switch.
+ */
+export function testControlKey(scope: string): string {
+  if (!TEST_SCOPE_PATTERN.test(scope)) throw new Error('not a random live-test scope');
+  return `${scope}:control:chat`;
+}
+
+/**
+ * Checks one Redis command against the control-key rules. `currentScope` is the scope of the
+ * test that is running NOW; a command naming any other control key, or sent while no valid
+ * scope is current, is refused. Returns the refusal, or undefined when allowed. Pure: callers
+ * run it before forwarding anything.
+ */
+export function checkControlKeyCommand(
+  name: string,
+  raw: readonly unknown[],
+  keys: readonly string[],
+  currentScope: string | undefined,
+): LiveNetworkRefusal | undefined {
+  const controlKeys = keys.filter((key) => CONTROL_SEGMENT.test(key));
+  if (controlKeys.length === 0) return undefined;
+  const allowed =
+    currentScope !== undefined && TEST_SCOPE_PATTERN.test(currentScope)
+      ? `${currentScope}:control:chat`
+      : undefined;
+  if (!allowed || controlKeys.some((key) => key !== allowed)) return 'control-key-outside-scope';
+  if (!CONTROL_KEY_COMMANDS.has(name)) return 'control-key-command-not-allowed';
+  if (name === 'set' && !hasBoundedExpiry(raw.slice(3))) return 'control-key-without-expiry';
+  return undefined;
+}
+
+/** SET options carry exactly one EX (s) or PX (ms) within the test TTL, and no KEEPTTL. */
+function hasBoundedExpiry(options: readonly unknown[]): boolean {
+  const names = options.map((option) => String(option).toLowerCase());
+  if (names.includes('keepttl')) return false;
+  const units = names.flatMap((option, i) => (option === 'ex' || option === 'px' ? [i] : []));
+  if (units.length !== 1) return false;
+  const amount = Number(options[units[0] + 1]);
+  const seconds = names[units[0]] === 'px' ? amount / 1000 : amount;
+  return Number.isSafeInteger(amount) && amount > 0 && seconds <= TEST_CONTROL_KEY_TTL_SECONDS;
+}
+
 export function createUpstashLiveFetch(options: {
   restUrl: string;
   namespace: string;
   allowedCommands: ReadonlySet<string>;
   forward: typeof fetch;
+  /**
+   * The current test's exact random scope, read per command. Without it, every command that
+   * names a control key is refused (`control-key-outside-scope`).
+   */
+  controlScope?: () => string | undefined;
 }) {
   const base = new URL(options.restUrl.replace(/\/$/, ''));
   if (base.protocol !== 'https:' || base.search !== '' || base.hash !== '' || base.username) {
@@ -149,6 +241,13 @@ export function createUpstashLiveFetch(options: {
     if (!commandKeyList.every((key) => key.startsWith(prefix))) {
       throw new LiveNetworkRefusedError('key-outside-namespace');
     }
+    const controlRefusal = checkControlKeyCommand(
+      name,
+      raw,
+      commandKeyList,
+      options.controlScope?.(),
+    );
+    if (controlRefusal) throw new LiveNetworkRefusedError(controlRefusal);
     for (const key of commandKeyList) keys.add(key);
     const response = await options.forward(url.href, { ...init, redirect: 'error' });
     return { command: { name, keys: commandKeyList }, response };

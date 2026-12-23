@@ -3,8 +3,8 @@ import { buildGeminiCountRequest, GeminiRequestError } from '@/library/ai/gemini
 import { CHAT_MODEL_ID, getGoogleApiKey, ModelConfigurationError } from '@/library/ai/model';
 
 /**
- * Server-only client for Gemini's `models.countTokens` (Task 3.4.3; not yet used by
- * `/api/chat`). It measures the exact request body generation would send
+ * Server-only client for Gemini's `models.countTokens` (Task 3.4.3; used by `/api/chat` since
+ * Task 3.4.4). It measures the exact request body generation would send
  * (`buildGeminiCountRequest`): the server's system instructions plus the whole conversation.
  *
  * The result is the **provider's preflight count** of that body, not a billing guarantee
