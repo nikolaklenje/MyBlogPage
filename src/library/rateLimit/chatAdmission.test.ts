@@ -9,7 +9,7 @@ import {
 import type { FakeUpstash, RedisCommand } from '@/__tests__/helpers/fakeUpstash';
 import { toAdmissionDecision } from '@/library/rateLimit/chatAdmission';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
-import { pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
+import { getKeyNamespace, pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
 import { CHAT_GLOBAL_POLICY, CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
 
 /**
@@ -57,6 +57,9 @@ let fake: FakeUpstash;
 
 beforeEach(() => {
   fake = installFakeUpstash();
+  // The fake starts with a MISSING switch (as a fresh environment): enable it explicitly
+  // for the namespace this code resolves, after the env stubs above.
+  fake.setChatSwitch(getKeyNamespace(), 'enabled');
   fake.handler = reply([1, NOW, 1]);
   vi.useFakeTimers({ toFake: ['Date'], now: NOW });
 });
@@ -86,7 +89,10 @@ describe('admitTokenCount (real SDK, fake Upstash)', () => {
       `${GLOBAL_BASE}:day:2026-11-28`,
       `${GLOBAL_BASE}:day:2026-11-29`,
       `${GLOBAL_BASE}:day:2026-11-30`,
+      // KEYS[9]: the environment's emergency switch (read only).
+      'nicode:test:control:chat',
     ]);
+    expect(fake.commands[0][2]).toBe(9);
   });
 
   it('uses exactly the visitor keys that reserveGeneration reserves', async () => {
@@ -159,7 +165,8 @@ describe('admitTokenCount (real SDK, fake Upstash)', () => {
     const { keys } = parseScriptCall(fake.commands[0]);
     const days = ['2026-11-29', '2026-11-30', '2026-12-01'];
     expect(keys.slice(1, 4).map((key) => key.slice(-10))).toEqual(days);
-    expect(keys.slice(5).map((key) => key.slice(-10))).toEqual(days);
+    expect(keys.slice(5, 8).map((key) => key.slice(-10))).toEqual(days);
+    expect(keys[8]).toBe('nicode:test:control:chat');
   });
 
   it.each([
@@ -361,6 +368,9 @@ describe('fake Upstash admission model (contract)', () => {
 
   beforeEach(() => {
     fake = installFakeUpstash(); // default handler: routes to the models
+    // The fake starts with a MISSING switch (as a fresh environment): enable it explicitly
+    // for the namespace this code resolves, after the env stubs above.
+    fake.setChatSwitch(getKeyNamespace(), 'enabled');
     clock = NOW;
     fake.quota.nowMs = () => clock;
   });

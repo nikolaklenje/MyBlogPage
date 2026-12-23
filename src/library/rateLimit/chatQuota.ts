@@ -15,11 +15,13 @@ import { withDeadline } from '@/library/async/deadline';
 
 /**
  * Server-only: generation reservations for /api/chat (`reserveGeneration()`, called after the
- * token count and input budget). ONE Lua script checks and reserves, in one atomic step, the
+ * token count and input budget). ONE Lua script first checks the environment's emergency switch
+ * (`getChatControlKey()`, Task 3.6.2), then checks and reserves, in one atomic step, the
  * visitor's tier limits (an exact rolling-minute log and a UTC-day quota) and the
  * application-wide generation limits (`CHAT_GLOBAL_POLICY.generation`, the same two shapes).
  * Redis runs a script without interleaving other commands, so concurrent requests can never
- * jointly exceed any of the four limits, and a request rejected by one limit consumes none.
+ * jointly exceed any of the four limits, and a request rejected by the switch or by one limit
+ * consumes none.
  *
  * A successful reservation is final (no refunds; see `CHAT_QUOTA_POLICY`). Fail closed: every
  * path that is not a validated result from Redis is `unavailable`, never `reserved`.
@@ -43,7 +45,15 @@ export type QuotaUnavailableKind =
   | 'invalid-arguments' // the script rejected our arguments (a bug; nothing was written)
   | 'invalid-state' // a stored counter is corrupt (nothing was written)
   | 'clock-skew' // |Redis now − app start| > 24 h (nothing was read or written)
-  | 'duplicate-reservation'; // reservation ID already present (fails closed; see the script)
+  | 'duplicate-reservation' // reservation ID already present (fails closed; see the script)
+  | 'invalid-switch'; // the control key holds neither 'enabled' nor 'disabled' (nothing written)
+
+/**
+ * Why the emergency switch refused (nothing was read or written past the switch). Both are
+ * deliberate fail-closed states, not infrastructure failures: `switch-off` is an operator's
+ * shutdown; `switch-missing` means the control key was never initialized (or was lost).
+ */
+export type SwitchDisabledReason = 'switch-off' | 'switch-missing';
 
 /** The result of `reserveGeneration()`. Global counters are never part of it (internal). */
 export type GenerationReservation =
@@ -77,6 +87,13 @@ export type GenerationReservation =
       durationMs: number;
     }
   | {
+      /** The emergency switch is off or missing. Nothing was written. */
+      outcome: 'disabled';
+      tier: ChatQuotaTier;
+      reason: SwitchDisabledReason;
+      durationMs: number;
+    }
+  | {
       outcome: 'unavailable';
       tier: ChatQuotaTier;
       errorKind: QuotaUnavailableKind;
@@ -88,6 +105,7 @@ export type GenerationReservation =
  * KEYS[2..4]  the visitor's day counter for the app's UTC day − 1, day, day + 1
  * KEYS[5]     the global generation minute log
  * KEYS[6..8]  the global generation day counter for the app's UTC day − 1, day, day + 1
+ * KEYS[9]     the environment's emergency switch (`getChatControlKey()`; read only, never written)
  * ARGV  perMinute, perDay, windowMs, appStartMs, reservationId, timeOverrideMs ('' = Redis TIME),
  *       maxClockSkewMs, globalPerMinute, globalPerDay
  *
@@ -95,12 +113,21 @@ export type GenerationReservation =
  *   {1, nowMs, used}      reserved (`used` = the visitor's count today, including this one)
  *   {2, nowMs, entryMs}   visitor minute limit     {3, nowMs, used}  visitor daily limit
  *   {4, nowMs, entryMs}   global minute limit      {5, nowMs, used}  global daily limit
+ *   {7} switch 'disabled' | {8} switch missing | {14} switch holds any other value
  *   {10} bad arguments | {11, nowMs} corrupt state | {12, nowMs} clock skew |
  *   {13, nowMs} duplicate reservation ID
  *   entryMs: the entry whose expiry frees a slot — the oldest when a log holds exactly the
  *   limit; with n > L active entries (a lowered limit) the (n − L + 1)-th oldest (Session 30).
+ *   (6 is reserved for the spending limit, Task 3.6.3.)
  *
- * Precedence (deterministic): visitor daily → visitor minute → global daily → global minute.
+ * Order: arguments → emergency switch → clock → limits → writes. The switch is read before
+ * TIME and before any quota key, so a disabled, missing or invalid switch reads nothing else
+ * and writes nothing; it wins over every quota limit. Only the exact string 'enabled' lets the
+ * script continue (case-sensitive, no trimming). A switch key of another type raises WRONGTYPE
+ * at that GET — before any write — and the call fails closed as a Redis error.
+ *
+ * Precedence after the switch (deterministic): visitor daily → visitor minute → global daily →
+ * global minute.
  *
  * Time: Redis's own clock (TIME) is the single authority for every instance, so the windows
  * and the UTC day never depend on an app server's clock. The app's clock is used for two
@@ -140,6 +167,12 @@ if not perMinute or perMinute < 1 or not perDay or perDay < 1 or not windowMs or
   or not gPerMinute or gPerMinute < 1 or not gPerDay or gPerDay < 1 then
   return {10}
 end
+
+-- The emergency switch: read only, before anything else is read or written.
+local switch = redis.call('GET', KEYS[9])
+if not switch then return {8} end
+if switch == 'disabled' then return {7} end
+if switch ~= 'enabled' then return {14} end
 
 local nowMs
 if ARGV[6] == '' then
@@ -241,6 +274,18 @@ export function getGlobalGenerationKeyBase(): string {
   return `${getKeyNamespace()}:quota:chat:global:gen`;
 }
 
+/**
+ * `{namespace}:control:chat` — the environment's emergency switch (Task 3.6.2), read as
+ * KEYS[9] by BOTH quota scripts (count admission and generation reservation). A plain string,
+ * exactly `enabled` or `disabled`; missing or anything else refuses. The application never
+ * writes it: operators set it (persistent, no expiry), so a missing key can never turn into
+ * an enabled chat. Defined here (not in `keys.ts`) so it resolves `getKeyNamespace` through the
+ * module import, which the live suites replace with their own random scope.
+ */
+export function getChatControlKey(): string {
+  return `${getKeyNamespace()}:control:chat`;
+}
+
 export const minuteKey = (base: string) => `${base}:min`;
 export const dayKey = (base: string, day: number) => `${base}:day:${utcDayLabel(day)}`;
 
@@ -277,8 +322,9 @@ export type ReserveOptions = {
 };
 
 /**
- * Atomically checks the visitor's limits and the global generation limits and, only if all
- * four allow it, reserves one visitor attempt and one global attempt together. Reservation IDs
+ * Atomically checks the emergency switch, then the visitor's limits and the global generation
+ * limits and, only if the switch is enabled and all four limits allow it, reserves one visitor
+ * attempt and one global attempt together. Reservation IDs
  * are generated here (random UUIDs); callers cannot supply them. Never throws.
  */
 export async function reserveGeneration(
@@ -317,6 +363,7 @@ export async function reserveGeneration(
           ...days.map((day) => dayKey(base, day)),
           minuteKey(globalBase),
           ...days.map((day) => dayKey(globalBase, day)),
+          getChatControlKey(),
         ],
         [
           String(limits.requestsPerMinute),
@@ -365,7 +412,26 @@ const SCRIPT_ERRORS: Record<number, QuotaUnavailableKind> = {
   11: 'invalid-state',
   12: 'clock-skew',
   13: 'duplicate-reservation',
+  // 7, 8 and 14 (the emergency switch) are mapped by `switchReply`.
 };
+
+/**
+ * The three emergency-switch replies (`{7}`, `{8}`, `{14}`), shared with the count admission
+ * script, which uses the same codes. Each is valid only as a one-element reply; any other
+ * length is outside the contract (`invalid-result`). `undefined` for every other code.
+ */
+export function switchReply(
+  result: readonly number[],
+):
+  | { kind: 'disabled'; reason: SwitchDisabledReason }
+  | { kind: 'invalid' | 'malformed' }
+  | undefined {
+  const [code] = result;
+  if (code !== 7 && code !== 8 && code !== 14) return undefined;
+  if (result.length !== 1) return { kind: 'malformed' };
+  if (code === 14) return { kind: 'invalid' };
+  return { kind: 'disabled', reason: code === 7 ? 'switch-off' : 'switch-missing' };
+}
 
 /** Exported for tests. Anything outside the script's contract is `unavailable`. */
 export function toGenerationReservation(
@@ -382,6 +448,12 @@ export function toGenerationReservation(
 
   if (!Array.isArray(result) || result.length === 0 || !result.every(Number.isSafeInteger)) {
     return unavailable('invalid-result');
+  }
+  const switched = switchReply(result as number[]);
+  if (switched?.kind === 'malformed') return unavailable('invalid-result');
+  if (switched?.kind === 'invalid') return unavailable('invalid-switch');
+  if (switched?.kind === 'disabled') {
+    return { outcome: 'disabled', tier, reason: switched.reason, durationMs };
   }
   const [code, nowMs, value] = result as number[];
   if (code in SCRIPT_ERRORS) return unavailable(SCRIPT_ERRORS[code]);

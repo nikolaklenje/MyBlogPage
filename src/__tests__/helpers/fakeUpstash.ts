@@ -12,13 +12,26 @@
  *   requests right after a boundary, by flooring the previous window's weighted count).
  * - Quota store (KEYS[5] = `…:global:gen:min`): `quotaScript`, a deterministic TypeScript
  *   model of the reservation script's contract (see `chatQuota.ts`): argument validation, the
- *   24 h skew cutoff, the candidate-day keys, precedence (visitor daily → minute → global
- *   daily → minute), exact sliding minute logs with the blocking-entry Retry-After, both
- *   reservations together, and the reply codes. It reads its clock from `quota.nowMs` (Redis
- *   time), so tests control it.
+ *   emergency switch (KEYS[9]), the 24 h skew cutoff, the candidate-day keys, precedence
+ *   (visitor daily → minute → global daily → minute), exact sliding minute logs with the
+ *   blocking-entry Retry-After, both reservations together, and the reply codes. It reads its
+ *   clock from `quota.nowMs` (Redis time), so tests control it.
  * - Count admission (KEYS[5] = `…:global:count:min`, `chatAdmission.ts`): `admissionScript`, the same kind of
- *   model of the pre-count script — a read-only visitor check, then the global counting limits
- *   and one reservation — sharing `quota`'s state, so it sees what the reservation model wrote.
+ *   model of the pre-count script — the switch, a read-only visitor check, then the global
+ *   counting limits and one reservation — sharing `quota`'s state, so it sees what the
+ *   reservation model wrote.
+ * Script calls are split into KEYS and ARGV by their declared key count (`parseScriptCall`),
+ * never by fixed positions. Both quota models require the exact layout — 9 keys, KEYS[9] the
+ * control key of the same namespace as the quota keys — and answer anything else with an
+ * Upstash-style error, so a layout bug fails the test loudly instead of being modelled.
+ *
+ * Emergency switch: `quota.control` holds the control keys. It starts EMPTY — a missing switch,
+ * exactly like a fresh environment — so every test that expects a request to get past either
+ * quota script must enable it explicitly, for the namespace the code under test really uses:
+ * `fake.setChatSwitch(getKeyNamespace(), 'enabled')`, called after the test's environment stubs
+ * (several suites simulate a Vercel preview, whose namespace is `nicode:preview`). The models
+ * only read it, like the scripts.
+ *
  * Handlers run synchronously per command, so the fake is atomic like Redis. The real
  * algorithms (Lua, atomicity under real concurrency, expiry) are covered by the live suite.
  */
@@ -73,7 +86,35 @@ export type FakeQuotaState = {
   days: Map<string, number>;
   /** Minute logs by key: admission times (ms) of reservation IDs. */
   minutes: Map<string, Map<string, number>>;
+  /**
+   * Emergency switches by control key (`{namespace}:control:chat`). Absent = missing switch.
+   * `WRONG_TYPE` models a key of another Redis type: the script's GET raises WRONGTYPE.
+   */
+  control: Map<string, string | typeof WRONG_TYPE>;
 };
+
+/** A control key holding a non-string Redis type (e.g. a hash): GET raises WRONGTYPE. */
+export const WRONG_TYPE = Symbol('wrong-type');
+
+/** The declared key count of both quota scripts (KEYS[9] = the emergency switch). */
+export const QUOTA_SCRIPT_KEY_COUNT = 9;
+
+/**
+ * Splits an EVAL/EVALSHA command — `[name, sha | script, numKeys, ...KEYS, ...ARGV]` — by its
+ * declared key count. Undefined when the count is not a safe integer or exceeds the command.
+ */
+export function parseScriptCall(
+  command: RedisCommand,
+): { keys: string[]; argv: (string | number)[] } | undefined {
+  const numKeys = Number(command[2]);
+  if (!Number.isSafeInteger(numKeys) || numKeys < 0 || 3 + numKeys > command.length) {
+    return undefined;
+  }
+  return {
+    keys: command.slice(3, 3 + numKeys).map(String),
+    argv: command.slice(3 + numKeys),
+  };
+}
 
 const toInt = (value: string | number | undefined): number | undefined => {
   const n = Number(value);
@@ -83,7 +124,43 @@ const toInt = (value: string | number | undefined): number | undefined => {
 export function installFakeUpstash() {
   const commands: RedisCommand[] = [];
   const counts = new Map<string, number>();
-  const quota: FakeQuotaState = { nowMs: () => Date.now(), days: new Map(), minutes: new Map() };
+  const quota: FakeQuotaState = {
+    nowMs: () => Date.now(),
+    days: new Map(),
+    minutes: new Map(),
+    control: new Map(),
+  };
+
+  const layoutError = () => json(400, { error: 'ERR fake: unexpected quota script key layout' });
+
+  /**
+   * Both quota scripts: the exact key layout (9 keys; KEYS[9] = this namespace's control key),
+   * then — after the caller's argument validation, as in the Lua — the switch. Returns the
+   * parsed call, or the response to send.
+   */
+  const parseQuotaCall = (command: RedisCommand) => {
+    const call = parseScriptCall(command);
+    if (!call || call.keys.length !== QUOTA_SCRIPT_KEY_COUNT) return { response: layoutError() };
+    const namespace = call.keys[4].split(':quota:chat:')[0];
+    if (!namespace || call.keys[8] !== `${namespace}:control:chat`) {
+      return { response: layoutError() };
+    }
+    return { call };
+  };
+
+  /** The scripts' switch check: undefined = 'enabled' (continue); otherwise the reply. */
+  const switchReply = (controlKey: string): Response | undefined => {
+    const value = quota.control.get(controlKey);
+    if (value === undefined) return json(200, { result: [8] });
+    if (value === WRONG_TYPE) {
+      return json(400, {
+        error: 'WRONGTYPE Operation against a key holding the wrong kind of value',
+      });
+    }
+    if (value === 'disabled') return json(200, { result: [7] });
+    if (value !== 'enabled') return json(200, { result: [14] });
+    return undefined;
+  };
 
   const slidingWindow: Handler = (command) => {
     // ["evalsha" | "eval", sha | script, numKeys, currentKey, previousKey, tokens, now, ...]
@@ -97,18 +174,18 @@ export function installFakeUpstash() {
 
   /** The reservation script's contract, mirrored step by step (same order of checks). */
   const quotaScript: Handler = (command) => {
-    // ["evalsha" | "eval", sha | script, 8, vMin, vDay−1, vDay, vDay+1, gMin, gDay−1..+1,
-    //  ...ARGV(9): perMinute, perDay, windowMs, appStart, id, timeOverride, maxSkew,
+    // ["evalsha" | "eval", sha | script, 9, vMin, vDay−1, vDay, vDay+1, gMin, gDay−1..+1,
+    //  control, ...ARGV(9): perMinute, perDay, windowMs, appStart, id, timeOverride, maxSkew,
     //  gPerMinute, gPerDay]
-    const keys = command.slice(3, 11).map(String);
-    const argv = command.slice(11);
+    const parsed = parseQuotaCall(command);
+    if (parsed.response) return parsed.response;
+    const { keys, argv } = parsed.call;
     const reply = (result: number[]) => json(200, { result });
     const [perMinute, perDay, windowMs, appStartMs] = argv.slice(0, 4).map(toInt);
     const reservationId = String(argv[4] ?? '');
     const maxSkewMs = toInt(argv[6]);
     const [gPerMinute, gPerDay] = argv.slice(7, 9).map(toInt);
     if (
-      Number(command[2]) !== 8 ||
       !perMinute ||
       !perDay ||
       !windowMs ||
@@ -123,6 +200,8 @@ export function installFakeUpstash() {
     ) {
       return reply([10]);
     }
+    const switched = switchReply(keys[8]);
+    if (switched) return switched;
     const nowMs = argv[5] === '' ? quota.nowMs() : toInt(argv[5]);
     if (nowMs === undefined) return reply([10]);
 
@@ -165,9 +244,11 @@ export function installFakeUpstash() {
 
   /** The pre-count admission script's contract, mirrored step by step (same order of checks). */
   const admissionScript: Handler = (command) => {
-    // ["evalsha" | "eval", sha | script, 8, vMin, vDay−1, vDay, vDay+1, gMin, gDay−1..+1, ...ARGV(9)]
-    const keys = command.slice(3, 11).map(String);
-    const argv = command.slice(11);
+    // ["evalsha" | "eval", sha | script, 9, vMin, vDay−1, vDay, vDay+1, gMin, gDay−1..+1,
+    //  control, ...ARGV(9)]
+    const parsed = parseQuotaCall(command);
+    if (parsed.response) return parsed.response;
+    const { keys, argv } = parsed.call;
     const reply = (result: number[]) => json(200, { result });
     const [vPerMinute, vPerDay, gPerMinute, gPerDay, windowMs, appStartMs] = argv
       .slice(0, 6)
@@ -175,7 +256,6 @@ export function installFakeUpstash() {
     const reservationId = String(argv[6] ?? '');
     const maxSkewMs = toInt(argv[8]);
     if (
-      Number(command[2]) !== 8 ||
       !vPerMinute ||
       !vPerDay ||
       !gPerMinute ||
@@ -189,6 +269,8 @@ export function installFakeUpstash() {
     ) {
       return reply([10]);
     }
+    const switched = switchReply(keys[8]);
+    if (switched) return switched;
     const nowMs = argv[7] === '' ? quota.nowMs() : toInt(argv[7]);
     if (nowMs === undefined) return reply([10]);
 
@@ -226,14 +308,22 @@ export function installFakeUpstash() {
   };
 
   const isScriptCall = (command: RedisCommand) => /^eval/.test(String(command[0]));
-  // Both quota scripts declare 8 keys; they differ by what KEYS[5] is: the global counting
-  // log (admission) or the global generation log (reservation).
+  // Routed by key CONTENT, after splitting by the declared key count: both quota scripts start
+  // with a visitor key and differ by KEYS[5] — the global counting log (admission) or the
+  // global generation log (reservation). Their layout is validated by the models themselves.
+  const scriptKeysOf = (command: RedisCommand) =>
+    isScriptCall(command) ? (parseScriptCall(command)?.keys ?? []) : [];
   const isQuotaFamily = (command: RedisCommand) =>
-    isScriptCall(command) && String(command[3]).includes(':quota:chat:');
+    (scriptKeysOf(command)[0] ?? '').includes(':quota:chat:');
   const isAdmissionCall = (command: RedisCommand) =>
-    isQuotaFamily(command) && String(command[7]).includes(':quota:chat:global:count:');
+    isQuotaFamily(command) &&
+    (scriptKeysOf(command)[4] ?? '').includes(':quota:chat:global:count:');
   const isQuotaCall = (command: RedisCommand) =>
-    isQuotaFamily(command) && String(command[7]).includes(':quota:chat:global:gen:');
+    isQuotaFamily(command) && (scriptKeysOf(command)[4] ?? '').includes(':quota:chat:global:gen:');
+  const callOf = (command: RedisCommand) => {
+    const call = parseScriptCall(command);
+    return { keys: call?.keys ?? [], args: (call?.argv ?? []).map(String) };
+  };
 
   const fake = {
     commands,
@@ -261,18 +351,20 @@ export function installFakeUpstash() {
       commands
         .filter((c) => isScriptCall(c) && !isQuotaCall(c) && !isAdmissionCall(c))
         .map((c) => String(c[3])),
-    /** Quota script calls, in order: their keys and arguments. */
-    quotaCalls: () =>
-      commands.filter(isQuotaCall).map((c) => ({
-        keys: c.slice(3, 11).map(String),
-        args: c.slice(11).map(String),
-      })),
+    /** Quota script calls, in order: their keys and arguments (split by the key count). */
+    quotaCalls: () => commands.filter(isQuotaCall).map(callOf),
     /** Count admission script calls, in order: their keys and arguments. */
-    admissionCalls: () =>
-      commands.filter(isAdmissionCall).map((c) => ({
-        keys: c.slice(3, 11).map(String),
-        args: c.slice(11).map(String),
-      })),
+    admissionCalls: () => commands.filter(isAdmissionCall).map(callOf),
+    /**
+     * Sets (or, with `undefined`, removes) the emergency switch of ONE namespace — always pass
+     * the namespace the code under test resolves (`getKeyNamespace()` after the env stubs).
+     * Test setup only: the models never write it, like the real scripts.
+     */
+    setChatSwitch(namespace: string, value: string | typeof WRONG_TYPE | undefined) {
+      const key = `${namespace}:control:chat`;
+      if (value === undefined) quota.control.delete(key);
+      else quota.control.set(key, value);
+    },
   };
 
   const realFetch = globalThis.fetch;

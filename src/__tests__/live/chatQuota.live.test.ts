@@ -1,5 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createUpstashLiveFetch,
+  isControlKey,
+  LiveNetworkRefusedError,
+  TEST_CONTROL_KEY_TTL_SECONDS,
+  testControlKey,
+} from '@/__tests__/helpers/liveNetworkGuard';
 import type { GenerationReservation, QuotaSubject } from '@/library/rateLimit/chatQuota';
 
 /**
@@ -21,14 +28,41 @@ import type { GenerationReservation, QuotaSubject } from '@/library/rateLimit/ch
  * - Real clock (concurrency, ±3 h app skew, TTL): the production path with Redis TIME. Where
  *   they read the date in a separate call, a straddled 00:00 UTC is detected and handled.
  *
- * Cleanup: every quota key sent to Redis (the script's declared keys, seeded keys) is recorded
- * at the `fetch` boundary and deleted after the suite.
+ * Isolation and cleanup: all Redis traffic goes through the shared `createUpstashLiveFetch`
+ * guard (as in `chatAdmission.live.test.ts`): exact origin and command path, POST, an allowlist
+ * of commands, EVERY key (all keys of DEL / EXISTS, the declared EVAL keys) inside
+ * `nicode:test:`, no redirects. Keys are recorded only after a command passed every check, and
+ * exactly those are deleted after the suite — through the same guard — never a pattern, SCAN or
+ * FLUSH; the suite then asserts that none remain.
+ *
+ * Emergency switch (Task 3.6.2): each test enables ONLY its own scope's control key
+ * (`testControlKey(scope)`, with a safety expiry). The guard refuses any other control key (the
+ * bare `nicode:test`, a real environment, another test) and any SET without an expiry; each
+ * test deletes its own control key in `afterEach`, while its scope is current.
  */
 
 const DAY_MS = 86_400_000;
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
-const QUOTA_KEY_PREFIX = 'nicode:test:';
+const TEST_PREFIX = 'nicode:test';
+/** Every command this suite (and the code under test) sends; anything else is refused. */
+const ALLOWED = new Set([
+  'evalsha',
+  'eval',
+  'time',
+  'get',
+  'set',
+  'lpush',
+  'expire',
+  'pexpire',
+  'zadd',
+  'zcard',
+  'zrange',
+  'ttl',
+  'pttl',
+  'del',
+  'exists',
+]);
 
 const scope = vi.hoisted(() => ({ current: 'nicode:test' }));
 vi.mock('@/library/rateLimit/keys', async (importOriginal) => {
@@ -49,23 +83,29 @@ const tally = (decisions: GenerationReservation[]) =>
     return acc;
   }, {});
 
-const createdKeys = new Set<string>();
+// --- Network guard (installed once; keys recorded for exact cleanup) -------------------------
 
-/** Records every quota key in a Redis command (declared script keys, or a command's key). */
-function recordKeys(body: BodyInit | null | undefined) {
-  let command: unknown;
-  try {
-    command = JSON.parse(String(body));
-  } catch {
-    return;
-  }
-  if (!Array.isArray(command)) return;
-  const keys = /^eval/i.test(String(command[0]))
-    ? command.slice(3, 3 + Number(command[2]))
-    : [command[1]];
-  for (const key of keys) {
-    if (typeof key === 'string' && key.startsWith(QUOTA_KEY_PREFIX)) createdKeys.add(key);
-  }
+const net = { violations: 0 };
+let guard: ReturnType<typeof createUpstashLiveFetch> | undefined;
+const realFetch = globalThis.fetch;
+
+function installGuard() {
+  guard ??= createUpstashLiveFetch({
+    restUrl: process.env.UPSTASH_REDIS_REST_URL?.trim() ?? '',
+    namespace: TEST_PREFIX,
+    allowedCommands: ALLOWED,
+    controlScope: () => scope.current, // control keys: this test's exact scope only
+    forward: realFetch,
+  });
+  const send = guard.send;
+  vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+    try {
+      return (await send(input, init)).response;
+    } catch (error) {
+      if (error instanceof LiveNetworkRefusedError) net.violations++;
+      throw error;
+    }
+  });
 }
 
 /** Runs `fn` with only the app clock (`Date`) frozen at `ms`; timers and fetch stay real. */
@@ -139,26 +179,54 @@ async function load() {
   return { ...quota, redis, redisNowMs, keysOf, sim, simReserve, simReserveMany, expectDayCount };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.stubEnv('NODE_ENV', 'test');
-  scope.current = `nicode:test:q${randomBytes(6).toString('hex')}`;
-  const realFetch = globalThis.fetch;
-  vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
-    recordKeys(init?.body);
-    return realFetch(input, init);
+  scope.current = `${TEST_PREFIX}:q${randomBytes(6).toString('hex')}`;
+  installGuard();
+  // A fresh scope has a MISSING switch (refused): enable this scope's own key, with an expiry.
+  const { getRedisClient } = await import('@/library/redis/client');
+  await getRedisClient().set(testControlKey(scope.current), 'enabled', {
+    ex: TEST_CONTROL_KEY_TTL_SECONDS,
   });
 });
 
-afterEach(() => {
+let controlKeysRemaining = 0;
+
+afterEach(async () => {
   vi.useRealTimers();
-  vi.unstubAllGlobals();
+  try {
+    // This test's control key, deleted (through the checked fetch) while its scope is current.
+    const { getRedisClient } = await import('@/library/redis/client');
+    const key = testControlKey(scope.current);
+    await getRedisClient().del(key);
+    controlKeysRemaining += await getRedisClient().exists(key);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 afterAll(async () => {
-  const { redis } = await load();
-  const keys = [...createdKeys];
-  for (let i = 0; i < keys.length; i += 50) await redis.del(...keys.slice(i, i + 50));
-  console.info('[quota live] cleaned up keys', keys.length);
+  installGuard(); // cleanup goes through the same guard
+  let remaining = Number.NaN;
+  const keys = [...(guard?.keys ?? [])].filter((key) => !isControlKey(key)); // see afterEach
+  try {
+    const { redis } = await load();
+    for (let i = 0; i < keys.length; i += 50) await redis.del(...keys.slice(i, i + 50));
+    remaining = 0;
+    for (let i = 0; i < keys.length; i += 50)
+      remaining += await redis.exists(...keys.slice(i, i + 50));
+    console.info('[quota live] cleanup', {
+      keysRecorded: keys.length,
+      remaining,
+      controlKeysRemaining,
+      isolationViolations: net.violations,
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(remaining, 'test keys remain after cleanup').toBe(0);
+  expect(controlKeysRemaining, 'test control keys remain after cleanup').toBe(0);
+  expect(net.violations, 'isolation violations').toBe(0);
 });
 
 describe('chat quota script (live Upstash)', () => {

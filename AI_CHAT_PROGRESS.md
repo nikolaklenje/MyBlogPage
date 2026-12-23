@@ -15,9 +15,10 @@ The working document for AI chat sessions: where the project stands, what is ope
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are complete.
 - **Done in Phase 3:** Tasks 3.1–3.5. **Task 3.5 (global abuse protection) is complete**, merged through PR #78.
-- **In progress:** 3.6 — application-level spend limit and emergency disable switch. Approach approved for incremental delivery (Session 39); **3.6.1 (pricing and cost estimates) implemented, pending review**. Next: 3.6.2, after that review.
+- **In progress:** 3.6 — application-level spend limit and emergency disable switch. Approach approved for incremental delivery (Session 39); 3.6.1 (pricing) merged as **PR #80**; **3.6.2 (Redis emergency switch): implementation and verification complete, ready for merge** — PR #81, tested at `2ad7daa` (Sessions 40–42; not yet merged). Next: **3.6.3** (spending limit), proposal first.
+- **Local chat now needs the development switch:** `/api/chat` answers 503 until `nicode:development:control:chat` is set to `enabled` ([runbook](docs/ai-chat/ARCHITECTURE.md#emergency-switch-operator-runbook)).
 - **`/api/chat` is development-only** (404 outside `NODE_ENV=development`) until Task 3.6 and the launch checklist below are done.
-- **Latest validation** (Session 39, 3.6.1, offline only): `yarn test` 902/902, `tsc` clean. Last live validation (Session 36, PR #78): `yarn test:live` with Gemini disabled 119 passed, 9 skipped; the one authorized live Gemini run (Session 35) passed within its budget. Details in the [Phase 3 archive](docs/ai-chat/archive/phase-3.md).
+- **Latest validation:** offline (Session 41) `yarn test` 1076/1076, `tsc` clean; live (Session 42, PR #81 at `2ad7daa`) the three Redis script suites 109/109, Gemini and Supabase not contacted. Last full `yarn test:live` (Session 36, PR #78): 119 passed, 9 skipped; the one authorized live Gemini run (Session 35) passed within its budget. Details in the [Phase 3 archive](docs/ai-chat/archive/phase-3.md).
 
 ## Completed milestones
 
@@ -32,6 +33,7 @@ The working document for AI chat sessions: where the project stands, what is ope
 | 3.3.1–3.3.4 | Atomic tier quotas: store, route integration, frontend, live verification                                        | 13–19    | #65, #67, #68, #69 |
 | 3.4.1–3.4.5 | Token budgets: research, policy, `countTokens` client, enforcement, live verification                            | 20–27    | #70–#74            |
 | 3.5.1–3.5.5 | Global abuse protection: research, count admission, generation reservation, route integration, live verification | 28–36    | #75–#78            |
+| 3.6.1       | Pricing and integer nano-USD cost estimates (`pricing.ts`)                                                       | 39       | #80                |
 
 Earlier PR numbers for Phase 1–2 and Task 3.1.1 were not recorded in the log.
 
@@ -58,7 +60,7 @@ Spend control and the emergency disable switch (roadmap Phase 3, item 10). **App
 - No refunds (success, failure, cancellation, timeout); provider-reported usage for observability only; typed server-side policy constants.
 - Proposed daily budget **$0.25 per environment** — not yet implemented or configured.
 
-Sub-tasks: **3.6.1** pricing and cost estimates (done, pending review) → 3.6.2 emergency switch → 3.6.3 spend reservation + advisory check → 3.6.4 cost observability → 3.6.5 verification and runbook.
+Sub-tasks: 3.6.1 pricing and cost estimates (merged, PR #80) → 3.6.2 emergency switch (complete, ready for merge, PR #81) → **3.6.3 spend reservation** + advisory check → 3.6.4 cost observability → 3.6.5 verification and runbook.
 
 To evaluate in later sub-tasks (not implemented):
 
@@ -66,12 +68,15 @@ To evaluate in later sub-tasks (not implemented):
 2. The switch blocks new reservations only; already-admitted requests may still start or finish generating (streams ≤ 60 s).
 3. Monetary reservations enforce an internal **estimated**-cost budget; they do not guarantee actual Google billing ([ARCHITECTURE G](docs/ai-chat/ARCHITECTURE.md#cost-and-billing): failed requests unbilled, cancellations after the first chunk may be billed, reported usage ≠ billed usage, missing usage establishes nothing).
 4. Provider-side billing configuration (prepay balance without auto-reload, the experimental project spend cap, separate projects per environment) remains an operator decision before launch.
-5. Stale comments to fix when the route is next touched (3.6.2): `chat.ts` abort/billing comment (lines ~89–92) and "may still bill a failed call" (~192–193); `tokenCount.ts` "not yet used by `/api/chat`"; `chatContract.ts` session reference now in the archive.
+5. ~~Stale comments~~ — fixed in Session 40 (`chat.ts` abort/billing and retry comments, `tokenCount.ts`, `chatContract.ts`).
 6. `maxDuration` for `/api/chat` must exceed the 60 s stream timeout, or a killed function writes no completion log.
+7. **Upstash guarantees behind the switch** — now a launch blocker (below); the Session 42 live run did not establish them. An environment-variable kill switch at launch remains a separate decision (ADR-19).
 
 ### Launch blockers (before `/api/chat` leaves development)
 
 - [ ] Task 3.6: application-level spend limit and emergency disable switch.
+- [ ] Confirm the Upstash guarantees the emergency switch relies on, from documentation or Upstash support (ordinary live tests cannot establish them): (1) write-capable Lua scripts (EVAL/EVALSHA) run on the primary, so a switch write is seen immediately — inferred, not documented; (2) an acknowledged write survives failover; (3) behaviour across regions if read regions are added (replication is asynchronous).
+- [ ] Initialize each deployed environment's control key with `SET … enabled NX` and verify `TYPE` string / `TTL` −1 ([runbook](docs/ai-chat/ARCHITECTURE.md#emergency-switch-operator-runbook)); a missing key keeps the chat disabled.
 - [ ] Read the Gemini project's actual RPM / TPM / RPD (AI Studio) and keep the global limits below them (daily global ≤ half of RPD: Google resets at midnight Pacific, we reset at 00:00 UTC).
 - [ ] Check the Upstash plan's monthly command allowance: an admitted request is estimated at ~28–29 commands (3 round trips), plus spend tracking.
 - [ ] Switch to the paid Gemini tier (free-tier content is used to improve Google's products).
@@ -81,6 +86,8 @@ To evaluate in later sub-tasks (not implemented):
 - [ ] Lift the development-only guard — an explicit decision after the items above.
 
 ### Verification gaps
+
+- **Switch disabled between count admission and generation reservation within one request:** covered only offline (`emergencySwitch.route.test.ts`, both visitor tiers, deterministic flip inside the token count: one counting attempt and one `countTokens` kept, no reservation, no stream). No live end-to-end request exercises it: `chatRoute.live` only sets the switch before a request. The live script suites show each script refuses on its own and that both read the same key.
 
 - No genuine signed-in session in live tests: authenticated route scenarios use a simulated identity; the live Auth suite skips its test-account case. Needs a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`).
 - Manual visual check of the chat UI in a real browser (Markdown styling, Stop/Retry flows, scrolling) was left for the user in Session 5; no later session records it as done.
@@ -94,7 +101,7 @@ To evaluate in later sub-tasks (not implemented):
 - **Shared capacity:** a flood from many IPs can exhaust the global limits for everyone (accepted: bounded cost over availability); anonymous-only global caps deferred.
 - **Character caps vs token budget:** the 24,000-character total can stop ordinary English conversations (~4.4k tokens) before the authenticated 8,000-token budget; raising it is a later, measured decision.
 - **No correlation IDs** in logs; no cost aggregation yet (Task 3.6).
-- **Live-suite network guards are not standardized:** only the Gemini suites and the two script suites use the shared guards; `chatRoute.live` uses string-prefix matching and lets other destinations through. Standardizing is future work.
+- **Live-suite network guards are not fully standardized:** the Gemini suites, the two script suites and `chatQuota.live` use the shared Upstash guard; `chatRoute.live` uses the shared command validation but still matches Upstash by URL string prefix and lets other destinations through. Two pre-existing read-only probes (`GET` of a non-existent `nicode:development:…` key in `chatAdmission.live` and `chatRoute.live`) still exercise the guard against the real transport; they cannot write. Standardizing is future work.
 - A Redis clock jumping backwards is not detected (minute Retry-After capped at one window).
 - `resume-stream` is rejected; don't enable `useChat` `resume` before server-side stream storage exists.
 - Phase 5 (tool calling with thinking) must revisit `thoughtSignature`, today stripped from the browser stream.
@@ -106,7 +113,7 @@ To evaluate in later sub-tasks (not implemented):
 
 ## Recent sessions
 
-Full reports for Sessions 1–36 are in the archives; Sessions 37–39 live here in full.
+Full reports for Sessions 1–36 are in the archives; Sessions 37–42 live here in full.
 
 - **Session 33 (2026-12-17, Task 3.5.4, PR #77):** both global protections integrated into `/api/chat`; 503 `capacity_exhausted`; compatibility path removed. [Report](docs/ai-chat/archive/phase-3.md#2026-12-17--session-33-task-354-global-abuse-protection-integrated-into-apichat)
 - **Session 34 (2026-12-18, PR #77 follow-ups):** per-execution Redis scope for the Gemini live suite; NOSCRIPT-tolerant stage assertions. [Report](docs/ai-chat/archive/phase-3.md#2026-12-18--session-34-pr-77-review-follow-ups)
@@ -143,13 +150,49 @@ Branch `feature/ai-chat-pricing` (from `dev` at `0c5393f`). Not committed; pendi
 - **Calculation decisions:** every invalid or unavailable input → `undefined`, never 0. Ceiling `MAX_COST_NANO_USD` = 10^13 (exact under Lua's `%.14g`), checked before each multiplication and on the sum, so all arithmetic is exact. Usage: uncached = `inputTokens − cacheReadTokens` (cached priced once, at the cached rate); `outputTokens` already includes reasoning, so `reasoningTokens` is never added; missing cache-read metadata → standard rate (conservative); cached > total, or any negative / fractional / non-finite / unsafe count → `undefined`; reported zeros → 0. Nonzero `cacheWriteTokens` → `undefined`: no write price exists for this model and `@ai-sdk/google` 4.0.125 never reports writes (`cacheWrite: undefined`), so an estimate would silently omit an unknown charge.
 - **No behaviour change:** nothing imports the module yet; route, scripts, policies and frontend untouched.
 - **Validation:** `pricing.test.ts` 48/48 (hand-computed expectations, ceiling boundaries, overflow, invalid values, a compile-time model check, and a grid invariant that a usage estimate never exceeds its reservation); `yarn test` 31 files, 902/902 (854 before + 48); `npx tsc --noEmit` clean; Prettier on the two new files and this document passes; `git diff --check` clean. `yarn lint` fails as before (`next lint` removed in Next 16; known debt). `yarn build` **not run**: static generation of `/ai-news` calls `newsdata.io` with the local `NEWSDATA_API_KEY`, and `postbuild` regenerates sitemap files; the new module is imported by no page, and `tsc` covers its types. No live tests, no Gemini requests.
+- **Correction (added 2026-12-23, Session 40):** the build explanation above is wrong. `/ai-news` and `/ai-news/[slug]` use `getServerSideProps`, so `yarn build` does not call NewsData.io; static generation covers only `/blogs`, `/blogs/[id]` and `/jobs`, which read local files. The build's only outbound request is Next.js telemetry (off with `NEXT_TELEMETRY_DISABLED=1`), and `postbuild` (`next-sitemap`) writes gitignored files. PR #80 was merged after review; the report above is otherwise left as written.
+
+### 2026-12-23 — Session 40 (Task 3.6.2 Redis emergency switch)
+
+Branch `feature/ai-chat-emergency-switch` (from `dev` at `6fb8e2c`, PR #80 merged). Not committed at the time of this report; since committed as `74434b9` and opened as PR #81 (noted in Session 41).
+
+- **Switch** ([ADR-19](docs/ai-chat/DECISIONS.md#adr-19--redis-emergency-switch-checked-inside-both-quota-scripts), [runbook](docs/ai-chat/ARCHITECTURE.md#emergency-switch-operator-runbook)): `{ns}:control:chat` (`getChatControlKey()` in `chatQuota.ts`, next to the global generation key, so live suites' mocked namespace applies) is `KEYS[9]` of both scripts; after argument validation and before `TIME`/quota keys: `enabled` continues, `disabled` `{7}`, missing `{8}`, anything else `{14}`; WRONGTYPE stays a script error (no `pcall`). Code 6 kept free for 3.6.3. Scripts never write the key; no TTL, cache, init or endpoint.
+- **TypeScript / route:** shared `switchReply()` validates the exact reply length; both decision unions gain `{ outcome: 'disabled', reason: 'switch-off' | 'switch-missing' }`; `invalid-switch` joins the unavailable kinds. The route answers 503 `{ "error": "Service unavailable" }` (no `Retry-After`, no code) at either stage; logs warn for `switch-off`, error for `switch-missing` / `invalid-switch`. Lifecycle: disabled before admission → 0 counts / 0 `countTokens` / 0 reservations / 0 streams; disabled during counting → 1 counting attempt kept, 1 `countTokens`, 0 reservations, 0 streams; already reserved → may still stream. 413 unchanged. Frontend unchanged (any 503 → generic message, draft restored, no retry), now covered by a test.
+- **Stale comments fixed:** `chat.ts` abort/billing and `maxRetries` comments, `tokenCount.ts`, `chatContract.ts`.
+- **Test infrastructure:** `fakeUpstash.ts` parses the declared key count (`parseScriptCall`), routes by key content, validates the 9-key layout and that `KEYS[9]` matches the namespace of the quota keys, models the switch (missing by default; `setChatSwitch(namespace, value | WRONG_TYPE | undefined)`); every suite enables the switch with `getKeyNamespace()` **after** its env stubs (several suites run as `nicode:preview`). Fixed-eight-key assertions updated; counting and generation still share no counter, and all three call sites share exactly one control key at index 8.
+- **Live safety (source only, not run):** the shared `checkControlKeyCommand` rule refuses, before sending, any control key except the current test's exact random scope (`nicode:test:<label><12 hex>:control:chat`), commands other than set/get/del/exists/ttl/pttl/eval/evalsha, and any `SET` without an expiry ≤ 6 h. Applied in `chatAdmission.live`, `reserveGeneration.live`, `chatRouteGemini.live` (via `createUpstashLiveFetch({ controlScope })`), and in `chatRoute.live` / `chatQuota.live` at their existing fetch hooks. Per-test suites delete their control key in `afterEach` and leave control keys out of end-of-suite cleanup. Direct EVAL calls pass 9 keys; zero-write checks exclude the control key and assert its value separately. New live scenarios: disabled / missing / invalid, precedence over exhausted quotas, concurrent disabled, re-enable continuity, route-level 503. Gemini budget unchanged.
+- **Upstash (docs, 2026-12-23):** scripts are atomic; writes go to the primary with asynchronous replication; only `EVAL_RO` is documented for replicas, so EVAL/EVALSHA on the primary is inferred, not documented; failover durability is not documented. Both are recorded for live verification; no latency claim without measurement (the switch adds one `GET` inside an existing script and no round trip).
+- **Validation:** new `emergencySwitch.test.ts` 58, `emergencySwitch.route.test.ts` 31; `chat.test.ts` +6, `useChatSession.test.tsx` +1, `liveNetworkGuard.test.ts` +29; `yarn test` 33 files, **1027/1027** (902 before); `npx tsc --noEmit` clean (live sources included); Prettier on changed files passes; `git diff --check` clean; `NEXT_TELEMETRY_DISABLED=1 yarn build` passes (only gitignored sitemap/`.next` output changed). `yarn lint` still fails (known debt). No live Redis, Gemini or Supabase requests; no real control key touched.
+
+### 2026-12-23 — Session 41 (PR #81 review follow-ups)
+
+PR #81 (`74434b9`) was reviewed independently: production switch approved (both Lua scripts executed offline: 16 refusal/error scenarios, switch transitions, counting-reservation retention). Three test-side findings fixed on the same branch; production code unchanged. Not yet committed.
+
+- **Finding 1 — live mutation probes:** `chatRoute.live` tried `SET` on `nicode:production:control:chat`, `nicode:test:control:chat` and another scope's key, expecting the guard to refuse; a guard regression would have written a real key. Removed. Those negative cases now exist only offline (mocked transport, `liveNetworkGuard.test.ts`), and `chatRoute.live` validates commands with the shared `validateUpstashCommand` instead of its own parser, so its rules are the tested ones. Live suites write only their own validated random scope (`testControlKey` throws for anything else).
+- **Finding 2 — SDK deserialization (confirmed in `@upstash/redis` 1.41.1, `parseResponse`):** default GET JSON-decodes replies (`"true"` → `true`, `"1"` → `1`; `"enabled"`, `" enabled"`, `"Enabled"` unchanged); SET sends strings unchanged; Lua compares the stored string, so production is unaffected. The invalid-value live tests keep `'true'` and `'1'`, assert explicit decoded values, and also read the exact stored string with a test-only raw client (`automaticDeserialization: false`, auto-pipelining off as in `redis/client.ts`); the production client is unchanged. New offline test runs the real SDK through the guard against a mocked store. (It also caught that the raw client first defaulted to auto-pipelining, which the guard refuses.)
+- **Finding 3 — multi-key validation:** `chatQuota.live` checked only the first key of non-EVAL commands, so a foreign control key in a later DEL/EXISTS position passed. The suite now uses the shared `createUpstashLiveFetch` guard (allowlist, every key, declared EVAL key count, malformed-payload refusal, exact-scope control rule, bounded test expiry). Offline tests: foreign keys (production, preview, development, bare test, other scope) in first / middle / last position of DEL and EXISTS and at KEYS[1]/[5]/[9] of EVAL/EVALSHA are refused with nothing forwarded and nothing recorded for cleanup; invalid key counts, malformed bodies and unexpected commands (FLUSHALL, SCAN, KEYS, …) refused.
+- **Cleanup:** `chatQuota.live` previously deleted keys in `afterAll` after `afterEach` had restored the real `fetch`, and asserted nothing. Cleanup now re-installs the guard, deletes only recorded owned keys (no pattern, SCAN or FLUSH), and asserts 0 remaining quota keys, 0 remaining control keys and 0 violations, like the other suites. `chatAdmission`, `reserveGeneration`, `chatRoute` and `chatRouteGemini` already cleaned up through their guards with these assertions.
+- **Verification status:** everything above is **offline**. No live Upstash run has happened for Task 3.6.2. Upstash primary routing of write-capable scripts and failover durability remain unconfirmed provider guarantees; a successful live run would not establish them.
+- **Validation:** `liveNetworkGuard.test.ts` 148 (+49); `yarn test` 33 files, **1076/1076**; `npx tsc --noEmit` clean; Prettier on changed files passes; `git diff --check` clean. `yarn build` not re-run (no production or build configuration change). No live requests; no real control key touched.
+
+### 2026-12-23 — Session 42 (Task 3.6.2 live Redis verification; PR #81 closeout)
+
+PR #81 at commit `2ad7daa` (the Session 41 follow-ups, one commit after the reviewed `74434b9`). Task 3.6.2 approved: implementation and verification complete, ready for merge (not yet merged). Documentation only in this session after the run; no code or test changes.
+
+- **Before the run:** branch head matched `origin/feature/ai-chat-emergency-switch`; the configured Upstash database (`nicode-ai-chat`) confirmed by the user as the intended non-production database; `RUN_GEMINI_LIVE_TESTS` unset; no credentials or URLs printed (the run log was checked for them).
+- **Command (run once):** `yarn test:live src/__tests__/live/chatAdmission.live.test.ts src/__tests__/live/reserveGeneration.live.test.ts src/__tests__/live/chatQuota.live.test.ts` (with `RUN_GEMINI_LIVE_TESTS` unset). **109 passed, 0 failed, 0 skipped**, 3/3 files; 31.39 s inside Vitest (started 2026-12-23T18:54:03Z). Only the Upstash origin was contacted: no Gemini, no Supabase; all writes inside random `nicode:test:<label><hex>` scopes; no environment control key touched.
+- **Cleanup:** `chatAdmission.live` 1,120 keys recorded, `reserveGeneration.live` 918, `chatQuota.live` 284 — **0 remaining test keys, 0 remaining control keys, 0 isolation violations** in every suite. Remaining keys and violations were logged and asserted in all three; control keys remaining were logged and asserted in `chatQuota.live`, asserted (not logged) in the other two.
+- **Verified live, at both script stages:** enabled (every other test runs with its scope enabled), disabled, missing and invalid values (`Enabled`, `enabled `, `true`; `ENABLED`, ` enabled`, `1`) refused with no visitor or global counter written; the switch wins over an exhausted visitor day and global day; 10 concurrent disabled requests per stage refused with nothing written, and after re-enabling 12 concurrent reservations gave exactly 10 reserved / 2 minute-limited; re-enabling continues from stored counts; both scripts read the same control key (`KEYS[9]`) while counting and generation counters stay separate; the raw client reads the exact stored string while the default client returns the decoded value (`true`, `1`).
+- **Not verified live:** disabling the switch between admission and reservation within one request (offline only; see [Verification gaps](#verification-gaps)); route-level 503, logs and frontend handling (offline; `chatRoute.live` not run by decision).
+- **Not established by this run:** Upstash primary routing for write-capable scripts, acknowledged-write durability on failover, cross-region consistency — kept as a launch blocker.
+- **Observed:** a Node `DEP0205` deprecation warning from the test tooling (`module.register()`), unrelated.
 
 ---
 
 ## Next session — exact starting point
 
-1. Review Task 3.6.1 (`src/library/ai/pricing.ts`, `pricing.test.ts`) on `feature/ai-chat-pricing`; commit/PR only after approval.
-2. Then propose **Task 3.6.2** (Redis emergency switch in both scripts, missing = disabled, generic 503; `fakeUpstash.ts` key-count refactor; stale-comment fixes) for review. Do not implement before approval.
+1. If PR #81 has been merged, record it; otherwise continue from its branch.
+2. **Task 3.6.3 — application-level spending limit:** begin with an architecture and implementation **proposal** for review, covering: atomic spending reservation inside `reserveGeneration`; the advisory spending check during count admission; integration with `pricing.ts`; concurrent-request safety; missing spending-counter behaviour (see item 1 under Task 3.6); safe first-deployment initialization; failure and over-reservation behaviour; testing strategy and rollout. Do not implement before approval.
 
 ## Maintaining this document
 

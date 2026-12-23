@@ -1,16 +1,22 @@
 /**
  * Streaming chat endpoint.
  *
- * DEVELOPMENT ONLY until the remaining Phase 3 cost controls (a global spend cap and an
- * emergency switch, Task 3.6) and deployment work are done.
+ * DEVELOPMENT ONLY until the remaining Phase 3 cost controls (the spending limit, Task 3.6)
+ * and deployment work are done.
  *
  * Flow: rate limit (per IP, fail closed) → validate → verify identity (Bearer, optional) →
  * tier → token policy → resolve model and convert messages (non-billable) → count admission
- * (read-only visitor pre-check + one global counting attempt; atomic, fail closed) → count
- * input tokens with Gemini `countTokens` (fail closed) → enforce the tier's input budget
- * (413) → generation reservation (visitor + global generation limits; atomic, fail closed) →
- * streamText with the tier's output cap (server-controlled settings, no SDK retries) → UI
- * message stream piped to the Node response as SSE (the format `useChat` consumes).
+ * (emergency switch, then read-only visitor pre-check + one global counting attempt; atomic,
+ * fail closed) → count input tokens with Gemini `countTokens` (fail closed) → enforce the
+ * tier's input budget (413) → generation reservation (emergency switch again, then visitor +
+ * global generation limits; atomic, fail closed) → streamText with the tier's output cap
+ * (server-controlled settings, no SDK retries) → UI message stream piped to the Node response
+ * as SSE (the format `useChat` consumes).
+ *
+ * Emergency switch (Task 3.6.2): both scripts read the environment's control key first; unless
+ * it is exactly 'enabled' the stage refuses with a generic 503 and reserves nothing. Once the
+ * switch is off, every later admission or reservation refuses; a request that already holds a
+ * generation reservation still streams (no active cancellation).
  *
  * Quota rejections at both stages: the visitor's own limit → 429 (`rate_limited` /
  * `daily_quota_exceeded`); application-wide capacity → 503 `capacity_exhausted`. Neither
@@ -87,9 +93,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
   }
 
   // Registered before the first `await`: a disconnect during the rate-limit check emits 'close'
-  // only once, and a listener added afterwards would miss it and start a billable generation.
-  // Later, the signal aborts the provider request, so the model stops generating (and billing
-  // for) tokens nobody will read. `writableFinished` is true on normal completion.
+  // only once, and a listener added afterwards would miss it and start a generation nobody
+  // reads. Later, the signal aborts the provider request, which stops further generation.
+  // Whether a cancelled stream is billed depends on when it is cancelled: not before the first
+  // chunk; afterwards, input and output up to the last delivered chunk may be (ARCHITECTURE G).
+  // `writableFinished` is true on normal completion.
   const abortController = new AbortController();
   res.on('close', () => {
     if (!res.writableFinished) abortController.abort();
@@ -189,8 +197,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
       maxOutputTokens: tokenLimits.maxOutputTokens,
       instructions: CHAT_INSTRUCTIONS,
       messages, // the same messages that were counted
-      // No SDK retries: one reservation → one provider call from us. (Not a hard billing cap:
-      // the provider may still bill a failed call, and its own internals are out of our view.)
+      // No SDK retries: one reservation → one provider call from us. Not a billing cap: Google
+      // does not bill 4xx/5xx errors (they count against quota), but a stream cancelled after
+      // its first chunk may be billed up to the last delivered chunk.
       maxRetries: 0,
       timeout: CHAT_TIMEOUT,
       abortSignal: abortController.signal,
@@ -280,6 +289,8 @@ type QuotaStage = 'count admission' | 'generation reservation';
  *
  * - visitor-limited → 429 `rate_limited` (minute) / `daily_quota_exceeded` (daily)
  * - capacity-limited → 503 `capacity_exhausted` (one schema and message for every stage and window)
+ * - disabled (emergency switch off or missing) → 503 with the generic unavailable body: no
+ *   Retry-After (recovery time unknown), no code, nothing that tells it apart from an outage
  * - unavailable → 500 (configuration) / 503 (anything else), generic bodies
  *
  * Logs one entry per stage under a single label, allowlisted fields only: never the IP, the
@@ -313,6 +324,9 @@ function handleQuotaStage(
         code: CAPACITY_EXHAUSTED_CODE,
         retryAfterSeconds: decision.retryAfterSeconds,
       });
+      return false;
+    case 'disabled':
+      res.status(503).json({ error: 'Service unavailable' });
       return false;
     case 'unavailable':
       sendQuotaUnavailable(res, decision.errorKind);
@@ -349,6 +363,16 @@ function logQuotaDecision(
         limit: decision.limit,
         retryAfterSeconds: decision.retryAfterSeconds,
         clockSkewMs: decision.clockSkewMs,
+        durationMs,
+      });
+      return;
+    case 'disabled':
+      // An operator's shutdown is expected (warn); a missing switch needs an operator (error).
+      // Never the key or the stored value.
+      (decision.reason === 'switch-off' ? console.warn : console.error)(label, {
+        outcome,
+        tier,
+        reason: decision.reason,
         durationMs,
       });
       return;

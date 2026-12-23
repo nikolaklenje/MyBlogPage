@@ -5,6 +5,7 @@ import {
   json,
   noScriptResponse,
 } from '@/__tests__/helpers/fakeUpstash';
+import { getKeyNamespace } from '@/library/rateLimit/keys';
 import type { FakeUpstash, RedisCommand } from '@/__tests__/helpers/fakeUpstash';
 import { toGenerationReservation } from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
@@ -55,6 +56,9 @@ let fake: FakeUpstash;
 
 beforeEach(() => {
   fake = installFakeUpstash();
+  // The fake starts with a MISSING switch (as a fresh environment): enable it explicitly
+  // for the namespace this code resolves, after the env stubs above.
+  fake.setChatSwitch(getKeyNamespace(), 'enabled');
   fake.handler = reply([1, NOW, 1]);
   vi.useFakeTimers({ toFake: ['Date'], now: NOW });
 });
@@ -80,7 +84,10 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
       `${GEN}:day:2026-11-28`,
       `${GEN}:day:${TODAY}`,
       `${GEN}:day:2026-11-30`,
+      // KEYS[9]: the environment's emergency switch (read only).
+      'nicode:test:control:chat',
     ]);
+    expect(keys).toHaveLength(9);
     // perMinute, perDay, window, appStart, id, timeOverride, maxSkew, gPerMinute, gPerDay
     expect([...args.slice(0, 4), ...args.slice(5)]).toEqual([
       '5',
@@ -100,10 +107,19 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     await reserveGeneration(ANON);
     await reserveGeneration(USER);
     await admitTokenCount(ANON);
-    const [a, u, count] = fake.commands.map((c) => parseScriptCall(c).keys.slice(4));
-    expect(a).toEqual(u);
-    expect(count[0]).toBe(`${COUNT}:min`);
-    expect(new Set([...a, ...count]).size).toBe(8); // no key in common
+    const [a, u, count] = fake.commands.map((c) => parseScriptCall(c).keys);
+    // The global generation counters (KEYS[5..8]) are shared across tiers.
+    expect(a.slice(4, 8)).toEqual(u.slice(4, 8));
+    expect(a[4]).toBe(`${GEN}:min`);
+    expect(count[4]).toBe(`${COUNT}:min`);
+    // Counting and generation counters stay separate: no quota counter in common.
+    expect(new Set([...a.slice(4, 8), ...count.slice(4, 8)]).size).toBe(8);
+    // Both scripts read exactly the same control key, as KEYS[9], in this environment.
+    expect(new Set([a[8], u[8], count[8]])).toEqual(new Set(['nicode:test:control:chat']));
+    for (const keys of [a, u, count]) {
+      expect(keys).toHaveLength(9);
+      expect(keys.filter((key) => key.endsWith(':control:chat'))).toEqual([keys[8]]);
+    }
   });
 
   it.each([
@@ -241,6 +257,9 @@ describe('fake Upstash reservation model (contract)', () => {
 
   beforeEach(() => {
     fake = installFakeUpstash();
+    // The fake starts with a MISSING switch (as a fresh environment): enable it explicitly
+    // for the namespace this code resolves, after the env stubs above.
+    fake.setChatSwitch(getKeyNamespace(), 'enabled');
     clock = NOW;
     fake.quota.nowMs = () => clock;
   });

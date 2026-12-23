@@ -10,6 +10,7 @@ import type { NextApiHandler } from 'next';
 import { startApiServer } from '@/__tests__/helpers/apiServer';
 import type { TestApiServer } from '@/__tests__/helpers/apiServer';
 import { FAKE_UPSTASH_TOKEN, installFakeUpstash } from '@/__tests__/helpers/fakeUpstash';
+import { getKeyNamespace } from '@/library/rateLimit/keys';
 import type { FakeUpstash } from '@/__tests__/helpers/fakeUpstash';
 import {
   FAKE_SUPABASE_ANON_KEY,
@@ -84,6 +85,9 @@ beforeEach(async () => {
   vi.stubEnv('NODE_ENV', 'development');
   observeRequest = undefined;
   upstash = installFakeUpstash();
+  // The fake starts with a MISSING switch (as a fresh environment): enable it explicitly
+  // for the namespace this code resolves, after the env stubs above.
+  upstash.setChatSwitch(getKeyNamespace(), 'enabled');
   auth = installFakeSupabaseAuth(); // delegates non-Auth URLs to the Upstash fake
   consoleSpies = (['info', 'warn', 'error', 'log'] as const).map((level) =>
     vi.spyOn(console, level).mockImplementation(() => {}),

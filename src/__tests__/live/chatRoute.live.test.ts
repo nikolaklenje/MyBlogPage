@@ -24,16 +24,29 @@
  * that refuses — throws, never forwards — any key outside `nicode:test:`. The HMAC secret is
  * random for this run, so no pseudonym can match a real visitor's. Only keys this suite sent
  * are recorded, and exactly those are deleted in `afterAll` (also when a test failed).
+ * Emergency switch (Task 3.6.2): each test enables ONLY its own scope's control key (setup
+ * phase, with a safety expiry). Upstash commands pass the shared `validateUpstashCommand`
+ * rules before sending, which refuse any other control key (the bare `nicode:test`, a real
+ * environment, an earlier test's scope) and any SET without an expiry. Those refusals are
+ * proven OFFLINE (`liveNetworkGuard.test.ts`, mocked transport): this suite never sends a
+ * probe that would write an out-of-scope key if the guard regressed.
  * Output: counts and timings only — never IPs, user IDs, tokens, keys or credentials.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { simulateReadableStream } from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startApiServer } from '@/__tests__/helpers/apiServer';
 import type { TestApiServer } from '@/__tests__/helpers/apiServer';
 import { makeToken } from '@/__tests__/helpers/fakeSupabaseAuth';
 import { checkLifecycle, type WireCall } from '@/__tests__/helpers/liveLifecycle';
+import {
+  isControlKey,
+  LiveNetworkRefusedError,
+  TEST_CONTROL_KEY_TTL_SECONDS,
+  testControlKey,
+  validateUpstashCommand,
+} from '@/__tests__/helpers/liveNetworkGuard';
 import handler from '@/pages/api/chat';
 import { getChatModel } from '@/library/ai/model';
 import { dayKey, getChatQuotaKeyBase, minuteKey, utcDay } from '@/library/rateLimit/chatQuota';
@@ -128,18 +141,6 @@ const net = {
 
 class IsolationViolation extends Error {}
 
-function keysOf(command: unknown[]): string[] {
-  const name = String(command[0]).toLowerCase();
-  if (name === 'evalsha' || name === 'eval') {
-    return command
-      .slice(3, 3 + Number(command[2]))
-      .map(String)
-      .filter((key) => key !== ''); // the SDK passes '' for an unused optional key
-  }
-  if (name === 'time') return [];
-  return (name === 'del' || name === 'exists' ? command.slice(1) : command.slice(1, 2)).map(String);
-}
-
 function installNetworkGuard() {
   const upstashUrl = process.env.UPSTASH_REDIS_REST_URL ?? '';
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? '';
@@ -153,18 +154,26 @@ function installNetworkGuard() {
       throw new IsolationViolation('Gemini must not be called by the live route suite');
     }
     if (url.startsWith(upstashUrl)) {
-      const command = JSON.parse(String(init?.body)) as unknown[];
-      const name = String(command[0]).toLowerCase();
-      const keys = keysOf(command);
-      const isolated =
-        ALLOWED_COMMANDS.has(name) &&
-        (name === 'time' || keys.length > 0) &&
-        keys.every((key) => key.startsWith(`${TEST_NAMESPACE}:`));
-      if (!isolated) {
+      // The shared, offline-tested command rules (`validateUpstashCommand`): every key of
+      // DEL/EXISTS and the declared EVAL keys inside `nicode:test:`, allowlisted commands,
+      // control keys only for this test's exact scope (SET with a bounded expiry).
+      let name: string;
+      let keys: string[];
+      try {
+        ({ name, keys } = validateUpstashCommand(init?.body, {
+          namespace: TEST_NAMESPACE,
+          allowedCommands: ALLOWED_COMMANDS,
+          controlScope: () => scope.current,
+        }));
+      } catch (error) {
         net.violations++;
-        throw new IsolationViolation('Refused a Redis command outside the test namespace');
+        const refusal =
+          error instanceof LiveNetworkRefusedError ? error.refusal : 'invalid-command';
+        throw new IsolationViolation(
+          `Refused a Redis command outside the test namespace (${refusal})`,
+        );
       }
-      for (const key of keys) net.keys.add(key);
+      for (const key of keys) net.keys.add(key); // only after validation
       const kind: Kind = keys.some((key) => key.includes(':quota:chat:global:count:'))
         ? 'admission'
         : keys.some((key) => key.includes(':quota:chat:'))
@@ -420,7 +429,7 @@ beforeAll(async () => {
   server = await startApiServer(handler);
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   scope.current = `${TEST_NAMESPACE}:r${randomBytes(6).toString('hex')}`;
   resetFakeTokenCount();
   // Restored after every test (`unstubEnvs`). The production guard in the route is unchanged:
@@ -435,11 +444,30 @@ beforeEach(() => {
       logLines.push(JSON.stringify(args));
     });
   }
+  // A fresh scope has a MISSING switch (503): enable this scope's own key (setup phase, so it
+  // is never attributed to a measured request), with the test safety expiry.
+  await setup(() =>
+    getRedisClient().set(testControlKey(scope.current), 'enabled', {
+      ex: TEST_CONTROL_KEY_TTL_SECONDS,
+    }),
+  );
+});
+
+let controlKeysRemaining = 0;
+
+// This test's control key, deleted while its scope is still current (the control-key rule
+// refuses it afterwards, so the end-of-suite cleanup leaves control keys out). It also expires.
+afterEach(async () => {
+  const key = testControlKey(scope.current);
+  controlKeysRemaining += await setup(async () => {
+    await getRedisClient().del(key);
+    return getRedisClient().exists(key);
+  });
 });
 
 afterAll(async () => {
   let remaining = Number.NaN;
-  const keys = [...net.keys];
+  const keys = [...net.keys].filter((key) => !isControlKey(key)); // see afterEach
   try {
     vi.restoreAllMocks(); // the last test's console spies would otherwise swallow the report
     await server?.close();
@@ -462,6 +490,7 @@ afterAll(async () => {
     vi.unstubAllGlobals(); // network instrumentation is removed even if cleanup failed
   }
   expect(remaining, 'test keys remain after cleanup').toBe(0);
+  expect(controlKeysRemaining, 'test control keys remain after cleanup').toBe(0);
   expect(net.violations, 'isolation violations').toBe(0);
 });
 
@@ -617,6 +646,46 @@ describe('/api/chat live: isolation', () => {
     ).rejects.toThrow(/outside the test namespace/);
     expect(net.calls.length).toBe(callsBefore); // refused before any request was sent
     net.violations = 0; // the probe was deliberate
+  });
+});
+
+describe('/api/chat live: emergency switch (Task 3.6.2)', () => {
+  const GENERIC_503 = JSON.stringify({ error: 'Service unavailable' });
+  const setSwitch = (value: string | null) =>
+    setup(async () => {
+      const key = testControlKey(scope.current);
+      if (value === null) await getRedisClient().del(key);
+      else await getRedisClient().set(key, value, { ex: TEST_CONTROL_KEY_TTL_SECONDS });
+    });
+
+  it.each([
+    ['disabled', 'disabled'],
+    ['missing', null],
+    ['invalid', 'Enabled'],
+  ] as const)(
+    '%s: generic 503 from count admission; no count, no reservation, no provider',
+    async (_l, value) => {
+      await setSwitch(value);
+      for (const token of [undefined, simulatedUser().token]) {
+        const sample = await send({ ip: randomIp(), token });
+        expect(sample.status).toBe(503);
+        expect(sample.body).toBe(GENERIC_503);
+        expect(sample.retryAfter).toBeNull();
+        expectRejectedBeforeProvider(sample);
+        expectQuotaStages(sample, { admission: true, reservation: false });
+      }
+      // The route never writes the switch. (These values are not JSON, so the deserializing
+      // GET returns them unchanged; JSON-like values are covered in the script suites.)
+      expect(await setup(() => getRedisClient().get(testControlKey(scope.current)))).toBe(value);
+    },
+  );
+
+  it('re-enabled: the next request is admitted normally', async () => {
+    await setSwitch('disabled');
+    const ip = randomIp();
+    expect((await send({ ip })).status).toBe(503);
+    await setSwitch('enabled');
+    expectAdmitted(await send({ ip }));
   });
 });
 

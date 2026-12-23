@@ -9,7 +9,7 @@ import {
 import type { FakeUpstash, RedisCommand } from '@/__tests__/helpers/fakeUpstash';
 import { toGenerationReservation, utcDay, utcDayLabel } from '@/library/rateLimit/chatQuota';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
-import { pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
+import { getKeyNamespace, pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
 import { CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
 
 /**
@@ -54,6 +54,9 @@ let fake: FakeUpstash;
 
 beforeEach(() => {
   fake = installFakeUpstash();
+  // The fake starts with a MISSING switch (as a fresh environment): enable it explicitly
+  // for the namespace this code resolves, after the env stubs above.
+  fake.setChatSwitch(getKeyNamespace(), 'enabled');
   fake.handler = reply([1, NOW, 1]);
   vi.useFakeTimers({ toFake: ['Date'], now: NOW });
 });
@@ -80,7 +83,10 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
       'nicode:test:quota:chat:global:gen:day:2026-11-28',
       'nicode:test:quota:chat:global:gen:day:2026-11-29',
       'nicode:test:quota:chat:global:gen:day:2026-11-30',
+      // KEYS[9]: the environment's emergency switch (read only).
+      'nicode:test:control:chat',
     ]);
+    expect(fake.commands[0][2]).toBe(9);
   });
 
   it.each([
@@ -164,7 +170,8 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
 
     const { keys, args } = parseScriptCall(fake.commands[0]);
     expect(keys.slice(1, 4).map((key) => key.slice(-10))).toEqual(days);
-    expect(keys.slice(5).map((key) => key.slice(-10))).toEqual(days);
+    expect(keys.slice(5, 8).map((key) => key.slice(-10))).toEqual(days);
+    expect(keys[8]).toBe('nicode:test:control:chat');
     expect(args[3]).toBe(String(now)); // the app start time, in ms
   });
 

@@ -10,12 +10,18 @@ import {
 import {
   dailyRetryAfterSeconds,
   dayKey,
+  getChatControlKey,
   getChatQuotaKeyBase,
   minuteKey,
   minuteRetryAfterSeconds,
+  switchReply,
   utcDay,
 } from '@/library/rateLimit/chatQuota';
-import type { QuotaSubject, QuotaUnavailableKind } from '@/library/rateLimit/chatQuota';
+import type {
+  QuotaSubject,
+  QuotaUnavailableKind,
+  SwitchDisabledReason,
+} from '@/library/rateLimit/chatQuota';
 import { CHAT_GLOBAL_POLICY, CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
 import type { ChatQuotaTier } from '@/library/rateLimit/policy';
 
@@ -23,6 +29,9 @@ import type { ChatQuotaTier } from '@/library/rateLimit/policy';
  * Server-only: admission BEFORE token counting (Task 3.5.2; called by `/api/chat` since 3.5.4).
  * One Lua script, so it is atomic (Redis runs it without interleaving other commands):
  *
+ * 0. The environment's emergency switch (`getChatControlKey()`, Task 3.6.2), read before
+ *    anything else: unless it is exactly 'enabled', nothing is read or written, no counting
+ *    attempt is reserved, and the route makes no `countTokens` call.
  * 1. A READ-ONLY check of the visitor's own generation quota (the same keys and limits as
  *    `reserveGeneration`). A visitor who is already limited gets their own reason and exact
  *    Retry-After, and no `countTokens` call is made for them. This check is ADVISORY: it writes
@@ -67,6 +76,13 @@ export type CountAdmissionDecision =
       durationMs: number;
     }
   | {
+      /** The emergency switch is off or missing. Nothing was written. */
+      outcome: 'disabled';
+      tier: ChatQuotaTier;
+      reason: SwitchDisabledReason;
+      durationMs: number;
+    }
+  | {
       outcome: 'unavailable';
       tier: ChatQuotaTier;
       errorKind: QuotaUnavailableKind;
@@ -78,6 +94,8 @@ export type CountAdmissionDecision =
  * KEYS[2..4]  the visitor's day counter for the app's UTC day − 1, day, day + 1 (read only)
  * KEYS[5]     the global counting minute log (member: reservation ID, score: time in ms)
  * KEYS[6..8]  the global counting day counter for the app's UTC day − 1, day, day + 1
+ * KEYS[9]     the environment's emergency switch (the same key as the reservation script's
+ *             KEYS[9]; read only, never written)
  * ARGV  visitorPerMinute, visitorPerDay, globalPerMinute, globalPerDay, windowMs, appStartMs,
  *       reservationId, timeOverrideMs ('' = Redis TIME), maxClockSkewMs
  *
@@ -88,10 +106,15 @@ export type CountAdmissionDecision =
  *   entryMs: the entry whose expiry frees a slot — the oldest when the log holds exactly the
  *   limit; with n > L active entries (the limit was lowered while entries were live) the
  *   (n − L + 1)-th oldest, so Retry-After stays exact during a policy reduction.
+ *   {7} switch 'disabled' | {8} switch missing | {14} switch holds any other value
  *   {10} bad arguments | {11, nowMs} corrupt state | {12, nowMs} clock skew |
  *   {13, nowMs} duplicate reservation ID
  *
- * Precedence (deterministic): visitor daily → visitor minute → global daily → global minute.
+ * Order: arguments → emergency switch → clock → limits → write, exactly as in `chatQuota.ts`:
+ * the switch wins over every limit, only the exact string 'enabled' continues, and a switch of
+ * another type raises WRONGTYPE before any write.
+ *
+ * Precedence after the switch (deterministic): visitor daily → visitor minute → global daily → global minute.
  * The visitor's own reasons come first: such a request would be refused at reservation anyway,
  * so it gets its own exact Retry-After and consumes no shared capacity. Daily before minute in
  * each scope, so an exhausted day is reported even when the minute is also full.
@@ -123,6 +146,12 @@ if not vPerMinute or vPerMinute < 1 or not vPerDay or vPerDay < 1
   or not maxSkewMs or maxSkewMs > 86400000 then
   return {10}
 end
+
+-- The emergency switch: read only, before anything else is read or written.
+local switch = redis.call('GET', KEYS[9])
+if not switch then return {8} end
+if switch == 'disabled' then return {7} end
+if switch ~= 'enabled' then return {14} end
 
 local nowMs
 if ARGV[8] == '' then
@@ -203,8 +232,9 @@ export type AdmitOptions = {
 };
 
 /**
- * Checks the visitor's quota (read only) and the global counting limits, and reserves one
- * global counting attempt only if both allow it. Consumes no visitor quota. Never throws.
+ * Checks the emergency switch, then the visitor's quota (read only) and the global counting
+ * limits, and reserves one global counting attempt only if all allow it. Consumes no visitor
+ * quota. Never throws.
  */
 export async function admitTokenCount(
   subject: QuotaSubject,
@@ -242,6 +272,7 @@ export async function admitTokenCount(
           ...days.map((day) => dayKey(visitorBase, day)),
           minuteKey(globalBase),
           ...days.map((day) => dayKey(globalBase, day)),
+          getChatControlKey(),
         ],
         [
           String(visitor.requestsPerMinute),
@@ -283,6 +314,7 @@ const SCRIPT_ERRORS: Record<number, QuotaUnavailableKind> = {
   11: 'invalid-state',
   12: 'clock-skew',
   13: 'duplicate-reservation',
+  // 7, 8 and 14 (the emergency switch) are mapped by `switchReply`.
 };
 
 /** Exported for tests. Anything outside the script's contract is `unavailable`. */
@@ -300,6 +332,12 @@ export function toAdmissionDecision(
 
   if (!Array.isArray(result) || result.length === 0 || !result.every(Number.isSafeInteger)) {
     return unavailable('invalid-result');
+  }
+  const switched = switchReply(result as number[]);
+  if (switched?.kind === 'malformed') return unavailable('invalid-result');
+  if (switched?.kind === 'invalid') return unavailable('invalid-switch');
+  if (switched?.kind === 'disabled') {
+    return { outcome: 'disabled', tier, reason: switched.reason, durationMs };
   }
   const [code, nowMs, value] = result as number[];
   if (code in SCRIPT_ERRORS) return unavailable(SCRIPT_ERRORS[code]);
