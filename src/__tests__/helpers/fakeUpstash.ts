@@ -13,17 +13,25 @@
  * - Quota store (KEYS[5] = `…:global:gen:min`): `quotaScript`, a deterministic TypeScript
  *   model of the reservation script's contract (see `chatQuota.ts`): argument validation, the
  *   emergency switch (KEYS[9]), the 24 h skew cutoff, the candidate-day keys, precedence
- *   (visitor daily → minute → global daily → minute), exact sliding minute logs with the
- *   blocking-entry Retry-After, both reservations together, and the reply codes. It reads its
+ *   (visitor daily → minute → accounting consistency → global daily → spending budget → global
+ *   minute), the spending ledger (KEYS[10..12], `quota.spend`) with the same presence,
+ *   canonical-integer and plausibility checks, exact sliding minute logs with the
+ *   blocking-entry Retry-After, every reservation together, and the reply codes. It reads its
  *   clock from `quota.nowMs` (Redis time), so tests control it.
  * - Count admission (KEYS[5] = `…:global:count:min`, `chatAdmission.ts`): `admissionScript`, the same kind of
  *   model of the pre-count script — the switch, a read-only visitor check, then the global
  *   counting limits and one reservation — sharing `quota`'s state, so it sees what the
  *   reservation model wrote.
  * Script calls are split into KEYS and ARGV by their declared key count (`parseScriptCall`),
- * never by fixed positions. Both quota models require the exact layout — 9 keys, KEYS[9] the
- * control key of the same namespace as the quota keys — and answer anything else with an
- * Upstash-style error, so a layout bug fails the test loudly instead of being modelled.
+ * never by fixed positions. Each quota model requires its exact layout — admission 9 keys,
+ * reservation 12; KEYS[9] the control key of the same namespace as the quota keys; for the
+ * reservation, KEYS[10..12] that namespace's spending-ledger day keys for the same three days as
+ * KEYS[6..8] — and answers anything else with an Upstash-style error, so a layout bug fails the
+ * test loudly instead of being modelled.
+ *
+ * Spending ledger: absent by default (a fresh day). A test that seeds a global generation day
+ * counter must seed a consistent ledger with it (`seedGenerationAccounting`), exactly as the
+ * real script requires; seeding only one of them is the inconsistent state the script refuses.
  *
  * Emergency switch: `quota.control` holds the control keys. It starts EMPTY — a missing switch,
  * exactly like a fresh environment — so every test that expects a request to get past either
@@ -91,13 +99,34 @@ export type FakeQuotaState = {
    * `WRONG_TYPE` models a key of another Redis type: the script's GET raises WRONGTYPE.
    */
   control: Map<string, string | typeof WRONG_TYPE>;
+  /**
+   * Spending ledgers by key (`{ns}:quota:chat:global:spend:day:YYYY-MM-DD`), raw strings as Redis
+   * stores them (`<spentNanoUsd>:<accountedGenerations>`). Absent = no ledger. `WRONG_TYPE` =
+   * a key of another type (the script's GET raises WRONGTYPE).
+   */
+  spend: Map<string, string | typeof WRONG_TYPE>;
 };
 
 /** A control key holding a non-string Redis type (e.g. a hash): GET raises WRONGTYPE. */
 export const WRONG_TYPE = Symbol('wrong-type');
 
-/** The declared key count of both quota scripts (KEYS[9] = the emergency switch). */
-export const QUOTA_SCRIPT_KEY_COUNT = 9;
+/** Declared key count of the count admission script (KEYS[9] = the emergency switch). */
+export const ADMISSION_SCRIPT_KEY_COUNT = 9;
+/** Declared key count of the reservation script (KEYS[9] switch, KEYS[10..12] spending ledger). */
+export const RESERVATION_SCRIPT_KEY_COUNT = 12;
+
+/** The spending-ledger key paired with a global generation day key (same namespace and day). */
+export const spendKeyFor = (generationDayKey: string) =>
+  generationDayKey.replace(':quota:chat:global:gen:day:', ':quota:chat:global:spend:day:');
+
+/** A stored integer in canonical form (what the script's `canonical()` accepts). */
+const canonicalInt = (text: string | undefined): number | undefined => {
+  if (text === undefined || !/^\d+$/.test(text)) return undefined;
+  const n = Number(text);
+  return Number.isSafeInteger(n) && String(n) === text ? n : undefined;
+};
+
+const MAX_COST_NANO_USD = 10_000_000_000_000;
 
 /**
  * Splits an EVAL/EVALSHA command — `[name, sha | script, numKeys, ...KEYS, ...ARGV]` — by its
@@ -129,34 +158,44 @@ export function installFakeUpstash() {
     days: new Map(),
     minutes: new Map(),
     control: new Map(),
+    spend: new Map(),
   };
 
   const layoutError = () => json(400, { error: 'ERR fake: unexpected quota script key layout' });
 
   /**
-   * Both quota scripts: the exact key layout (9 keys; KEYS[9] = this namespace's control key),
-   * then — after the caller's argument validation, as in the Lua — the switch. Returns the
-   * parsed call, or the response to send.
+   * The exact key layout of one quota script: `keyCount` keys; KEYS[9] = this namespace's control
+   * key; for the reservation (12 keys) KEYS[10..12] = this namespace's spending-ledger keys for
+   * the same three days as the global generation day keys (KEYS[6..8]). Returns the parsed call,
+   * or the response to send.
    */
-  const parseQuotaCall = (command: RedisCommand) => {
+  const parseQuotaCall = (command: RedisCommand, keyCount: number) => {
     const call = parseScriptCall(command);
-    if (!call || call.keys.length !== QUOTA_SCRIPT_KEY_COUNT) return { response: layoutError() };
+    if (!call || call.keys.length !== keyCount) return { response: layoutError() };
     const namespace = call.keys[4].split(':quota:chat:')[0];
     if (!namespace || call.keys[8] !== `${namespace}:control:chat`) {
       return { response: layoutError() };
     }
+    if (keyCount === RESERVATION_SCRIPT_KEY_COUNT) {
+      for (let i = 0; i < 3; i++) {
+        const genDay = call.keys[5 + i];
+        if (!genDay.startsWith(`${namespace}:quota:chat:global:gen:day:`)) {
+          return { response: layoutError() };
+        }
+        if (call.keys[9 + i] !== spendKeyFor(genDay)) return { response: layoutError() };
+      }
+    }
     return { call };
   };
+
+  const wrongType = () =>
+    json(400, { error: 'WRONGTYPE Operation against a key holding the wrong kind of value' });
 
   /** The scripts' switch check: undefined = 'enabled' (continue); otherwise the reply. */
   const switchReply = (controlKey: string): Response | undefined => {
     const value = quota.control.get(controlKey);
     if (value === undefined) return json(200, { result: [8] });
-    if (value === WRONG_TYPE) {
-      return json(400, {
-        error: 'WRONGTYPE Operation against a key holding the wrong kind of value',
-      });
-    }
+    if (value === WRONG_TYPE) return wrongType();
     if (value === 'disabled') return json(200, { result: [7] });
     if (value !== 'enabled') return json(200, { result: [14] });
     return undefined;
@@ -174,10 +213,10 @@ export function installFakeUpstash() {
 
   /** The reservation script's contract, mirrored step by step (same order of checks). */
   const quotaScript: Handler = (command) => {
-    // ["evalsha" | "eval", sha | script, 9, vMin, vDay−1, vDay, vDay+1, gMin, gDay−1..+1,
-    //  control, ...ARGV(9): perMinute, perDay, windowMs, appStart, id, timeOverride, maxSkew,
-    //  gPerMinute, gPerDay]
-    const parsed = parseQuotaCall(command);
+    // ["evalsha" | "eval", sha | script, 12, vMin, vDay−1, vDay, vDay+1, gMin, gDay−1..+1,
+    //  control, spendDay−1..+1, ...ARGV(13): perMinute, perDay, windowMs, appStart, id,
+    //  timeOverride, maxSkew, gPerMinute, gPerDay, cost, budget, minCost, maxCost]
+    const parsed = parseQuotaCall(command, RESERVATION_SCRIPT_KEY_COUNT);
     if (parsed.response) return parsed.response;
     const { keys, argv } = parsed.call;
     const reply = (result: number[]) => json(200, { result });
@@ -185,6 +224,7 @@ export function installFakeUpstash() {
     const reservationId = String(argv[4] ?? '');
     const maxSkewMs = toInt(argv[6]);
     const [gPerMinute, gPerDay] = argv.slice(7, 9).map(toInt);
+    const [cost, budget, minCost, maxCost] = argv.slice(9, 13).map(toInt);
     if (
       !perMinute ||
       !perDay ||
@@ -196,7 +236,16 @@ export function installFakeUpstash() {
       maxSkewMs > DAY_MS ||
       !gPerMinute ||
       !gPerDay ||
-      argv.length !== 9
+      !minCost ||
+      maxCost === undefined ||
+      maxCost < minCost ||
+      maxCost > MAX_COST_NANO_USD ||
+      cost === undefined ||
+      cost < minCost ||
+      cost > maxCost ||
+      !budget ||
+      budget > MAX_COST_NANO_USD ||
+      argv.length !== 13
     ) {
       return reply([10]);
     }
@@ -222,15 +271,44 @@ export function installFakeUpstash() {
     const vRecent = recent(keys[0]);
     if (vRecent.length >= perMinute) return reply([2, nowMs, vRecent[vRecent.length - perMinute]]);
 
+    // Accounting: presence first, then the two keys checked together (as in the script).
     const globalDayKey = keys[6 + offset];
-    const gUsed = quota.days.get(globalDayKey) ?? 0;
+    const spendKey = keys[10 + offset];
+    const ledger = quota.spend.get(spendKey);
+    if (ledger === WRONG_TYPE) return wrongType();
+    let gUsed = 0;
+    let spent = 0;
+    if (quota.days.has(globalDayKey) || ledger !== undefined) {
+      if (!quota.days.has(globalDayKey) || ledger === undefined) return reply([15, nowMs]);
+      const stored = canonicalInt(String(quota.days.get(globalDayKey)));
+      if (stored === undefined) return reply([11, nowMs]);
+      gUsed = stored;
+      const match = /^(\d+):(\d+)$/.exec(ledger);
+      const spentPart = canonicalInt(match?.[1]);
+      const accounted = canonicalInt(match?.[2]);
+      if (
+        gUsed < 1 ||
+        spentPart === undefined ||
+        accounted === undefined ||
+        accounted !== gUsed ||
+        spentPart > MAX_COST_NANO_USD ||
+        accounted * minCost > spentPart ||
+        spentPart > accounted * maxCost
+      ) {
+        return reply([15, nowMs]);
+      }
+      spent = spentPart;
+    }
+
     if (gUsed >= gPerDay) return reply([5, nowMs, gUsed]);
+    if (spent + cost > budget) return reply([6, nowMs]);
     const gRecent = recent(keys[4]);
     if (gRecent.length >= gPerMinute)
       return reply([4, nowMs, gRecent[gRecent.length - gPerMinute]]);
 
     quota.days.set(visitorDayKey, used + 1);
     quota.days.set(globalDayKey, gUsed + 1);
+    quota.spend.set(spendKey, `${spent + cost}:${gUsed + 1}`);
     // Per log, as in the script: insert, then trim (and, in Redis, PEXPIRE) before the next.
     for (const key of [keys[0], keys[4]]) {
       const log = quota.minutes.get(key) ?? new Map<string, number>();
@@ -246,7 +324,7 @@ export function installFakeUpstash() {
   const admissionScript: Handler = (command) => {
     // ["evalsha" | "eval", sha | script, 9, vMin, vDay−1, vDay, vDay+1, gMin, gDay−1..+1,
     //  control, ...ARGV(9)]
-    const parsed = parseQuotaCall(command);
+    const parsed = parseQuotaCall(command, ADMISSION_SCRIPT_KEY_COUNT);
     if (parsed.response) return parsed.response;
     const { keys, argv } = parsed.call;
     const reply = (result: number[]) => json(200, { result });
@@ -364,6 +442,16 @@ export function installFakeUpstash() {
       const key = `${namespace}:control:chat`;
       if (value === undefined) quota.control.delete(key);
       else quota.control.set(key, value);
+    },
+    /**
+     * Seeds a global generation day counter AND its spending ledger consistently, as the real
+     * script writes them (`<spent>:<count>` with accounted = count). `spentNanoUsd` must lie in
+     * [count × min, count × max] reservation, or the script refuses the ledger ({15}) — pass a
+     * value chosen for the test. Test setup only.
+     */
+    seedGenerationAccounting(generationDayKey: string, count: number, spentNanoUsd: number) {
+      quota.days.set(generationDayKey, count);
+      quota.spend.set(spendKeyFor(generationDayKey), `${spentNanoUsd}:${count}`);
     },
   };
 

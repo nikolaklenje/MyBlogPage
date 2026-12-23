@@ -20,6 +20,12 @@ import { CHAT_GLOBAL_POLICY, CHAT_QUOTA_POLICY } from '@/library/rateLimit/polic
  * `__tests__/live/chatAdmission.live.test.ts`.
  */
 
+/**
+ * A valid server-side preflight input count for both tiers (≤ every input budget). The
+ * reservation's cost is derived from it inside `reserveGeneration()` (Task 3.6.3).
+ */
+const PREFLIGHT_TOKENS = 1_000;
+
 const IP = '203.0.113.7';
 const USER_ID = '6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b';
 const SECRET = Buffer.from(FAKE_HMAC_SECRET, 'base64');
@@ -99,7 +105,7 @@ describe('admitTokenCount (real SDK, fake Upstash)', () => {
     const { admitTokenCount, reserveGeneration } = await load();
     await admitTokenCount(USER);
     fake.handler = reply([1, NOW, 1]);
-    await reserveGeneration(USER);
+    await reserveGeneration(USER, PREFLIGHT_TOKENS);
     const admission = parseScriptCall(fake.commands[0]).keys.slice(0, 4);
     const reservation = parseScriptCall(fake.commands[1]).keys.slice(0, 4);
     expect(admission).toEqual(reservation);
@@ -377,7 +383,8 @@ describe('fake Upstash admission model (contract)', () => {
 
   it('reports the visitor’s own limits without writing, and reserves nothing for them', async () => {
     const { admitTokenCount, reserveGeneration } = await load();
-    for (let i = 0; i < 2; i++) expect((await reserveGeneration(ANON)).outcome).toBe('reserved');
+    for (let i = 0; i < 2; i++)
+      expect((await reserveGeneration(ANON, PREFLIGHT_TOKENS)).outcome).toBe('reserved');
     const before = structuredClone([...fake.quota.minutes]);
 
     expect(await admitTokenCount(ANON)).toMatchObject({

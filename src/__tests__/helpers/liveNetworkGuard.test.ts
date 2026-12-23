@@ -228,12 +228,15 @@ describe('createLiveTestScope: separate executions never share global quota keys
     namespace.current = scope;
     vi.resetModules();
     const { getGlobalCountKeyBase } = await import('@/library/rateLimit/chatAdmission');
-    const { getGlobalGenerationKeyBase, minuteKey, dayKey } =
+    const { getGlobalGenerationKeyBase, getGlobalSpendKeyBase, minuteKey, dayKey } =
       await import('@/library/rateLimit/chatQuota');
-    return [getGlobalCountKeyBase(), getGlobalGenerationKeyBase()].flatMap((base) => [
-      minuteKey(base),
-      dayKey(base, 20_000),
-    ]);
+    return [
+      ...[getGlobalCountKeyBase(), getGlobalGenerationKeyBase()].flatMap((base) => [
+        minuteKey(base),
+        dayKey(base, 20_000),
+      ]),
+      dayKey(getGlobalSpendKeyBase(), 20_000), // the spending ledger (Task 3.6.3)
+    ];
   }
 
   const guardFor = (scope: string) => {
@@ -266,6 +269,7 @@ describe('createLiveTestScope: separate executions never share global quota keys
     const b = await globalKeys(createLiveTestScope('gem'));
     expect(a.some((key) => key.includes(':quota:chat:global:count:'))).toBe(true);
     expect(a.some((key) => key.includes(':quota:chat:global:gen:'))).toBe(true);
+    expect(a.some((key) => key.includes(':quota:chat:global:spend:'))).toBe(true);
     expect(a.filter((key) => b.includes(key))).toEqual([]);
   });
 

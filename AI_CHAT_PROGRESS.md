@@ -15,10 +15,10 @@ The working document for AI chat sessions: where the project stands, what is ope
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are complete.
 - **Done in Phase 3:** Tasks 3.1–3.5. **Task 3.5 (global abuse protection) is complete**, merged through PR #78.
-- **In progress:** 3.6 — application-level spend limit and emergency disable switch. Approach approved for incremental delivery (Session 39); 3.6.1 (pricing) merged as **PR #80**; **3.6.2 (Redis emergency switch): implementation and verification complete, ready for merge** — PR #81, tested at `2ad7daa` (Sessions 40–42; not yet merged). Next: **3.6.3** (spending limit), proposal first.
+- **In progress:** 3.6 — application-level spend limit and emergency disable switch. Approach approved for incremental delivery (Session 39); 3.6.1 (pricing) merged as **PR #80**; 3.6.2 (Redis emergency switch) merged as **PR #81** (`dev` at `0221dc1`). **3.6.3a (atomic spending reservation, $0.25/day) implemented** on `feature/ai-chat-spend-reservation` (Session 43) — not committed, pending review; its Lua has not yet run on real Redis. Then 3.6.3b (advisory check).
 - **Local chat now needs the development switch:** `/api/chat` answers 503 until `nicode:development:control:chat` is set to `enabled` ([runbook](docs/ai-chat/ARCHITECTURE.md#emergency-switch-operator-runbook)).
 - **`/api/chat` is development-only** (404 outside `NODE_ENV=development`) until Task 3.6 and the launch checklist below are done.
-- **Latest validation:** offline (Session 41) `yarn test` 1076/1076, `tsc` clean; live (Session 42, PR #81 at `2ad7daa`) the three Redis script suites 109/109, Gemini and Supabase not contacted. Last full `yarn test:live` (Session 36, PR #78): 119 passed, 9 skipped; the one authorized live Gemini run (Session 35) passed within its budget. Details in the [Phase 3 archive](docs/ai-chat/archive/phase-3.md).
+- **Latest validation:** offline (Session 43) `yarn test` 1164/1164, `tsc` clean, `yarn build` passes; live (Session 42, PR #81 at `2ad7daa`) the three Redis script suites 109/109, Gemini and Supabase not contacted — before the spending ledger existed. Last full `yarn test:live` (Session 36, PR #78): 119 passed, 9 skipped; the one authorized live Gemini run (Session 35) passed within its budget. Details in the [Phase 3 archive](docs/ai-chat/archive/phase-3.md).
 
 ## Completed milestones
 
@@ -34,6 +34,7 @@ The working document for AI chat sessions: where the project stands, what is ope
 | 3.4.1–3.4.5 | Token budgets: research, policy, `countTokens` client, enforcement, live verification                            | 20–27    | #70–#74            |
 | 3.5.1–3.5.5 | Global abuse protection: research, count admission, generation reservation, route integration, live verification | 28–36    | #75–#78            |
 | 3.6.1       | Pricing and integer nano-USD cost estimates (`pricing.ts`)                                                       | 39       | #80                |
+| 3.6.2       | Redis emergency switch in both quota scripts, live-verified                                                      | 40–42    | #81                |
 
 Earlier PR numbers for Phase 1–2 and Task 3.1.1 were not recorded in the log.
 
@@ -44,7 +45,7 @@ Summary only; see [ARCHITECTURE.md](docs/ai-chat/ARCHITECTURE.md) for the full l
 - Streaming multi-turn chat on `gemini-3.5-flash-lite` (pinned, minimal thinking), via the Vercel AI SDK and `useChat`; Stop, Retry, Clear, Markdown rendering.
 - Server-controlled model settings and instructions; strict request validation; provider metadata and reasoning never reach the browser.
 - Anonymous and authenticated visitors (Supabase token verified server-side with `getUser`).
-- Limits, all in Redis and fail closed: per-IP limiter → advisory count admission → Gemini `countTokens` with per-tier input budget (413) → atomic visitor + global generation reservation → tier output cap.
+- Limits, all in Redis and fail closed: emergency switch (both scripts) → per-IP limiter → advisory count admission → Gemini `countTokens` with per-tier input budget (413) → atomic visitor + global generation + daily estimated-cost reservation ($0.25 per environment) → tier output cap.
 - Structured, metadata-only logs, including input, output and reasoning token usage.
 - Unit/integration tests without network; opt-in live suites for Redis, Supabase and (billable, budgeted) Gemini. Network protections differ per suite ([ARCHITECTURE H](docs/ai-chat/ARCHITECTURE.md#h-testing-strategy)).
 
@@ -58,13 +59,13 @@ Spend control and the emergency disable switch (roadmap Phase 3, item 10). **App
 - Advisory spending check before token counting (in `admitTokenCount`), like ADR-12.
 - Redis emergency switch checked in **both** scripts; a **missing switch means disabled**; emergency shutdown → generic 503 (no Retry-After); spent budget → existing 503 `capacity_exhausted`.
 - No refunds (success, failure, cancellation, timeout); provider-reported usage for observability only; typed server-side policy constants.
-- Proposed daily budget **$0.25 per environment** — not yet implemented or configured.
+- Daily budget **$0.25 per environment** (250,000,000 nano-USD) — approved and implemented in 3.6.3a (`CHAT_SPEND_POLICY`).
 
-Sub-tasks: 3.6.1 pricing and cost estimates (merged, PR #80) → 3.6.2 emergency switch (complete, ready for merge, PR #81) → **3.6.3 spend reservation** + advisory check → 3.6.4 cost observability → 3.6.5 verification and runbook.
+Sub-tasks: 3.6.1 pricing (merged, PR #80) → 3.6.2 emergency switch (merged, PR #81) → **3.6.3a atomic spending reservation (implemented, pending review)** → 3.6.3b advisory spending check in count admission → 3.6.4 cost observability → 3.6.5 verification and runbook.
 
 To evaluate in later sub-tasks (not implemented):
 
-1. **3.6.3:** a missing spending counter must not silently reset the budget when today's global generation counter shows earlier reservations — evaluate fail-closed behaviour and a safe first-deployment initialization.
+1. ~~3.6.3: missing spending counter vs existing generation counter~~ — resolved in 3.6.3a by strict consistency, fail closed, no backfill ([ADR-20](docs/ai-chat/DECISIONS.md#adr-20--atomic-monetary-reservation-with-strict-accounting-consistency)); first deployment follows the [rollout runbook](docs/ai-chat/ARCHITECTURE.md#spending-ledger-rollout-and-recovery).
 2. The switch blocks new reservations only; already-admitted requests may still start or finish generating (streams ≤ 60 s).
 3. Monetary reservations enforce an internal **estimated**-cost budget; they do not guarantee actual Google billing ([ARCHITECTURE G](docs/ai-chat/ARCHITECTURE.md#cost-and-billing): failed requests unbilled, cancellations after the first chunk may be billed, reported usage ≠ billed usage, missing usage establishes nothing).
 4. Provider-side billing configuration (prepay balance without auto-reload, the experimental project spend cap, separate projects per environment) remains an operator decision before launch.
@@ -74,11 +75,12 @@ To evaluate in later sub-tasks (not implemented):
 
 ### Launch blockers (before `/api/chat` leaves development)
 
-- [ ] Task 3.6: application-level spend limit and emergency disable switch.
+- [ ] Task 3.6: application-level spend limit and emergency disable switch (3.6.3b–3.6.5 remain).
+- [ ] Roll out the spending ledger per deployed environment: disable, drain old versions, deploy, verify both accounting keys, preferably start on a fresh UTC day, re-enable ([runbook](docs/ai-chat/ARCHITECTURE.md#spending-ledger-rollout-and-recovery)).
 - [ ] Confirm the Upstash guarantees the emergency switch relies on, from documentation or Upstash support (ordinary live tests cannot establish them): (1) write-capable Lua scripts (EVAL/EVALSHA) run on the primary, so a switch write is seen immediately — inferred, not documented; (2) an acknowledged write survives failover; (3) behaviour across regions if read regions are added (replication is asynchronous).
 - [ ] Initialize each deployed environment's control key with `SET … enabled NX` and verify `TYPE` string / `TTL` −1 ([runbook](docs/ai-chat/ARCHITECTURE.md#emergency-switch-operator-runbook)); a missing key keeps the chat disabled.
 - [ ] Read the Gemini project's actual RPM / TPM / RPD (AI Studio) and keep the global limits below them (daily global ≤ half of RPD: Google resets at midnight Pacific, we reset at 00:00 UTC).
-- [ ] Check the Upstash plan's monthly command allowance: an admitted request is estimated at ~28–29 commands (3 round trips), plus spend tracking.
+- [ ] Check the Upstash plan's monthly command allowance: an admitted request was estimated at ~28–29 commands (3 round trips); the spending ledger adds 2 GETs and 1 SET inside the reservation script (no round trip). How Upstash bills commands inside a script is not documented.
 - [ ] Switch to the paid Gemini tier (free-tier content is used to improve Google's products).
 - [ ] Deployment configuration: Vercel env vars for Production (Sensitive) — Gemini key, Upstash URL/token, `RATE_LIMIT_IP_HMAC_SECRET` per environment; "Enable access to System Environment Variables" on (`VERCEL` / `VERCEL_ENV` gate the trusted IP header); `maxDuration` for `/api/chat`.
 - [ ] Manual browser authentication smoke tests (pending since Task 3.2).
@@ -87,6 +89,7 @@ To evaluate in later sub-tasks (not implemented):
 
 ### Verification gaps
 
+- **Spending reservation Lua (3.6.3a) not yet executed:** no local Redis or Lua runtime exists, so the script ran neither offline nor live. Offline coverage is the fake model of its contract plus static ordering checks; the updated live suite sources (integrity matrix, exact fit / one over, concurrency at the last of the budget, `{10}` argument cases, raw ledger reads, TTL parity) await an approved Redis-only run.
 - **Switch disabled between count admission and generation reservation within one request:** covered only offline (`emergencySwitch.route.test.ts`, both visitor tiers, deterministic flip inside the token count: one counting attempt and one `countTokens` kept, no reservation, no stream). No live end-to-end request exercises it: `chatRoute.live` only sets the switch before a request. The live script suites show each script refuses on its own and that both read the same key.
 
 - No genuine signed-in session in live tests: authenticated route scenarios use a simulated identity; the live Auth suite skips its test-account case. Needs a dedicated Supabase test account (`SUPABASE_TEST_EMAIL` / `SUPABASE_TEST_PASSWORD`).
@@ -100,7 +103,8 @@ To evaluate in later sub-tasks (not implemented):
 - **Client-controlled history:** the browser sends (and could fabricate) the whole conversation; server-held history with RLS is Phase 4.
 - **Shared capacity:** a flood from many IPs can exhaust the global limits for everyone (accepted: bounded cost over availability); anonymous-only global caps deferred.
 - **Character caps vs token budget:** the 24,000-character total can stop ordinary English conversations (~4.4k tokens) before the authenticated 8,000-token budget; raising it is a later, measured decision.
-- **No correlation IDs** in logs; no cost aggregation yet (Task 3.6).
+- **No correlation IDs** in logs; no per-request cost logging or aggregation yet (Task 3.6.4).
+- **Accounting failures are day-long:** an inconsistent ledger refuses every generation in that environment until 00:00 UTC or a manual conservative fix; losing both accounting keys at once looks like a fresh day ([ADR-20](docs/ai-chat/DECISIONS.md#adr-20--atomic-monetary-reservation-with-strict-accounting-consistency)).
 - **Live-suite network guards are not fully standardized:** the Gemini suites, the two script suites and `chatQuota.live` use the shared Upstash guard; `chatRoute.live` uses the shared command validation but still matches Upstash by URL string prefix and lets other destinations through. Two pre-existing read-only probes (`GET` of a non-existent `nicode:development:…` key in `chatAdmission.live` and `chatRoute.live`) still exercise the guard against the real transport; they cannot write. Standardizing is future work.
 - A Redis clock jumping backwards is not detected (minute Retry-After capped at one window).
 - `resume-stream` is rejected; don't enable `useChat` `resume` before server-side stream storage exists.
@@ -113,7 +117,7 @@ To evaluate in later sub-tasks (not implemented):
 
 ## Recent sessions
 
-Full reports for Sessions 1–36 are in the archives; Sessions 37–42 live here in full.
+Full reports for Sessions 1–36 are in the archives; Sessions 37–43 live here in full.
 
 - **Session 33 (2026-12-17, Task 3.5.4, PR #77):** both global protections integrated into `/api/chat`; 503 `capacity_exhausted`; compatibility path removed. [Report](docs/ai-chat/archive/phase-3.md#2026-12-17--session-33-task-354-global-abuse-protection-integrated-into-apichat)
 - **Session 34 (2026-12-18, PR #77 follow-ups):** per-execution Redis scope for the Gemini live suite; NOSCRIPT-tolerant stage assertions. [Report](docs/ai-chat/archive/phase-3.md#2026-12-18--session-34-pr-77-review-follow-ups)
@@ -187,12 +191,27 @@ PR #81 at commit `2ad7daa` (the Session 41 follow-ups, one commit after the revi
 - **Not established by this run:** Upstash primary routing for write-capable scripts, acknowledged-write durability on failover, cross-region consistency — kept as a launch blocker.
 - **Observed:** a Node `DEP0205` deprecation warning from the test tooling (`module.register()`), unrelated.
 
+### 2026-12-23 — Session 43 (Task 3.6.3a atomic spending reservation)
+
+Branch `feature/ai-chat-spend-reservation` (from `dev` at `0221dc1`; PR #81 merged with the Session 42 documentation). Not committed; pending review. Task 3.6.3b not started.
+
+- **Approved design, with the review correction:** the proposal's automatic backfill of a missing ledger was rejected (a sequential loss — counter lost, ledger "reset", ledger lost, backfill from the small new counter — can overspend). Implemented strict consistency instead ([ADR-20](docs/ai-chat/DECISIONS.md#adr-20--atomic-monetary-reservation-with-strict-accounting-consistency)).
+- **Policy:** `CHAT_SPEND_POLICY.dailyBudgetNanoUsd = 250_000_000` in `policy.ts` (stale "one tier, per IP" header fixed). Cost = preflight input × 300 + tier max output × 2,500 nano-USD via `estimateReservedCostNanoUsd` (no cache discount); bounds 1,250,300 (anonymous, 1 token) and 4,900,000 (`maxReservedCostNanoUsd`, authenticated) via `reservationCostBounds()`.
+- **TypeScript:** `reserveGeneration(subject, preflightInputTokens, options?)` — the count is mandatory and the cost is computed inside from the verified tier (`reservationCostNanoUsd`), so no caller passes money; count outside `[1, maxInputTokens]` or non-integer → `unavailable: 'invalid-cost'` with no Redis call. Replies: `{6, nowMs}` → `capacity-limited` with `limit: 'spend'` and Retry-After to 00:00 UTC (`dailyRetryAfterSeconds`, Redis clock), exact length 2; `{15}` → `unavailable: 'invalid-accounting'`. Route passes `preflight.inputTokens`; mapping unchanged (spend → 503 `capacity_exhausted`; accounting → generic 503). No new response fields, no frontend change.
+- **Lua (`RESERVE_SCRIPT`):** `KEYS[10..12]` = `{ns}:quota:chat:global:spend:day:` for app day −1/0/+1; `ARGV[10..13]` = cost, budget, min, max (all validated: `min ≥ 1`, `max ≤ 10^13`, `min ≤ cost ≤ max`, `1 ≤ budget ≤ 10^13`, else `{10}`). Order: args → switch → clock/skew → visitor day → visitor minute → **accounting** (raw GET of counter and ledger, presence first) → global day → **budget** → global minute → writes. Consistency: both absent = fresh; one present → `{15}`; counter non-canonical → `{11}`; ledger not `^\d+:\d+$` canonical, `accounted ≠ counter`, `counter < 1`, `spent > 10^13`, or `spent ∉ [accounted × min, accounted × max]` → `{15}`. Writes: visitor day, generation day, ledger (all `SET … EXAT` next midnight), then the two minute logs. The script formats counter and ledger with `%.0f` (exact below 2^53; never `%d` or the engine's number conversion). No DEL, reset, backfill or refund.
+- **Partial writes:** any non-`{1}` reply refuses the generation; a stop after the counter and before the ledger leaves the counter one ahead → every later call `{15}`; a stop after the ledger (duplicate ID) is over-counted but consistent; a spending refusal writes nothing; the ledger never exceeds the budget (≤ 10^13).
+- **Tests:** new `spendReservation.test.ts` (80): costs for both tiers and boundaries; invalid counts make no Redis call; reply mapping; fresh day, exact fit, one nano-USD over, large refused while small fits, refusals write nothing; 23 inconsistent/malformed states incl. zero states and the review's sequential-loss scenario; both-lost limitation; partial-write and duplicate-ID consistency; concurrency at the last of the budget and mixed tiers; money-before-cap and cap-before-money; switch, visitor daily, global daily, global minute precedence; midnight; Retry-After on the Redis clock; skew; one command per call; static Lua ordering. `globalQuota.route.test.ts` +7 (cost from the provider count, spend 503 after counting with no reservation write or provider call, small-fits, generic 503 for inconsistent accounting, no refund after provider failure, 413 never reaches the ledger, no money/budget/ledger/key in bodies or logs). `emergencySwitch.test.ts` +1. `fakeUpstash.ts` validates the admission (9) and reservation (12) layouts separately, checks `KEYS[10..12]` pair with `KEYS[6..8]`, models the ledger (`quota.spend`, `seedGenerationAccounting`). Generation-counter seeds now carry a consistent ledger; every existing assertion kept. Mutation check: breaking the consistency, budget or lower-bound rule in the model fails the new tests.
+- **Live sources updated, not run:** `reserveGeneration.live` (12 keys / 13 args, `seedGen` consistent fixtures, raw ledger reads, integrity matrix, spending exact-fit and concurrency, ledger TTL = counter TTL, wrong-type ledger, new `{10}` cases), `chatRoute.live` (generation seed with ledger; new seeded spending-exhaustion case), `liveNetworkGuard.test.ts` (spend keys disjoint across scopes). Ledger keys are recorded by the guards and removed by the existing exact-key cleanup.
+- **`countTokens` billing:** a [forum reply](https://discuss.ai.google.dev/t/gemini-api-counttokens/188451) links the billing FAQ's "GetTokens" to `models.countTokens` — a clarification, not formal documentation. Counting stays outside the ledger, bounded by the counting limits; no guarantee claimed. The provider count runs before our 413, so oversized conversations are counted too.
+- **Validation:** `yarn test` 34 files, **1164/1164** (1076 + 80 + 7 + 1); `npx tsc --noEmit` clean (live sources included); Prettier on changed files passes; `git diff --check` clean; `NEXT_TELEMETRY_DISABLED=1 yarn build` passes (Node `DEP0205` / `localStorage` warnings from tooling only). `yarn lint` fails as before (known debt). No live Upstash, Gemini or Supabase requests; no Lua executed; no real control key or environment touched.
+
 ---
 
 ## Next session — exact starting point
 
-1. If PR #81 has been merged, record it; otherwise continue from its branch.
-2. **Task 3.6.3 — application-level spending limit:** begin with an architecture and implementation **proposal** for review, covering: atomic spending reservation inside `reserveGeneration`; the advisory spending check during count admission; integration with `pricing.ts`; concurrent-request safety; missing spending-counter behaviour (see item 1 under Task 3.6); safe first-deployment initialization; failure and over-reservation behaviour; testing strategy and rollout. Do not implement before approval.
+1. **Review Task 3.6.3a** (Session 43, branch `feature/ai-chat-spend-reservation`, uncommitted). Apply review findings; commit and open the PR only when asked.
+2. With approval, a **Redis-only live run** of `reserveGeneration.live` (plus `chatAdmission.live` and `chatQuota.live`) to execute the new Lua on real Redis — the first execution of the spending script anywhere. No Gemini, no Supabase, no `chatRoute.live`.
+3. Then **Task 3.6.3b** (advisory spending check during count admission): proposal first. Do not start it before 3.6.3a is approved.
 
 ## Maintaining this document
 

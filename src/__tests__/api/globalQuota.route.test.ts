@@ -335,7 +335,8 @@ describe('/api/chat global capacity: generation limits (after the input budget)'
   });
 
   it('exhausted generation day → 503 until 00:00 UTC', async () => {
-    upstash.quota.days.set(genDay(), 100);
+    // 100 generations with the consistent ledger the script requires (100 × the minimum cost).
+    upstash.seedGenerationAccounting(genDay(), 100, 125_030_000);
 
     expect503Capacity(await send(), secondsUntilMidnight(NOON));
     expect(day(countDay())).toBe(1);
@@ -508,6 +509,103 @@ describe('/api/chat global capacity: concurrency', () => {
       0,
     );
     expect(userReservations + anonReservations).toBe(10); // each counted once, in one pool
+  });
+});
+
+describe('/api/chat spending budget (Task 3.6.3a, at the generation reservation)', () => {
+  const BUDGET = 250_000_000;
+  const spendDay = () => `${NS}:spend:day:${utcDayLabel(utcDay(redisNow))}`;
+  const ledger = () => upstash.quota.spend.get(spendDay());
+  // The default fake count is 100 tokens: 100 × 300 + 500 × 2,500 (anonymous output cap).
+  const DEFAULT_ANON_COST = 1_280_000;
+
+  it('a reservation adds the cost derived from the provider count and the tier', async () => {
+    expect((await send()).status).toBe(200);
+    expect(ledger()).toBe(`${DEFAULT_ANON_COST}:1`);
+
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_000, durationMs: 1 });
+    expect((await send({ ip: IP_B })).status).toBe(200);
+    expect(ledger()).toBe(`${DEFAULT_ANON_COST + 2_450_000}:2`);
+  });
+
+  it('an exhausted budget → 503 capacity_exhausted until 00:00 UTC; the count stays used', async () => {
+    upstash.seedGenerationAccounting(genDay(), 52, BUDGET);
+
+    expect503Capacity(await send(), secondsUntilMidnight(NOON));
+    expect(fakeTokenCount.calls).toHaveLength(1); // counted, never refunded
+    expect(day(countDay())).toBe(1);
+    expect(upstash.quotaCalls()).toHaveLength(1); // refused at the one reservation call
+    expect(providerCalls).toBe(0);
+    expectVisitorUntouched();
+    expect([day(genDay()), ledger()]).toEqual([52, `${BUDGET}:52`]); // nothing written
+    expect(reservationLogs()).toEqual([
+      {
+        outcome: 'capacity-limited',
+        tier: 'anonymous',
+        limit: 'spend',
+        retryAfterSeconds: secondsUntilMidnight(NOON),
+        clockSkewMs: expect.any(Number),
+        durationMs: expect.any(Number),
+      },
+    ]);
+  });
+
+  it('a larger request can be refused while a smaller one still fits', async () => {
+    upstash.seedGenerationAccounting(genDay(), 52, BUDGET - 2_000_000);
+
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_000, durationMs: 1 });
+    expect((await send()).status).toBe(503); // 2,450,000 does not fit
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 100, durationMs: 1 });
+    expect((await send()).status).toBe(200); // 1,280,000 does
+    expect(ledger()).toBe(`${BUDGET - 2_000_000 + DEFAULT_ANON_COST}:53`);
+  });
+
+  it('inconsistent accounting → the generic 503 (no code, no Retry-After); nothing generated', async () => {
+    upstash.quota.days.set(genDay(), 3); // a counter without its ledger
+
+    const outcome = await send();
+
+    expect(outcome.status).toBe(503);
+    expect(outcome.retryAfter).toBeNull();
+    expect(JSON.parse(outcome.body)).toEqual({ error: 'Service unavailable' });
+    expect(providerCalls).toBe(0);
+    expect([day(genDay()), ledger()]).toEqual([3, undefined]); // never repaired
+    expect(reservationLogs()).toEqual([
+      expect.objectContaining({ outcome: 'unavailable', errorKind: 'invalid-accounting' }),
+    ]);
+  });
+
+  it('no refund: a provider failure keeps the reserved cost', async () => {
+    providerFails = true;
+    const outcome = await send();
+    expect(outcome.body).toContain('"type":"error"');
+    expect(ledger()).toBe(`${DEFAULT_ANON_COST}:1`);
+  });
+
+  it('a 413 (over the input budget) never reaches the ledger', async () => {
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_001, durationMs: 1 });
+    expect((await send()).status).toBe(413);
+    expect(ledger()).toBeUndefined();
+  });
+
+  it('never exposes money, the budget, the ledger or its key — in bodies or logs', async () => {
+    upstash.seedGenerationAccounting(genDay(), 52, BUDGET);
+    const spendRefusal = await send();
+    upstash.quota.spend.clear();
+    upstash.quota.days.clear();
+    seedMinute(GEN_MIN, 10, NOON - 30_000);
+    redisNow = NOON + 1; // a different Retry-After is fine; the body shape must be the same
+    const minuteRefusal = await send({ ip: IP_B });
+
+    expect(Object.keys(JSON.parse(spendRefusal.body))).toEqual(
+      Object.keys(JSON.parse(minuteRefusal.body)),
+    );
+    expect(JSON.parse(spendRefusal.body).error).toBe(JSON.parse(minuteRefusal.body).error);
+    const exposed = `${allLogs()}\n${responseBodies.join('\n')}`;
+    for (const secret of [String(BUDGET), ':spend', 'spend:day', `${BUDGET}:52`]) {
+      expect(exposed).not.toContain(secret);
+    }
+    expect(spendRefusal.body).not.toMatch(/spend|budget|cost|usd|\$|nano/i);
   });
 });
 

@@ -1,15 +1,16 @@
 /**
  * Streaming chat endpoint.
  *
- * DEVELOPMENT ONLY until the remaining Phase 3 cost controls (the spending limit, Task 3.6)
- * and deployment work are done.
+ * DEVELOPMENT ONLY until the remaining Phase 3 cost controls (Task 3.6) and deployment work are
+ * done.
  *
  * Flow: rate limit (per IP, fail closed) → validate → verify identity (Bearer, optional) →
  * tier → token policy → resolve model and convert messages (non-billable) → count admission
  * (emergency switch, then read-only visitor pre-check + one global counting attempt; atomic,
  * fail closed) → count input tokens with Gemini `countTokens` (fail closed) → enforce the
  * tier's input budget (413) → generation reservation (emergency switch again, then visitor +
- * global generation limits; atomic, fail closed) → streamText with the tier's output cap
+ * global generation limits + the daily estimated-cost budget, reserving this request's cost;
+ * atomic, fail closed) → streamText with the tier's output cap
  * (server-controlled settings, no SDK retries) → UI message stream piped to the Node response
  * as SSE (the format `useChat` consumes).
  *
@@ -19,10 +20,11 @@
  * generation reservation still streams (no active cancellation).
  *
  * Quota rejections at both stages: the visitor's own limit → 429 (`rate_limited` /
- * `daily_quota_exceeded`); application-wide capacity → 503 `capacity_exhausted`. Neither
- * stage refunds: a counting attempt stays used after a count failure, a 413, a later
- * rejection or a disconnect; a generation attempt stays used after a provider failure or a
- * disconnect.
+ * `daily_quota_exceeded`); application-wide capacity, including the spending budget at the
+ * reservation (Task 3.6.3) → 503 `capacity_exhausted`. Inconsistent spending accounting fails
+ * closed with the generic 503. Neither stage refunds: a counting attempt stays used after a
+ * count failure, a 413, a later rejection or a disconnect; a generation attempt and its
+ * reserved estimated cost stay used after a provider failure, a timeout or a disconnect.
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
 import {
@@ -170,9 +172,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
   );
   if (preflight === undefined) return;
 
-  // The only decision that admits a generation: the visitor's limits and the global
-  // generation limits, checked and reserved together. Only `reserved` reaches streamText.
-  const reservation = await reserveGeneration(quotaSubject);
+  // The only decision that admits a generation: the visitor's limits, the global generation
+  // limits and the daily spending budget, checked and reserved together. The estimated cost is
+  // computed inside from this provider count and the verified tier (never from the request).
+  // Only `reserved` reaches streamText.
+  const reservation = await reserveGeneration(quotaSubject, preflight.inputTokens);
   if (!handleQuotaStage('generation reservation', reservation, abortController.signal, res)) {
     return;
   }

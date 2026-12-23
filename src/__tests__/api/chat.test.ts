@@ -646,7 +646,8 @@ describe('/api/chat quota decisions (both stages)', () => {
     expect(admitTokenCount).toHaveBeenCalledWith(subject);
     expect(fakeTokenCount.calls).toHaveLength(1);
     expect(reserveGeneration).toHaveBeenCalledTimes(1);
-    expect(reserveGeneration).toHaveBeenCalledWith(subject);
+    // The reservation gets exactly the provider's count (its cost is derived from it inside).
+    expect(reserveGeneration).toHaveBeenCalledWith(subject, 100);
     expect(model.doStreamCalls).toHaveLength(1);
     const order = [getChatModel, admitTokenCount, reserveGeneration].map(
       (fn) => vi.mocked(fn).mock.invocationCallOrder[0],

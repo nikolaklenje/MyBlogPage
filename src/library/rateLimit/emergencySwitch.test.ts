@@ -24,6 +24,12 @@ import { getKeyNamespace } from '@/library/rateLimit/keys';
  * itself runs against real Redis only in the live suites.
  */
 
+/**
+ * A valid server-side preflight input count for both tiers (≤ every input budget). The
+ * reservation's cost is derived from it inside `reserveGeneration()` (Task 3.6.3).
+ */
+const PREFLIGHT_TOKENS = 1_000;
+
 const NOW = Date.parse('2026-11-29T12:00:00.000Z');
 const ANON: QuotaSubject = { tier: 'anonymous', ipSubject: '203.0.113.7' };
 const USER: QuotaSubject = {
@@ -37,7 +43,12 @@ async function load() {
   vi.resetModules();
   const admission = await import('@/library/rateLimit/chatAdmission');
   const quota = await import('@/library/rateLimit/chatQuota');
-  return { admitTokenCount: admission.admitTokenCount, reserveGeneration: quota.reserveGeneration };
+  return {
+    admitTokenCount: admission.admitTokenCount,
+    // Same call shape for both stages; the reservation needs a (valid) preflight count.
+    reserveGeneration: (subject: QuotaSubject) =>
+      quota.reserveGeneration(subject, PREFLIGHT_TOKENS),
+  };
 }
 
 const context = { tier: 'anonymous' as const, appStartMs: NOW, appMidpointMs: NOW, durationMs: 3 };
@@ -49,6 +60,7 @@ const quotaState = () =>
   JSON.stringify({
     days: [...fake.quota.days].sort(),
     minutes: [...fake.quota.minutes].map(([key, log]) => [key, [...log].sort()]).sort(),
+    spend: [...fake.quota.spend].map(([key, value]) => [key, String(value)]).sort(),
   });
 
 beforeEach(() => {
@@ -120,8 +132,16 @@ describe('switch replies (shared by both scripts)', () => {
     });
   });
 
-  it('keeps code 6 unassigned (reserved for the spending limit)', () => {
+  it('code 6 is the spending refusal: reservation only, exactly {6, nowMs}', () => {
+    expect(toGenerationReservation([6, NOW], context)).toMatchObject({
+      outcome: 'capacity-limited',
+      limit: 'spend',
+    });
     expect(toGenerationReservation([6, NOW, 1], context)).toMatchObject({
+      errorKind: 'invalid-result',
+    });
+    // The admission script never checks money (Task 3.6.3b is not implemented).
+    expect(toAdmissionDecision([6, NOW], context)).toMatchObject({
       errorKind: 'invalid-result',
     });
     expect(toAdmissionDecision([6, NOW, 1], context)).toMatchObject({
@@ -228,8 +248,9 @@ describe('both scripts against the fake models (real SDK)', () => {
     expect((await reserveGeneration(ANON)).outcome).toBe('reserved');
     expect((await reserveGeneration(ANON)).outcome).toBe('reserved');
     expect(await reserveGeneration(ANON)).toMatchObject({ outcome: 'visitor-limited' });
-    for (const day of fake.quota.days.keys()) {
-      if (day.includes(':global:gen:day:')) fake.quota.days.set(day, 100); // global day full
+    for (const day of [...fake.quota.days.keys()]) {
+      // Global day full, with the consistent ledger the script requires (100 × the minimum).
+      if (day.includes(':global:gen:day:')) fake.seedGenerationAccounting(day, 100, 125_030_000);
     }
     const other: QuotaSubject = { tier: 'anonymous', ipSubject: '198.51.100.1' };
     expect(await reserveGeneration(other)).toMatchObject({ outcome: 'capacity-limited' });
@@ -290,7 +311,9 @@ describe('both scripts against the fake models (real SDK)', () => {
       expect(await fns[stage](ANON)).toMatchObject({ outcome: 'disabled', reason: 'switch-off' });
       expect(fake.commands.map((c) => c[0])).toEqual(['evalsha', 'eval']);
       const [evalsha, evalCall] = fake.commands;
-      expect(evalCall.slice(2, 12)).toEqual(evalsha.slice(2, 12)); // 9, then the same 9 keys
+      // The same key count, keys and arguments (admission 9 keys, reservation 12).
+      expect(evalCall.slice(2)).toEqual(evalsha.slice(2));
+      expect(evalsha[2]).toBe(stage === 'admitTokenCount' ? 9 : 12);
       expect(evalsha[11]).toBe(CONTROL_KEY);
     },
   );
@@ -332,7 +355,12 @@ describe('the Lua scripts (static checks; the Lua runs against real Redis only l
       expect(block).toContain('if not switch then return {8} end');
       expect(block).toContain("if switch == 'disabled' then return {7} end");
       expect(block).toContain("if switch ~= 'enabled' then return {14} end");
-      expect(script).not.toMatch(/return \{6\b/); // 6 stays free for the spending limit
     });
+  });
+
+  it('only the reservation script returns {6} (spending): the admission script never reads money', () => {
+    expect(ADMIT_SCRIPT).not.toMatch(/return \{6\b/);
+    expect(ADMIT_SCRIPT).not.toMatch(/KEYS\[1[0-2]|spend/i);
+    expect(RESERVE_SCRIPT.match(/return \{6\b/g)).toHaveLength(1);
   });
 });

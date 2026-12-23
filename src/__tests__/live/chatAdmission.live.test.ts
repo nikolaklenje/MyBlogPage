@@ -34,6 +34,12 @@ import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
  * Output: counts and timings only — never keys, subjects or credentials.
  */
 
+/**
+ * A valid server-side preflight input count for both tiers (≤ every input budget). The
+ * reservation's cost is derived from it inside `reserveGeneration()` (Task 3.6.3).
+ */
+const PREFLIGHT_TOKENS = 1_000;
+
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const TEST_PREFIX = 'nicode:test';
@@ -160,7 +166,9 @@ async function load() {
   const simAdmit = (subject: QuotaSubject, ms: number) =>
     withAppClock(ms, () => admission.admitTokenCount(subject, { scriptTimeMs: ms }));
   const simReserve = (subject: QuotaSubject, ms: number) =>
-    withAppClock(ms, () => quota.reserveGeneration(subject, { scriptTimeMs: ms }));
+    withAppClock(ms, () =>
+      quota.reserveGeneration(subject, PREFLIGHT_TOKENS, { scriptTimeMs: ms }),
+    );
   /** Everything stored for a visitor on `day`: must never change through admission. */
   const visitorState = async (subject: QuotaSubject, day: number) => {
     const keys = visitorKeys(subject);
@@ -338,7 +346,7 @@ describe('pre-count admission script (live Upstash)', () => {
       const reservations = await withAppClock(t.sim.noon + 2, () =>
         Promise.all(
           Array.from({ length: 6 }, () =>
-            t.reserveGeneration(subject, { scriptTimeMs: t.sim.noon + 2 }),
+            t.reserveGeneration(subject, PREFLIGHT_TOKENS, { scriptTimeMs: t.sim.noon + 2 }),
           ),
         ),
       );

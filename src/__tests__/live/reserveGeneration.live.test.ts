@@ -10,7 +10,7 @@ import {
 } from '@/__tests__/helpers/liveNetworkGuard';
 import { activeWindowBounds, countActive } from '@/__tests__/helpers/liveLifecycle';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
-import { CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
+import { CHAT_QUOTA_POLICY, CHAT_SPEND_POLICY } from '@/library/rateLimit/policy';
 
 /**
  * Live checks of the combined generation reservation script (`chatQuota.ts`, Task 3.5.3:
@@ -30,6 +30,12 @@ import { CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
  * UTC days after Redis's date); concurrency and TTL tests also run on Redis TIME and handle a
  * straddled 00:00 UTC explicitly. Output: counts and timings only.
  */
+
+/**
+ * A valid server-side preflight input count for both tiers (≤ every input budget). The
+ * reservation's cost is derived from it inside `reserveGeneration()` (Task 3.6.3).
+ */
+const PREFLIGHT_TOKENS = 1_000;
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
@@ -129,6 +135,13 @@ async function load() {
   };
   const genBase = quota.getGlobalGenerationKeyBase();
   const gen = { minute: minuteKey(genBase), day: (day: number) => dayKey(genBase, day) };
+  /** The spending ledger (Task 3.6.3): `<spentNanoUsd>:<accountedGenerations>` per UTC day. */
+  const spendBase = quota.getGlobalSpendKeyBase();
+  const spend = { day: (day: number) => dayKey(spendBase, day) };
+  const bounds = quota.reservationCostBounds();
+  if (!bounds) throw new Error('no reservation bounds');
+  /** What every `reserveGeneration(anon, PREFLIGHT_TOKENS)` reserves. */
+  const anonCost = quota.reservationCostNanoUsd('anonymous', PREFLIGHT_TOKENS) ?? Number.NaN;
   const countBase = admission.getGlobalCountKeyBase();
   const count = { minute: minuteKey(countBase), day: (day: number) => dayKey(countBase, day) };
   /** This test's control key (KEYS[9] of both scripts); the app never writes it. */
@@ -157,10 +170,16 @@ async function load() {
   const sim = { day: simDay, noon: simDay * DAY_MS + 12 * HOUR_MS, start: simDay * DAY_MS };
   /** Both clocks at `ms`. */
   const simReserve = (subject: QuotaSubject, ms: number) =>
-    withAppClock(ms, () => quota.reserveGeneration(subject, { scriptTimeMs: ms }));
+    withAppClock(ms, () =>
+      quota.reserveGeneration(subject, PREFLIGHT_TOKENS, { scriptTimeMs: ms }),
+    );
   const simReserveAll = (subjects: QuotaSubject[], times: number[], appMs = times[0]) =>
     withAppClock(appMs, () =>
-      Promise.all(subjects.map((s, i) => quota.reserveGeneration(s, { scriptTimeMs: times[i] }))),
+      Promise.all(
+        subjects.map((s, i) =>
+          quota.reserveGeneration(s, PREFLIGHT_TOKENS, { scriptTimeMs: times[i] }),
+        ),
+      ),
     );
   const visitorState = async (subject: QuotaSubject, day: number) => {
     const keys = visitorKeys(subject);
@@ -173,14 +192,42 @@ async function load() {
     day: Number((await redis.get(gen.day(day))) ?? 0),
     minute: await redis.zcard(gen.minute),
   });
-  /** The script's quota counters for a subject on SIM_DAY (KEYS[1..8]). */
+  /** The ledger exactly as stored (raw reader: the shared client would JSON-parse it). */
+  const ledger = (day: number) => rawGet(spend.day(day));
+  const seed = { ex: 3_600 }; // seeds expire even if cleanup never ran
+  /**
+   * Seeds a generation day counter WITH its consistent ledger, as the script writes them
+   * (default spend: `count` × the smallest reservation, always inside the plausibility bounds).
+   * Seeding only the counter is the inconsistent state the script refuses ({15}).
+   */
+  const seedGen = async (day: number, count: number, spent = count * bounds.min) => {
+    await redis.set(gen.day(day), String(count), seed);
+    await redis.set(spend.day(day), `${spent}:${count}`, seed);
+  };
+  const days3 = () => [sim.day - 1, sim.day, sim.day + 1];
+  /** Every key the script can write for a subject on SIM_DAY (all but the switch). */
   const counterKeys = (subject: QuotaSubject) => {
     const v = visitorKeys(subject);
-    const days = [sim.day - 1, sim.day, sim.day + 1];
-    return [v.minute, ...days.map(v.day), gen.minute, ...days.map(gen.day)];
+    return [
+      v.minute,
+      ...days3().map(v.day),
+      gen.minute,
+      ...days3().map(gen.day),
+      ...days3().map(spend.day),
+    ];
   };
-  /** The script's declared keys (for direct EVAL checks): the counters, then the switch. */
-  const scriptKeys = (subject: QuotaSubject) => [...counterKeys(subject), controlKey];
+  /** The script's declared keys (direct EVAL): KEYS[1..8], the switch, the ledger days. */
+  const scriptKeys = (subject: QuotaSubject) => {
+    const v = visitorKeys(subject);
+    return [
+      v.minute,
+      ...days3().map(v.day),
+      gen.minute,
+      ...days3().map(gen.day),
+      controlKey,
+      ...days3().map(spend.day),
+    ];
+  };
   const scriptArgs = (ms: number, id = randomUUID()) => [
     '2',
     '5',
@@ -191,8 +238,11 @@ async function load() {
     '86400000',
     '10',
     '100',
+    String(anonCost),
+    String(CHAT_SPEND_POLICY.dailyBudgetNanoUsd),
+    String(bounds.min),
+    String(bounds.max),
   ];
-  const seed = { ex: 3_600 }; // seeds expire even if cleanup never ran
 
   return {
     ...quota,
@@ -204,6 +254,11 @@ async function load() {
     setSwitch,
     rawGet,
     gen,
+    spend,
+    ledger,
+    seedGen,
+    bounds,
+    anonCost,
     count,
     sim,
     simReserve,
@@ -290,7 +345,9 @@ describe('combined generation reservation script (live Upstash)', () => {
       const t = await load();
       const subjects = Array.from({ length: 30 }, anon);
       const before = await t.redisNowMs();
-      const decisions = await Promise.all(subjects.map((s) => t.reserveGeneration(s)));
+      const decisions = await Promise.all(
+        subjects.map((s) => t.reserveGeneration(s, PREFLIGHT_TOKENS)),
+      );
       const after = await t.redisNowMs();
 
       expect(tally(decisions)).toEqual({ reserved: 10, 'capacity-limited:minute': 20 });
@@ -332,13 +389,15 @@ describe('combined generation reservation script (live Upstash)', () => {
 
     it('global day at 97 of 100: 20 concurrent distinct visitors reserve exactly 3', async () => {
       const t = await load();
-      await t.redis.set(t.gen.day(t.sim.day), '97', t.seed);
+      await t.seedGen(t.sim.day, 97);
       const decisions = await t.simReserveAll(
         Array.from({ length: 20 }, anon),
         Array.from({ length: 20 }, () => t.sim.noon),
       );
       expect(tally(decisions)).toEqual({ reserved: 3, 'capacity-limited:daily': 17 });
       expect(await t.genState(t.sim.day)).toEqual({ day: 100, minute: 3 });
+      // Counter and ledger advanced together, exactly once per reservation.
+      expect(await t.ledger(t.sim.day)).toBe(`${97 * t.bounds.min + 3 * t.anonCost}:100`);
     });
 
     it('one authenticated visitor ×10 at once: exactly 5 reserved (the visitor limit)', async () => {
@@ -434,7 +493,7 @@ describe('combined generation reservation script (live Upstash)', () => {
       for (let i = 0; i < 10; i++) {
         await t.redis.zadd(t.gen.minute, { score: t.sim.noon + 10 + i, member: `s${i}` });
       }
-      await t.redis.set(t.gen.day(t.sim.day), '100', t.seed); // global day and minute full
+      await t.seedGen(t.sim.day, 100); // global day and minute full
       expect(await t.simReserve(subject, t.sim.noon + 100)).toMatchObject({
         outcome: 'visitor-limited',
         limit: 'minute',
@@ -448,7 +507,7 @@ describe('combined generation reservation script (live Upstash)', () => {
         outcome: 'capacity-limited',
         limit: 'daily',
       });
-      await t.redis.set(t.gen.day(t.sim.day), '15', t.seed);
+      await t.seedGen(t.sim.day, 15);
       expect(await t.simReserve(anon(), t.sim.noon + 103)).toMatchObject({
         outcome: 'capacity-limited',
         limit: 'minute',
@@ -476,7 +535,7 @@ describe('combined generation reservation script (live Upstash)', () => {
 
     it('resets at 00:00 UTC with a new day key', async () => {
       const t = await load();
-      await t.redis.set(t.gen.day(t.sim.day), '100', t.seed);
+      await t.seedGen(t.sim.day, 100);
       expect(await t.simReserve(anon(), t.sim.start + DAY_MS - 1)).toMatchObject({
         outcome: 'capacity-limited',
         limit: 'daily',
@@ -523,7 +582,7 @@ describe('combined generation reservation script (live Upstash)', () => {
       const t = await load();
       const subject = anon();
       const before = await t.redisNowMs();
-      expect((await t.reserveGeneration(subject)).outcome).toBe('reserved');
+      expect((await t.reserveGeneration(subject, PREFLIGHT_TOKENS)).outcome).toBe('reserved');
       const after = await t.redisNowMs();
       const day = t.utcDay(after);
       for (const key of [t.gen.minute, t.visitorKeys(subject).minute]) {
@@ -545,7 +604,7 @@ describe('combined generation reservation script (live Upstash)', () => {
       const t = await load();
       await t.redis.set(t.count.day(t.sim.day), '200', t.seed); // counting exhausted
       expect((await t.simReserve(anon(), t.sim.noon)).outcome).toBe('reserved');
-      await t.redis.set(t.gen.day(t.sim.day), '100', t.seed); // generation exhausted
+      await t.seedGen(t.sim.day, 100); // generation exhausted
       await t.redis.set(t.count.day(t.sim.day), '0', t.seed);
       const admitted = await withAppClock(t.sim.noon + 1, () =>
         t.admitTokenCount(anon(), { scriptTimeMs: t.sim.noon + 1 }),
@@ -560,6 +619,7 @@ describe('combined generation reservation script (live Upstash)', () => {
     it.each([
       ['a corrupt global day counter', 'gen-day', 'abc'],
       ['a fractional global day counter', 'gen-day', '2.5'],
+      ['a non-canonical global day counter', 'gen-day', '01'],
       ['a corrupt visitor day counter', 'visitor-day', 'x'],
     ] as const)('%s → invalid-state, nothing written', async (_l, target, value) => {
       const t = await load();
@@ -567,6 +627,9 @@ describe('combined generation reservation script (live Upstash)', () => {
       const key =
         target === 'gen-day' ? t.gen.day(t.sim.day) : t.visitorKeys(subject).day(t.sim.day);
       await t.redis.set(key, value, t.seed);
+      // A present ledger, so a corrupt COUNTER is what the script sees (not one-sided presence).
+      if (target === 'gen-day')
+        await t.redis.set(t.spend.day(t.sim.day), `${t.bounds.min}:1`, t.seed);
       expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({
         outcome: 'unavailable',
         errorKind: 'invalid-state',
@@ -577,6 +640,102 @@ describe('combined generation reservation script (live Upstash)', () => {
           target === 'gen-day' ? t.visitorKeys(subject).day(t.sim.day) : t.gen.day(t.sim.day),
         ),
       ).toBe(0);
+    });
+
+    it.each([
+      ['counter present, ledger missing', '5', undefined],
+      ['ledger present, counter missing', undefined, '6251500:5'],
+      ['accounted > counter', '5', '7000000:6'],
+      ['accounted < counter', '5', '7000000:4'],
+      ['zero counter, no ledger', '0', undefined],
+      ['zero counter, zero ledger', '0', '0:0'],
+      ['below the smallest reservation', '1', 'MIN-1'],
+      ['above the largest reservation', '1', 'MAX+1'],
+      ['malformed ledger', '1', '1250300:1:1'],
+      ['leading zero', '1', '01250300:1'],
+      ['exponent', '1', '1.2503e6:1'],
+      ['negative', '1', '-1250300:1'],
+    ] as const)(
+      'accounting: %s → invalid-accounting ({15}); nothing written or repaired',
+      async (_l, counter, stored) => {
+        const t = await load();
+        const subject = anon();
+        const ledgerValue =
+          stored === 'MIN-1'
+            ? `${t.bounds.min - 1}:1`
+            : stored === 'MAX+1'
+              ? `${t.bounds.max + 1}:1`
+              : stored;
+        if (counter !== undefined) await t.redis.set(t.gen.day(t.sim.day), counter, t.seed);
+        if (ledgerValue !== undefined)
+          await t.redis.set(t.spend.day(t.sim.day), ledgerValue, t.seed);
+        expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({
+          outcome: 'unavailable',
+          errorKind: 'invalid-accounting',
+        });
+        expect(await t.rawGet(t.gen.day(t.sim.day))).toBe(counter ?? null);
+        expect(await t.ledger(t.sim.day)).toBe(ledgerValue ?? null);
+        expect(await t.redis.exists(t.gen.minute)).toBe(0);
+        expect(await t.redis.exists(t.visitorKeys(subject).day(t.sim.day))).toBe(0);
+        expect(await t.redis.exists(t.visitorKeys(subject).minute)).toBe(0);
+      },
+    );
+
+    it('spending: exact fit reserved; one nano-USD over refused with nothing written', async () => {
+      const t = await load();
+      const budget = CHAT_SPEND_POLICY.dailyBudgetNanoUsd;
+      await t.seedGen(t.sim.day, 60, budget - t.anonCost); // 60 × max ≥ spent ≥ 60 × min
+      expect((await t.simReserve(anon(), t.sim.noon)).outcome).toBe('reserved');
+      expect(await t.ledger(t.sim.day)).toBe(`${budget}:61`);
+
+      await t.seedGen(t.sim.day, 60, budget - t.anonCost + 1);
+      const subject = anon();
+      expect(await t.simReserve(subject, t.sim.noon + 1)).toMatchObject({
+        outcome: 'capacity-limited',
+        limit: 'spend',
+      });
+      expect(await t.ledger(t.sim.day)).toBe(`${budget - t.anonCost + 1}:60`);
+      expect(await t.rawGet(t.gen.day(t.sim.day))).toBe('60');
+      expect(await t.redis.exists(t.visitorKeys(subject).day(t.sim.day))).toBe(0);
+    });
+
+    it('spending: concurrent requests for the last of the budget reserve exactly what fits', async () => {
+      const t = await load();
+      const budget = CHAT_SPEND_POLICY.dailyBudgetNanoUsd;
+      await t.seedGen(t.sim.day, 60, budget - 3 * t.anonCost); // room for exactly 3
+      const decisions = await t.simReserveAll(
+        Array.from({ length: 8 }, anon),
+        Array.from({ length: 8 }, () => t.sim.noon),
+      );
+      expect(tally(decisions)).toEqual({ reserved: 3, 'capacity-limited:spend': 5 });
+      expect(await t.ledger(t.sim.day)).toBe(`${budget}:63`);
+      expect(await t.genState(t.sim.day)).toEqual({ day: 63, minute: 3 });
+    });
+
+    it('spending: the first reservation of a day writes the ledger with the counter and the same TTL', async () => {
+      const t = await load();
+      expect((await t.simReserve(anon(), t.sim.noon)).outcome).toBe('reserved');
+      expect(await t.rawGet(t.gen.day(t.sim.day))).toBe('1');
+      expect(await t.ledger(t.sim.day)).toBe(`${t.anonCost}:1`);
+      const [genTtl, spendTtl] = [
+        await t.redis.ttl(t.gen.day(t.sim.day)),
+        await t.redis.ttl(t.spend.day(t.sim.day)),
+      ];
+      expect(spendTtl).toBeGreaterThan(0);
+      expect(Math.abs(spendTtl - genTtl)).toBeLessThanOrEqual(1); // both EXAT next 00:00 UTC
+    });
+
+    it('a ledger key of the wrong type → Redis error before any write', async () => {
+      const t = await load();
+      const subject = anon();
+      await t.redis.set(t.gen.day(t.sim.day), '1', t.seed);
+      await t.redis.zadd(t.spend.day(t.sim.day), { score: 1, member: 'x' });
+      expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({
+        outcome: 'unavailable',
+        errorKind: 'response',
+      });
+      expect(await t.rawGet(t.gen.day(t.sim.day))).toBe('1');
+      expect(await t.redis.exists(t.visitorKeys(subject).day(t.sim.day))).toBe(0);
     });
 
     it.each(['gen-day', 'gen-minute', 'visitor-minute'] as const)(
@@ -605,6 +764,15 @@ describe('combined generation reservation script (live Upstash)', () => {
       ['a fractional visitor limit', 0, '1.5'],
       ['an empty reservation ID', 4, ''],
       ['a skew cutoff above 24 h', 6, '86400001'],
+      ['a cost below the smallest reservation', 9, '1250299'],
+      ['a cost above the largest reservation', 9, '4900001'],
+      ['a fractional cost', 9, '1550000.5'],
+      ['a missing cost', 9, ''],
+      ['a zero budget', 10, '0'],
+      ['a budget above 10^13', 10, '10000000000001'],
+      ['a zero minimum reservation', 11, '0'],
+      ['a maximum below the minimum', 12, '1250299'],
+      ['a maximum above 10^13', 12, '10000000000001'],
     ])('rejects %s ({10}) and writes nothing', async (_l, index, bad) => {
       const t = await load();
       const subject = anon();
@@ -633,6 +801,9 @@ describe('combined generation reservation script (live Upstash)', () => {
       expect(Number(await t.redis.get(t.visitorKeys(subject).day(t.sim.day)))).toBe(1);
       expect(await t.redis.zcard(t.visitorKeys(subject).minute)).toBe(1);
       expect(await t.genState(t.sim.day)).toEqual({ day: 1, minute: 1 }); // the seed only
+      // The ledger was written with the counter (before the failing ZADD): over-counted, but
+      // consistent, so later reservations proceed.
+      expect(await t.ledger(t.sim.day)).toBe(`${t.anonCost}:1`);
       // ...but the visitor's new minute log still expires (PR #76 review): never PTTL −1.
       const pttl = await t.redis.pttl(t.visitorKeys(subject).minute);
       expect(pttl).toBeGreaterThan(0);
@@ -655,23 +826,26 @@ describe('combined generation reservation script (live Upstash)', () => {
       ]);
       expect(Number(await t.redis.get(t.visitorKeys(subject).day(t.sim.day)))).toBe(2);
       expect(await t.genState(t.sim.day)).toEqual({ day: 2, minute: 1 });
+      expect(await t.ledger(t.sim.day)).toBe(`${2 * t.anonCost}:2`);
     });
 
     it('24 h skew cutoff (inclusive); an app clock 25 h ahead on Redis time writes nothing', async () => {
       const t = await load();
       const app = t.sim.noon;
       const ok = await withAppClock(app, () =>
-        t.reserveGeneration(anon(), { scriptTimeMs: app + DAY_MS }),
+        t.reserveGeneration(anon(), PREFLIGHT_TOKENS, { scriptTimeMs: app + DAY_MS }),
       );
       expect(ok.outcome).toBe('reserved');
       const skewed = await withAppClock(app, () =>
-        t.reserveGeneration(anon(), { scriptTimeMs: app + DAY_MS + 1 }),
+        t.reserveGeneration(anon(), PREFLIGHT_TOKENS, { scriptTimeMs: app + DAY_MS + 1 }),
       );
       expect(skewed).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
       expect(await t.genState(t.sim.day + 1)).toEqual({ day: 1, minute: 1 });
 
       const now = await t.redisNowMs();
-      const real = await withAppClock(now + 25 * HOUR_MS, () => t.reserveGeneration(anon()));
+      const real = await withAppClock(now + 25 * HOUR_MS, () =>
+        t.reserveGeneration(anon(), PREFLIGHT_TOKENS),
+      );
       expect(real).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
     });
   });
@@ -700,14 +874,14 @@ describe('combined generation reservation script (live Upstash)', () => {
       });
     };
 
-    await measure('reserved (Redis clock)', () => t.reserveGeneration(anon()));
+    await measure('reserved (Redis clock)', () => t.reserveGeneration(anon(), PREFLIGHT_TOKENS));
     const daily = anon();
     await t.redis.set(t.visitorKeys(daily).day(t.sim.day), '5', t.seed);
     await measure('visitor daily-limited', () => t.simReserve(daily, t.sim.noon));
     const minute = anon();
     for (let i = 0; i < 2; i++) await t.simReserve(minute, t.sim.noon + i);
     await measure('visitor minute-limited', () => t.simReserve(minute, t.sim.noon + 10));
-    await t.redis.set(t.gen.day(t.sim.day + 1), '100', t.seed);
+    await t.seedGen(t.sim.day + 1, 100);
     await measure('capacity daily-limited', () => t.simReserve(anon(), t.sim.noon + DAY_MS));
     for (let i = 0; i < 8; i++) await t.simReserve(anon(), t.sim.noon + 1_000 + i);
     await measure('capacity minute-limited', () => t.simReserve(anon(), t.sim.noon + 2_000));
@@ -721,8 +895,9 @@ describe('emergency switch in the reservation script (live Upstash, Task 3.6.2)'
   it('both scripts read the same control key (KEYS[9]); counting and generation counters stay separate', async () => {
     const t = await load();
     const keys = t.scriptKeys(anon());
-    expect(keys).toHaveLength(9);
+    expect(keys).toHaveLength(12); // + KEYS[10..12], the spending ledger (Task 3.6.3)
     expect(keys[8]).toBe(t.controlKey);
+    expect(keys.slice(9)).toEqual([t.sim.day - 1, t.sim.day, t.sim.day + 1].map(t.spend.day));
     expect(t.controlKey).toBe(`${scope.current}:control:chat`);
     expect(t.gen.minute).not.toBe(t.count.minute);
     expect(t.gen.day(t.sim.day)).not.toBe(t.count.day(t.sim.day));
@@ -766,7 +941,7 @@ describe('emergency switch in the reservation script (live Upstash, Task 3.6.2)'
     const t = await load();
     const subject = anon();
     await t.redis.set(t.visitorKeys(subject).day(t.sim.day), 5, t.seed);
-    await t.redis.set(t.gen.day(t.sim.day), 100, t.seed);
+    await t.seedGen(t.sim.day, 100);
     await t.setSwitch('disabled');
     expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({ outcome: 'disabled' });
     await t.setSwitch('enabled');

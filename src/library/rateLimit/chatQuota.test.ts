@@ -18,6 +18,12 @@ import { CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
  * verified against real Redis in `__tests__/live/chatQuota.live.test.ts`.
  */
 
+/**
+ * A valid server-side preflight input count for both tiers (≤ every input budget). The
+ * reservation's cost is derived from it inside `reserveGeneration()` (Task 3.6.3).
+ */
+const PREFLIGHT_TOKENS = 1_000;
+
 const IP = '203.0.113.7';
 const USER_ID = '6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b';
 const SECRET = Buffer.from(FAKE_HMAC_SECRET, 'base64');
@@ -69,7 +75,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
   it('runs one EVALSHA with the visitor and global generation minute and candidate day keys', async () => {
     const { reserveGeneration } = await loadQuota();
 
-    const decision = await reserveGeneration(ANON);
+    const decision = await reserveGeneration(ANON, PREFLIGHT_TOKENS);
 
     expect(decision).toMatchObject({ outcome: 'reserved', tier: 'anonymous', dailyUsed: 1 });
     expect(fake.commands.map((c) => c[0])).toEqual(['evalsha']);
@@ -85,34 +91,42 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
       'nicode:test:quota:chat:global:gen:day:2026-11-30',
       // KEYS[9]: the environment's emergency switch (read only).
       'nicode:test:control:chat',
+      // KEYS[10..12]: the spending ledger for the same three days (Task 3.6.3).
+      'nicode:test:quota:chat:global:spend:day:2026-11-28',
+      'nicode:test:quota:chat:global:spend:day:2026-11-29',
+      'nicode:test:quota:chat:global:spend:day:2026-11-30',
     ]);
-    expect(fake.commands[0][2]).toBe(9);
+    expect(fake.commands[0][2]).toBe(12);
   });
 
   it.each([
-    ['anonymous', ANON, ['2', '5']],
-    ['authenticated', USER, ['5', '30']],
+    // 1,000 input × 300 + the tier's output cap (500 / 1,000) × 2,500 nano-USD.
+    ['anonymous', ANON, ['2', '5'], '1550000'],
+    ['authenticated', USER, ['5', '30'], '2800000'],
   ] as const)(
-    'passes the %s tier limits, the window and the app day',
-    async (_l, subject, limits) => {
+    'passes the %s tier limits, the window, the app day and the reservation cost',
+    async (_l, subject, limits, cost) => {
       const { reserveGeneration } = await loadQuota();
       fake.handler = reply([1, NOW, 1]);
 
-      await reserveGeneration(subject);
+      await reserveGeneration(subject, PREFLIGHT_TOKENS);
 
       const { args } = parseScriptCall(fake.commands[0]);
       // perMinute, perDay, windowMs, appStartMs, reservationId, timeOverride, maxClockSkewMs
       expect(args.slice(0, 4)).toEqual([...limits, '60000', String(NOW)]);
       expect(args[5]).toBe(''); // '' = Redis TIME is the clock
       expect(args[6]).toBe('86400000');
+      // global limits, then cost, budget and the reservation bounds (1 input token at the
+      // smallest output cap; the largest full-tier reservation). Exactly 13 arguments.
+      expect(args.slice(7)).toEqual(['10', '100', cost, '250000000', '1250300', '4900000']);
     },
   );
 
   it('uses the same IP pseudonym as the IP limiter, and never sends raw identifiers', async () => {
     const { reserveGeneration } = await loadQuota();
 
-    await reserveGeneration(ANON);
-    await reserveGeneration(USER);
+    await reserveGeneration(ANON, PREFLIGHT_TOKENS);
+    await reserveGeneration(USER, PREFLIGHT_TOKENS);
 
     const sent = JSON.stringify(fake.commands);
     expect(sent).toContain(`:anon:${pseudonymizeSubject(IP, SECRET)}:`);
@@ -124,13 +138,19 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
   it('keys an authenticated user by user ID only: case-insensitive, separate from anonymous', async () => {
     const { reserveGeneration } = await loadQuota();
 
-    await reserveGeneration(USER);
-    await reserveGeneration({ tier: 'authenticated', userId: USER_ID.toUpperCase() });
-    await reserveGeneration({
-      tier: 'authenticated',
-      userId: '00000000-0000-4000-8000-000000000000',
-    });
-    await reserveGeneration({ tier: 'anonymous', ipSubject: USER_ID }); // same string, other tier
+    await reserveGeneration(USER, PREFLIGHT_TOKENS);
+    await reserveGeneration(
+      { tier: 'authenticated', userId: USER_ID.toUpperCase() },
+      PREFLIGHT_TOKENS,
+    );
+    await reserveGeneration(
+      {
+        tier: 'authenticated',
+        userId: '00000000-0000-4000-8000-000000000000',
+      },
+      PREFLIGHT_TOKENS,
+    );
+    await reserveGeneration({ tier: 'anonymous', ipSubject: USER_ID }, PREFLIGHT_TOKENS); // same string, other tier
 
     const minuteKeys = fake.commands.map((c) => parseScriptCall(c).keys[0]);
     expect(minuteKeys[0]).toBe(minuteKeys[1]);
@@ -141,7 +161,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
   it('generates a fresh server-side UUID reservation ID for every call', async () => {
     const { reserveGeneration } = await loadQuota();
 
-    for (let i = 0; i < 50; i++) await reserveGeneration(ANON);
+    for (let i = 0; i < 50; i++) await reserveGeneration(ANON, PREFLIGHT_TOKENS);
 
     const ids = fake.commands.map((c) => parseScriptCall(c).args[4]);
     expect(new Set(ids).size).toBe(50);
@@ -166,7 +186,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     fake.handler = reply([1, now, 1]);
     const { reserveGeneration } = await loadQuota();
 
-    await reserveGeneration(ANON);
+    await reserveGeneration(ANON, PREFLIGHT_TOKENS);
 
     const { keys, args } = parseScriptCall(fake.commands[0]);
     expect(keys.slice(1, 4).map((key) => key.slice(-10))).toEqual(days);
@@ -182,7 +202,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
   ] as const)('rejects %s without calling Redis', async (_l, subject) => {
     const { reserveGeneration } = await loadQuota();
 
-    expect(await reserveGeneration(subject)).toMatchObject({
+    expect(await reserveGeneration(subject, PREFLIGHT_TOKENS)).toMatchObject({
       outcome: 'unavailable',
       errorKind: 'invalid-subject',
     });
@@ -194,7 +214,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     fake.handler = (command) =>
       command[0] === 'evalsha' ? noScriptResponse() : reply([1, NOW, 1])();
 
-    expect((await reserveGeneration(ANON)).outcome).toBe('reserved');
+    expect((await reserveGeneration(ANON, PREFLIGHT_TOKENS)).outcome).toBe('reserved');
     expect(fake.commands.map((c) => c[0])).toEqual(['evalsha', 'eval']);
     expect(String(fake.commands[1][1])).toContain("redis.call('TIME')");
   });
@@ -211,7 +231,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     const { reserveGeneration } = await loadQuota();
     fake.handler = respond;
 
-    expect(await reserveGeneration(USER)).toMatchObject({
+    expect(await reserveGeneration(USER, PREFLIGHT_TOKENS)).toMatchObject({
       outcome: 'unavailable',
       tier: 'authenticated',
       errorKind: kind,
@@ -227,7 +247,9 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     const { reserveGeneration } = await loadQuota();
     fake.handler = reply(result);
 
-    expect(await reserveGeneration(ANON)).toMatchObject({ errorKind: 'invalid-result' });
+    expect(await reserveGeneration(ANON, PREFLIGHT_TOKENS)).toMatchObject({
+      errorKind: 'invalid-result',
+    });
   });
 
   describe('operation deadline (1 s)', () => {
@@ -236,7 +258,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
       const { reserveGeneration } = await loadQuota();
       fake.handler = (_command, signal) => hangUntilAborted(signal);
 
-      const state = track(reserveGeneration(ANON));
+      const state = track(reserveGeneration(ANON, PREFLIGHT_TOKENS));
       await vi.advanceTimersByTimeAsync(CHAT_QUOTA_POLICY.operationTimeoutMs - 1);
       expect(state.settled).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
@@ -254,7 +276,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
           ? delayed(600, noScriptResponse)
           : delayed(600, reply([1, NOW, 1]));
 
-      const state = track(reserveGeneration(ANON));
+      const state = track(reserveGeneration(ANON, PREFLIGHT_TOKENS));
       await vi.advanceTimersByTimeAsync(1_000);
       expect(state.value).toMatchObject({ outcome: 'unavailable', errorKind: 'timeout' });
 
@@ -271,7 +293,9 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
       vi.stubEnv('RATE_LIMIT_IP_HMAC_SECRET', value);
       const { reserveGeneration } = await loadQuota();
 
-      expect(await reserveGeneration(ANON)).toMatchObject({ errorKind: 'configuration' });
+      expect(await reserveGeneration(ANON, PREFLIGHT_TOKENS)).toMatchObject({
+        errorKind: 'configuration',
+      });
       expect(fake.commands).toHaveLength(0);
     });
 
@@ -279,17 +303,21 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
       vi.stubEnv('UPSTASH_REDIS_REST_URL', undefined);
       const { reserveGeneration } = await loadQuota();
 
-      expect(await reserveGeneration(ANON)).toMatchObject({ errorKind: 'configuration' });
+      expect(await reserveGeneration(ANON, PREFLIGHT_TOKENS)).toMatchObject({
+        errorKind: 'configuration',
+      });
     });
 
     it('passes the test-only script time in tests, and rejects it in any other environment', async () => {
       const { reserveGeneration } = await loadQuota();
-      await reserveGeneration(ANON, { scriptTimeMs: NOW + 5 });
+      await reserveGeneration(ANON, PREFLIGHT_TOKENS, { scriptTimeMs: NOW + 5 });
       expect(parseScriptCall(fake.commands[0]).args[5]).toBe(String(NOW + 5));
 
       for (const env of ['development', 'production']) {
         vi.stubEnv('NODE_ENV', env);
-        expect(await reserveGeneration(ANON, { scriptTimeMs: NOW })).toMatchObject({
+        expect(
+          await reserveGeneration(ANON, PREFLIGHT_TOKENS, { scriptTimeMs: NOW }),
+        ).toMatchObject({
           errorKind: 'configuration',
         });
       }
