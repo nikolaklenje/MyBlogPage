@@ -25,9 +25,11 @@
  * random for this run, so no pseudonym can match a real visitor's. Only keys this suite sent
  * are recorded, and exactly those are deleted in `afterAll` (also when a test failed).
  * Emergency switch (Task 3.6.2): each test enables ONLY its own scope's control key (setup
- * phase, with a safety expiry); the guard also applies the shared control-key rule, refusing
- * any other control key (the bare `nicode:test`, a real environment, an earlier test's scope)
- * and any SET without an expiry, before sending.
+ * phase, with a safety expiry). Upstash commands pass the shared `validateUpstashCommand`
+ * rules before sending, which refuse any other control key (the bare `nicode:test`, a real
+ * environment, an earlier test's scope) and any SET without an expiry. Those refusals are
+ * proven OFFLINE (`liveNetworkGuard.test.ts`, mocked transport): this suite never sends a
+ * probe that would write an out-of-scope key if the guard regressed.
  * Output: counts and timings only — never IPs, user IDs, tokens, keys or credentials.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -39,10 +41,11 @@ import type { TestApiServer } from '@/__tests__/helpers/apiServer';
 import { makeToken } from '@/__tests__/helpers/fakeSupabaseAuth';
 import { checkLifecycle, type WireCall } from '@/__tests__/helpers/liveLifecycle';
 import {
-  checkControlKeyCommand,
   isControlKey,
+  LiveNetworkRefusedError,
   TEST_CONTROL_KEY_TTL_SECONDS,
   testControlKey,
+  validateUpstashCommand,
 } from '@/__tests__/helpers/liveNetworkGuard';
 import handler from '@/pages/api/chat';
 import { getChatModel } from '@/library/ai/model';
@@ -138,18 +141,6 @@ const net = {
 
 class IsolationViolation extends Error {}
 
-function keysOf(command: unknown[]): string[] {
-  const name = String(command[0]).toLowerCase();
-  if (name === 'evalsha' || name === 'eval') {
-    return command
-      .slice(3, 3 + Number(command[2]))
-      .map(String)
-      .filter((key) => key !== ''); // the SDK passes '' for an unused optional key
-  }
-  if (name === 'time') return [];
-  return (name === 'del' || name === 'exists' ? command.slice(1) : command.slice(1, 2)).map(String);
-}
-
 function installNetworkGuard() {
   const upstashUrl = process.env.UPSTASH_REDIS_REST_URL ?? '';
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? '';
@@ -163,22 +154,26 @@ function installNetworkGuard() {
       throw new IsolationViolation('Gemini must not be called by the live route suite');
     }
     if (url.startsWith(upstashUrl)) {
-      const command = JSON.parse(String(init?.body)) as unknown[];
-      const name = String(command[0]).toLowerCase();
-      const keys = keysOf(command);
-      const isolated =
-        ALLOWED_COMMANDS.has(name) &&
-        (name === 'time' || keys.length > 0) &&
-        keys.every((key) => key.startsWith(`${TEST_NAMESPACE}:`));
-      if (!isolated) {
+      // The shared, offline-tested command rules (`validateUpstashCommand`): every key of
+      // DEL/EXISTS and the declared EVAL keys inside `nicode:test:`, allowlisted commands,
+      // control keys only for this test's exact scope (SET with a bounded expiry).
+      let name: string;
+      let keys: string[];
+      try {
+        ({ name, keys } = validateUpstashCommand(init?.body, {
+          namespace: TEST_NAMESPACE,
+          allowedCommands: ALLOWED_COMMANDS,
+          controlScope: () => scope.current,
+        }));
+      } catch (error) {
         net.violations++;
-        throw new IsolationViolation('Refused a Redis command outside the test namespace');
+        const refusal =
+          error instanceof LiveNetworkRefusedError ? error.refusal : 'invalid-command';
+        throw new IsolationViolation(
+          `Refused a Redis command outside the test namespace (${refusal})`,
+        );
       }
-      if (checkControlKeyCommand(name, command, keys, scope.current)) {
-        net.violations++;
-        throw new IsolationViolation('Refused a control-key command outside this test scope');
-      }
-      for (const key of keys) net.keys.add(key);
+      for (const key of keys) net.keys.add(key); // only after validation
       const kind: Kind = keys.some((key) => key.includes(':quota:chat:global:count:'))
         ? 'admission'
         : keys.some((key) => key.includes(':quota:chat:'))
@@ -652,28 +647,6 @@ describe('/api/chat live: isolation', () => {
     expect(net.calls.length).toBe(callsBefore); // refused before any request was sent
     net.violations = 0; // the probe was deliberate
   });
-
-  it('refuses every control key but this test scope, and a control-key SET without expiry', async () => {
-    const callsBefore = net.calls.length;
-    const redis = getRedisClient();
-    const others = [
-      'nicode:test:control:chat',
-      `${TEST_NAMESPACE}:r000000000000:control:chat`, // another execution's scope
-    ];
-    for (const key of others) {
-      await expect(setup(() => redis.set(key, 'enabled', { ex: 60 }))).rejects.toThrow(
-        /outside this test scope/,
-      );
-    }
-    await expect(
-      setup(() => redis.set('nicode:production:control:chat', 'enabled', { ex: 60 })),
-    ).rejects.toThrow(/outside the test namespace/);
-    await expect(setup(() => redis.set(testControlKey(scope.current), 'enabled'))).rejects.toThrow(
-      /outside this test scope/,
-    );
-    expect(net.calls.length).toBe(callsBefore); // nothing was sent
-    net.violations = 0; // the probes were deliberate
-  });
 });
 
 describe('/api/chat live: emergency switch (Task 3.6.2)', () => {
@@ -701,9 +674,9 @@ describe('/api/chat live: emergency switch (Task 3.6.2)', () => {
         expectRejectedBeforeProvider(sample);
         expectQuotaStages(sample, { admission: true, reservation: false });
       }
-      expect(await setup(() => getRedisClient().get<string>(testControlKey(scope.current)))).toBe(
-        value,
-      ); // the route never writes the switch
+      // The route never writes the switch. (These values are not JSON, so the deserializing
+      // GET returns them unchanged; JSON-like values are covered in the script suites.)
+      expect(await setup(() => getRedisClient().get(testControlKey(scope.current)))).toBe(value);
     },
   );
 

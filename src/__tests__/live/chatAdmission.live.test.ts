@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { Redis } from '@upstash/redis';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createUpstashLiveFetch,
@@ -135,6 +136,22 @@ async function load() {
   if (quota.getChatControlKey() !== controlKey) throw new Error('control key outside the scope');
   const setSwitch = (value: string) =>
     redis.set(controlKey, value, { ex: TEST_CONTROL_KEY_TTL_SECONDS });
+  /**
+   * Test-only raw reader (`automaticDeserialization: false`): the shared client JSON-parses GET
+   * replies (@upstash/redis 1.41.1 `parseResponse`: stored "true" → true, "1" → 1), so exact
+   * stored strings are compared through this one. Same credentials and the same guarded fetch;
+   * the production client is unchanged.
+   */
+  const rawRedis = new Redis({
+    url: process.env.UPSTASH_REDIS_REST_URL?.trim() ?? '',
+    token: process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ?? '',
+    automaticDeserialization: false,
+    // As in `redis/client.ts`: single commands only (the guard refuses /pipeline).
+    retry: false,
+    enableAutoPipelining: false,
+    enableTelemetry: false,
+  });
+  const rawGet = (key: string): Promise<unknown> => rawRedis.get(key);
   const global = { minute: minuteKey(globalBase), day: (day: number) => dayKey(globalBase, day) };
 
   const simDay = utcDay(await redisNowMs()) + 2;
@@ -166,6 +183,7 @@ async function load() {
     visitorKeys,
     controlKey,
     setSwitch,
+    rawGet,
     global,
     sim,
     simAdmit,
@@ -779,9 +797,14 @@ describe('emergency switch in the admission script (live Upstash, Task 3.6.2)', 
     expect(await t.redis.get(t.controlKey)).toBe(state === 'disabled' ? 'disabled' : null);
   });
 
-  it.each(['Enabled', 'enabled ', 'true'])(
+  // [stored string, what the shared (deserializing) client's GET returns for it]
+  it.each([
+    ['Enabled', 'Enabled'],
+    ['enabled ', 'enabled '],
+    ['true', true], // JSON-decoded by @upstash/redis; Lua still sees the string "true"
+  ] as const)(
     'the invalid value %j fails closed (invalid-switch); the value is left as it was',
-    async (value) => {
+    async (value, decoded) => {
       const t = await load();
       await t.setSwitch(value);
       const subject = anon();
@@ -790,7 +813,8 @@ describe('emergency switch in the admission script (live Upstash, Task 3.6.2)', 
         errorKind: 'invalid-switch',
       });
       await nothingWritten(t, subject);
-      expect(await t.redis.get(t.controlKey)).toBe(value);
+      expect(await t.rawGet(t.controlKey)).toBe(value); // the exact stored string
+      expect(await t.redis.get(t.controlKey)).toBe(decoded);
       const ttl = await t.redis.ttl(t.controlKey);
       expect(ttl).toBeGreaterThan(0); // still the test's safety expiry: never made persistent
     },

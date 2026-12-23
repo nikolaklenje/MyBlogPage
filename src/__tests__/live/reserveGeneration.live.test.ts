@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { Redis } from '@upstash/redis';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createUpstashLiveFetch,
@@ -135,6 +136,22 @@ async function load() {
   if (quota.getChatControlKey() !== controlKey) throw new Error('control key outside the scope');
   const setSwitch = (value: string) =>
     redis.set(controlKey, value, { ex: TEST_CONTROL_KEY_TTL_SECONDS });
+  /**
+   * Test-only raw reader (`automaticDeserialization: false`): the shared client JSON-parses GET
+   * replies (@upstash/redis 1.41.1 `parseResponse`: stored "true" → true, "1" → 1), so exact
+   * stored strings are compared through this one. Same credentials and the same guarded fetch;
+   * the production client is unchanged.
+   */
+  const rawRedis = new Redis({
+    url: process.env.UPSTASH_REDIS_REST_URL?.trim() ?? '',
+    token: process.env.UPSTASH_REDIS_REST_TOKEN?.trim() ?? '',
+    automaticDeserialization: false,
+    // As in `redis/client.ts`: single commands only (the guard refuses /pipeline).
+    retry: false,
+    enableAutoPipelining: false,
+    enableTelemetry: false,
+  });
+  const rawGet = (key: string): Promise<unknown> => rawRedis.get(key);
 
   const simDay = utcDay(await redisNowMs()) + 2;
   const sim = { day: simDay, noon: simDay * DAY_MS + 12 * HOUR_MS, start: simDay * DAY_MS };
@@ -185,6 +202,7 @@ async function load() {
     visitorKeys,
     controlKey,
     setSwitch,
+    rawGet,
     gen,
     count,
     sim,
@@ -723,9 +741,14 @@ describe('emergency switch in the reservation script (live Upstash, Task 3.6.2)'
     expect(await t.redis.get(t.controlKey)).toBe(state === 'disabled' ? 'disabled' : null);
   });
 
-  it.each(['ENABLED', ' enabled', '1'])(
+  // [stored string, what the shared (deserializing) client's GET returns for it]
+  it.each([
+    ['ENABLED', 'ENABLED'],
+    [' enabled', ' enabled'],
+    ['1', 1], // JSON-decoded by @upstash/redis; Lua still sees the string "1"
+  ] as const)(
     'the invalid value %j fails closed (invalid-switch) and writes nothing',
-    async (value) => {
+    async (value, decoded) => {
       const t = await load();
       await t.setSwitch(value);
       const subject = anon();
@@ -734,7 +757,8 @@ describe('emergency switch in the reservation script (live Upstash, Task 3.6.2)'
         errorKind: 'invalid-switch',
       });
       expect(await t.redis.exists(...t.counterKeys(subject))).toBe(0);
-      expect(await t.redis.get(t.controlKey)).toBe(value);
+      expect(await t.rawGet(t.controlKey)).toBe(value); // the exact stored string
+      expect(await t.redis.get(t.controlKey)).toBe(decoded);
     },
   );
 

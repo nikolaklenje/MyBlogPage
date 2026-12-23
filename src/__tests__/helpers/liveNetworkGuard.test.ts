@@ -1,3 +1,4 @@
+import { Redis } from '@upstash/redis';
 import { describe, expect, it, vi } from 'vitest';
 import {
   checkControlKeyCommand,
@@ -9,6 +10,7 @@ import {
   LiveNetworkRefusedError,
   TEST_CONTROL_KEY_TTL_SECONDS,
   testControlKey,
+  validateUpstashCommand,
   type LiveNetworkRefusal,
 } from '@/__tests__/helpers/liveNetworkGuard';
 import { installFakeUpstash, noScriptResponse } from '@/__tests__/helpers/fakeUpstash';
@@ -540,4 +542,197 @@ describe('emergency-switch control keys (Task 3.6.2): only the current random sc
       checkControlKeyCommand('zadd', ['zadd', `${SCOPE}:quota:x`], [`${SCOPE}:quota:x`], undefined),
     ).toBeUndefined();
   });
+});
+
+describe('every key of a command is validated (PR #81 review: multi-key commands)', () => {
+  const SCOPE = 'nicode:test:q0123456789ab';
+  const OWN_CONTROL = `${SCOPE}:control:chat`;
+  const OWN_QUOTA = `${SCOPE}:quota:chat:anon:x:min`;
+  const OWN_DAY = `${SCOPE}:quota:chat:anon:x:day:2026-12-23`;
+  const RULES = {
+    namespace: NS,
+    allowedCommands: new Set([...ALLOWED, 'set', 'zadd', 'ttl', 'pttl']),
+    controlScope: () => SCOPE,
+  };
+  const FOREIGN = [
+    ['production switch', 'nicode:production:control:chat', 'key-outside-namespace'],
+    ['preview switch', 'nicode:preview:control:chat', 'key-outside-namespace'],
+    ['development switch', 'nicode:development:control:chat', 'key-outside-namespace'],
+    ['bare test switch', 'nicode:test:control:chat', 'control-key-outside-scope'],
+    [
+      "another execution's switch",
+      'nicode:test:q0123456789ac:control:chat',
+      'control-key-outside-scope',
+    ],
+  ] as const;
+
+  /** A guard whose downstream is a mock: even a guard regression could not reach a network. */
+  function mocked() {
+    const forward = vi.fn<typeof fetch>(async () => new Response('{"result":1}'));
+    const guard = createUpstashLiveFetch({ restUrl: REST, forward, ...RULES });
+    return { forward, guard, send: (body: unknown) => guard.send(REST, command(body)) };
+  }
+
+  const positions = (foreign: string) =>
+    [
+      ['first', [foreign, OWN_QUOTA, OWN_CONTROL]],
+      ['middle', [OWN_QUOTA, foreign, OWN_CONTROL]],
+      ['last', [OWN_QUOTA, OWN_CONTROL, foreign]],
+    ] as const;
+
+  describe.each(FOREIGN)('%s', (_label, foreign, expected) => {
+    it.each(['del', 'exists'])(
+      'multi-key %s: refused in first, middle and last position; nothing forwarded or recorded',
+      async (name) => {
+        const { send, forward, guard } = mocked();
+        for (const [, keys] of positions(foreign)) {
+          expect(await refusal(() => send([name, ...keys]))).toBe(expected);
+        }
+        expect(forward).not.toHaveBeenCalled();
+        expect(guard.keys.size).toBe(0); // not even the valid keys of a refused command
+      },
+    );
+
+    it.each(['evalsha', 'eval'])(
+      '%s: refused wherever it sits among the declared keys; nothing forwarded or recorded',
+      async (name) => {
+        const { send, forward, guard } = mocked();
+        const own = Array.from({ length: 9 }, (_, i) => `${SCOPE}:quota:chat:k${i}`);
+        for (const index of [0, 4, 8]) {
+          const keys = own.map((key, i) => (i === index ? foreign : key));
+          expect(await refusal(() => send([name, 'sha', 9, ...keys, 'arg']))).toBe(expected);
+        }
+        expect(forward).not.toHaveBeenCalled();
+        expect(guard.keys.size).toBe(0);
+      },
+    );
+  });
+
+  it('the same keys, all in scope, are forwarded and recorded exactly', async () => {
+    const { send, forward, guard } = mocked();
+    await send(['del', OWN_QUOTA, OWN_DAY, OWN_CONTROL]);
+    await send(['exists', OWN_QUOTA, OWN_DAY]);
+    expect(forward).toHaveBeenCalledTimes(2);
+    expect([...guard.keys].sort()).toEqual([OWN_CONTROL, OWN_DAY, OWN_QUOTA].sort());
+  });
+
+  it('EVAL arguments after the declared keys are not keys (the declared count decides)', () => {
+    const keys = Array.from({ length: 9 }, (_, i) => `${SCOPE}:quota:chat:k${i}`);
+    expect(
+      validateUpstashCommand(
+        JSON.stringify(['evalsha', 'sha', 9, ...keys, 'nicode:production:control:chat']),
+        RULES,
+      ),
+    ).toEqual({ name: 'evalsha', keys });
+  });
+
+  it.each([
+    ['a count above the array', ['evalsha', 'sha', 10, OWN_QUOTA]],
+    ['a negative count', ['evalsha', 'sha', -1, OWN_QUOTA]],
+    ['a fractional count', ['evalsha', 'sha', 1.5, OWN_QUOTA]],
+    ['a non-numeric count', ['eval', 'return 1', 'x', OWN_QUOTA]],
+    ['no keys at all', ['eval', 'return 1', 0]],
+    ['DEL without keys', ['del']],
+  ])('refuses %s (invalid-command)', async (_l, body) => {
+    const { send, forward, guard } = mocked();
+    expect(await refusal(() => send(body))).toBe('invalid-command');
+    expect(forward).not.toHaveBeenCalled();
+    expect(guard.keys.size).toBe(0);
+  });
+
+  it.each([
+    ['non-JSON', 'not json'],
+    ['a JSON object', { 0: 'get', 1: OWN_QUOTA }],
+    ['an empty array', []],
+    ['a non-string command name', [42, OWN_QUOTA]],
+  ])('refuses a malformed payload: %s', async (_l, body) => {
+    const { send, forward } = mocked();
+    const raw = typeof body === 'string' ? body : JSON.stringify(body);
+    expect(await refusal(() => send(raw))).toBe('invalid-command');
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  it('refuses a missing body', () => {
+    expect(() => validateUpstashCommand(undefined, RULES)).toThrow(LiveNetworkRefusedError);
+  });
+
+  it.each(['flushall', 'flushdb', 'scan', 'keys', 'mset', 'unlink', 'rename', 'copy'])(
+    'refuses the unexpected command %s',
+    async (name) => {
+      const { send, forward } = mocked();
+      expect(await refusal(() => send([name, OWN_QUOTA, OWN_DAY]))).toBe('command-not-allowed');
+      expect(forward).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('@upstash/redis GET deserialization of switch values (PR #81 review)', () => {
+  // The real SDK over the guard, downstream a mock in-memory store: no network. Shows why the
+  // live suites compare exact stored strings with a raw (`automaticDeserialization: false`)
+  // client: the default client JSON-decodes replies, while Lua compares the stored string.
+  const SCOPE = 'nicode:test:adm0123456789ab';
+  const KEY = `${SCOPE}:control:chat`;
+
+  async function withStore(work: (clients: { redis: Redis; raw: Redis }) => Promise<void>) {
+    const store = new Map<string, string>();
+    const sentValues: unknown[] = [];
+    const forward = vi.fn<typeof fetch>(async (_input, init) => {
+      const [name, key, value] = JSON.parse(String(init?.body)) as [string, string, unknown];
+      if (name === 'set') {
+        sentValues.push(value);
+        store.set(key, String(value));
+        return new Response(JSON.stringify({ result: 'OK' }));
+      }
+      return new Response(JSON.stringify({ result: store.get(key) ?? null }));
+    });
+    const guard = createUpstashLiveFetch({
+      restUrl: REST,
+      namespace: NS,
+      allowedCommands: new Set(['get', 'set']),
+      controlScope: () => SCOPE,
+      forward,
+    });
+    vi.stubGlobal(
+      'fetch',
+      async (input: unknown, init?: RequestInit) => (await guard.send(input, init)).response,
+    );
+    try {
+      // The production client's transport options (`redis/client.ts`): single commands only.
+      const options = {
+        url: REST,
+        token: TOKEN,
+        retry: false,
+        enableAutoPipelining: false,
+        enableTelemetry: false,
+      } as const;
+      await work({
+        redis: new Redis(options),
+        raw: new Redis({ ...options, automaticDeserialization: false }),
+      });
+      // SET always sends the string itself (never JSON-encoded): what Lua compares.
+      expect(sentValues.every((value) => typeof value === 'string')).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+
+  it.each([
+    ['true', true],
+    ['1', 1],
+    ['enabled', 'enabled'],
+    ['disabled', 'disabled'],
+    ['Enabled', 'Enabled'],
+    [' enabled', ' enabled'],
+    ['enabled ', 'enabled '],
+    ['ENABLED', 'ENABLED'],
+  ] as const)(
+    'stored %j: default GET → %j; raw GET → the exact string',
+    async (stored, decoded) => {
+      await withStore(async ({ redis, raw }) => {
+        await redis.set(KEY, stored, { ex: 60 });
+        expect(await redis.get(KEY)).toBe(decoded);
+        expect(await raw.get(KEY)).toBe(stored);
+      });
+    },
+  );
 });

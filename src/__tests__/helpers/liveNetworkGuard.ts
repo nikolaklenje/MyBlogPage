@@ -198,6 +198,43 @@ function hasBoundedExpiry(options: readonly unknown[]): boolean {
   return Number.isSafeInteger(amount) && amount > 0 && seconds <= TEST_CONTROL_KEY_TTL_SECONDS;
 }
 
+/** The command rules shared by `createUpstashLiveFetch` and suites with their own transport. */
+export type UpstashCommandRules = {
+  /** Every key must start with `${namespace}:`. */
+  namespace: string;
+  allowedCommands: ReadonlySet<string>;
+  /**
+   * The current test's exact random scope, read per command. Without it, every command that
+   * names a control key is refused (`control-key-outside-scope`).
+   */
+  controlScope?: () => string | undefined;
+};
+
+/**
+ * Validates one Redis REST command body (a JSON array) against the rules and returns its name
+ * and EVERY key it names: all keys of DEL / EXISTS, the declared KEYS of EVAL / EVALSHA (count
+ * checked), the key of any other allowlisted command. Throws `LiveNetworkRefusedError` for a
+ * malformed body, an unlisted command, a key outside the namespace, or a control-key violation.
+ * Pure — nothing is sent or recorded — so suites with their own fetch hook (`chatRoute.live`,
+ * `chatQuota.live`) use exactly the logic the guard tests cover, before forwarding anything.
+ */
+export function validateUpstashCommand(body: unknown, rules: UpstashCommandRules): UpstashCommand {
+  const { name, raw } = parseCommand(body);
+  if (!rules.allowedCommands.has(name)) {
+    throw new LiveNetworkRefusedError('command-not-allowed');
+  }
+  const commandKeyList = commandKeys(name, raw);
+  if (name !== 'time' && commandKeyList.length === 0) {
+    throw new LiveNetworkRefusedError('invalid-command');
+  }
+  if (!commandKeyList.every((key) => key.startsWith(`${rules.namespace}:`))) {
+    throw new LiveNetworkRefusedError('key-outside-namespace');
+  }
+  const controlRefusal = checkControlKeyCommand(name, raw, commandKeyList, rules.controlScope?.());
+  if (controlRefusal) throw new LiveNetworkRefusedError(controlRefusal);
+  return { name, keys: commandKeyList };
+}
+
 export function createUpstashLiveFetch(options: {
   restUrl: string;
   namespace: string;
@@ -215,7 +252,6 @@ export function createUpstashLiveFetch(options: {
   }
   // The Redis client posts single commands to its base URL exactly (trailing slash removed).
   const commandPath = base.pathname;
-  const prefix = `${options.namespace}:`;
   /** Every key a forwarded command named — the exact set the suite deletes in cleanup. */
   const keys = new Set<string>();
 
@@ -230,27 +266,10 @@ export function createUpstashLiveFetch(options: {
       throw new LiveNetworkRefusedError('unexpected-endpoint');
     }
     if (init?.method !== 'POST') throw new LiveNetworkRefusedError('unexpected-method');
-    const { name, raw } = parseCommand(init.body);
-    if (!options.allowedCommands.has(name)) {
-      throw new LiveNetworkRefusedError('command-not-allowed');
-    }
-    const commandKeyList = commandKeys(name, raw);
-    if (name !== 'time' && commandKeyList.length === 0) {
-      throw new LiveNetworkRefusedError('invalid-command');
-    }
-    if (!commandKeyList.every((key) => key.startsWith(prefix))) {
-      throw new LiveNetworkRefusedError('key-outside-namespace');
-    }
-    const controlRefusal = checkControlKeyCommand(
-      name,
-      raw,
-      commandKeyList,
-      options.controlScope?.(),
-    );
-    if (controlRefusal) throw new LiveNetworkRefusedError(controlRefusal);
-    for (const key of commandKeyList) keys.add(key);
+    const command = validateUpstashCommand(init.body, options);
+    for (const key of command.keys) keys.add(key); // only after every check passed
     const response = await options.forward(url.href, { ...init, redirect: 'error' });
-    return { command: { name, keys: commandKeyList }, response };
+    return { command, response };
   }
 
   return { send, keys: keys as ReadonlySet<string> };
