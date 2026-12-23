@@ -15,9 +15,9 @@ The working document for AI chat sessions: where the project stands, what is ope
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are complete.
 - **Done in Phase 3:** Tasks 3.1–3.5. **Task 3.5 (global abuse protection) is complete**, merged through PR #78.
-- **Next task:** 3.6 — application-level spend limit and emergency disable switch. **Not started; needs a reviewed and approved approach first.**
+- **In progress:** 3.6 — application-level spend limit and emergency disable switch. Approach approved for incremental delivery (Session 39); **3.6.1 (pricing and cost estimates) implemented, pending review**. Next: 3.6.2, after that review.
 - **`/api/chat` is development-only** (404 outside `NODE_ENV=development`) until Task 3.6 and the launch checklist below are done.
-- **Latest validation** (Session 36, PR #78): `yarn test` 854/854; `yarn test:live` with Gemini disabled 119 passed, 9 skipped; the one authorized live Gemini run (Session 35) passed within its budget. Details in the [Phase 3 archive](docs/ai-chat/archive/phase-3.md).
+- **Latest validation** (Session 39, 3.6.1, offline only): `yarn test` 902/902, `tsc` clean. Last live validation (Session 36, PR #78): `yarn test:live` with Gemini disabled 119 passed, 9 skipped; the one authorized live Gemini run (Session 35) passed within its budget. Details in the [Phase 3 archive](docs/ai-chat/archive/phase-3.md).
 
 ## Completed milestones
 
@@ -48,15 +48,26 @@ Summary only; see [ARCHITECTURE.md](docs/ai-chat/ARCHITECTURE.md) for the full l
 
 ## Outstanding work
 
-### Next: Task 3.6 (pending approval)
+### Task 3.6 (in progress)
 
-Spend control and the emergency disable switch (roadmap Phase 3, item 10). Inputs already identified in earlier sessions — not decisions:
+Spend control and the emergency disable switch (roadmap Phase 3, item 10). **Approved direction** (Session 39; each sub-task is reviewed before the next):
 
-- Keep four things distinct: application quota reservations, estimated/reserved cost, provider-reported usage, and actual provider billing ([ARCHITECTURE G](docs/ai-chat/ARCHITECTURE.md#cost-and-billing)).
-- Per [Gemini billing](https://ai.google.dev/gemini-api/docs/billing) (verified 2026-12-18), charges depend on how a request ends: 4xx/5xx errors are not billed but count against quota; a stream cancelled after its first chunk may be billed up to the last delivered chunk; reported usage can include unbilled prompt tokens.
-- **Aborted and timed-out generations end without final usage**; that establishes neither whether nor how much they were billed. How to account for them is open.
-- Price basis recorded in Session 28: $0.30 / 1M input, $2.50 / 1M output including thinking (re-verify).
-- Provider-side backstops to consider: prepaid balance, Google's experimental project spend cap, separate Gemini projects per environment.
+- Reserve estimated cost = preflight input tokens × input price + tier max output × output price, in **integer nano-USD**, atomically inside `reserveGeneration` (visitor + global generation + money together).
+- Advisory spending check before token counting (in `admitTokenCount`), like ADR-12.
+- Redis emergency switch checked in **both** scripts; a **missing switch means disabled**; emergency shutdown → generic 503 (no Retry-After); spent budget → existing 503 `capacity_exhausted`.
+- No refunds (success, failure, cancellation, timeout); provider-reported usage for observability only; typed server-side policy constants.
+- Proposed daily budget **$0.25 per environment** — not yet implemented or configured.
+
+Sub-tasks: **3.6.1** pricing and cost estimates (done, pending review) → 3.6.2 emergency switch → 3.6.3 spend reservation + advisory check → 3.6.4 cost observability → 3.6.5 verification and runbook.
+
+To evaluate in later sub-tasks (not implemented):
+
+1. **3.6.3:** a missing spending counter must not silently reset the budget when today's global generation counter shows earlier reservations — evaluate fail-closed behaviour and a safe first-deployment initialization.
+2. The switch blocks new reservations only; already-admitted requests may still start or finish generating (streams ≤ 60 s).
+3. Monetary reservations enforce an internal **estimated**-cost budget; they do not guarantee actual Google billing ([ARCHITECTURE G](docs/ai-chat/ARCHITECTURE.md#cost-and-billing): failed requests unbilled, cancellations after the first chunk may be billed, reported usage ≠ billed usage, missing usage establishes nothing).
+4. Provider-side billing configuration (prepay balance without auto-reload, the experimental project spend cap, separate projects per environment) remains an operator decision before launch.
+5. Stale comments to fix when the route is next touched (3.6.2): `chat.ts` abort/billing comment (lines ~89–92) and "may still bill a failed call" (~192–193); `tokenCount.ts` "not yet used by `/api/chat`"; `chatContract.ts` session reference now in the archive.
+6. `maxDuration` for `/api/chat` must exceed the 60 s stream timeout, or a killed function writes no completion log.
 
 ### Launch blockers (before `/api/chat` leaves development)
 
@@ -95,7 +106,7 @@ Spend control and the emergency disable switch (roadmap Phase 3, item 10). Input
 
 ## Recent sessions
 
-Full reports for Sessions 1–36 are in the archives; only Session 37 lives here in full.
+Full reports for Sessions 1–36 are in the archives; Sessions 37–39 live here in full.
 
 - **Session 33 (2026-12-17, Task 3.5.4, PR #77):** both global protections integrated into `/api/chat`; 503 `capacity_exhausted`; compatibility path removed. [Report](docs/ai-chat/archive/phase-3.md#2026-12-17--session-33-task-354-global-abuse-protection-integrated-into-apichat)
 - **Session 34 (2026-12-18, PR #77 follow-ups):** per-execution Redis scope for the Gemini live suite; NOSCRIPT-tolerant stage assertions. [Report](docs/ai-chat/archive/phase-3.md#2026-12-18--session-34-pr-77-review-follow-ups)
@@ -122,12 +133,23 @@ Documentation only; historical session reports untouched.
 - **Accuracy:** ADR-10 (only requests that pass count admission are counted) and ADR-16 (one schema and message; `retryAfterSeconds` varies; no stage field); the same wording fixed in ARCHITECTURE F. Bot protection stays a pre-launch decision, with nothing approved.
 - **Validation:** 36/36 sessions byte-identical; links and anchors resolve; statements checked against the source; Prettier passes; only Markdown files changed.
 
+### 2026-12-23 — Session 39 (Task 3.6 approach; Task 3.6.1 pricing and cost estimates)
+
+Branch `feature/ai-chat-pricing` (from `dev` at `0c5393f`). Not committed; pending review.
+
+- **Approach:** the Task 3.6 proposal (research, cost model, architecture) was reviewed and approved for incremental delivery; the direction and the points deferred to later sub-tasks are under [Outstanding work](#task-36-in-progress).
+- **Pricing verified 2026-12-23** ([pricing](https://aistudio.google.com/docs/pricing), [model page](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite); `ai.google.dev` now redirects there): Standard paid tier `gemini-3.5-flash-lite` input $0.30 / 1M, cached input $0.03 / 1M, output $2.50 / 1M "including thinking tokens"; no context tiers; no announced price change. Billing rules re-read ([billing](https://aistudio.google.com/docs/billing)): unchanged from Session 38; the page names only "GetTokens" as unbilled, so `countTokens` stays unpriced. Prepay at $0 → HTTP 402 (≈10 min latency); project spend cap is experimental (≈10 min latency).
+- **New [`pricing.ts`](src/library/ai/pricing.ts)** (pure, server-only, no I/O or logging): `CHAT_MODEL_PRICING` in **nano-USD per token** (300 / 30 / 2,500), whose `model` must `satisfies typeof CHAT_MODEL_ID` — changing the pinned model fails type checking until prices are reviewed. `estimateReservedCostNanoUsd(inputTokens, maxOutputTokens)` (positive safe integers, standard input rate, no cache discount), `maxReservedCostNanoUsd(limits)` (anonymous 2,450,000; authenticated 4,900,000), `estimateUsageCostNanoUsd(usage)` (an estimate from reported usage, not billing).
+- **Calculation decisions:** every invalid or unavailable input → `undefined`, never 0. Ceiling `MAX_COST_NANO_USD` = 10^13 (exact under Lua's `%.14g`), checked before each multiplication and on the sum, so all arithmetic is exact. Usage: uncached = `inputTokens − cacheReadTokens` (cached priced once, at the cached rate); `outputTokens` already includes reasoning, so `reasoningTokens` is never added; missing cache-read metadata → standard rate (conservative); cached > total, or any negative / fractional / non-finite / unsafe count → `undefined`; reported zeros → 0. Nonzero `cacheWriteTokens` → `undefined`: no write price exists for this model and `@ai-sdk/google` 4.0.125 never reports writes (`cacheWrite: undefined`), so an estimate would silently omit an unknown charge.
+- **No behaviour change:** nothing imports the module yet; route, scripts, policies and frontend untouched.
+- **Validation:** `pricing.test.ts` 48/48 (hand-computed expectations, ceiling boundaries, overflow, invalid values, a compile-time model check, and a grid invariant that a usage estimate never exceeds its reservation); `yarn test` 31 files, 902/902 (854 before + 48); `npx tsc --noEmit` clean; Prettier on the two new files and this document passes; `git diff --check` clean. `yarn lint` fails as before (`next lint` removed in Next 16; known debt). `yarn build` **not run**: static generation of `/ai-news` calls `newsdata.io` with the local `NEWSDATA_API_KEY`, and `postbuild` regenerates sitemap files; the new module is imported by no page, and `tsc` covers its types. No live tests, no Gemini requests.
+
 ---
 
 ## Next session — exact starting point
 
-1. Read this file, then roadmap Phase 3 item 10, then the relevant code (`src/pages/api/chat.ts`, `src/library/rateLimit/`, the completion log).
-2. Propose an approach for **Task 3.6** (spend limit + emergency switch) for review. Do not implement before approval.
+1. Review Task 3.6.1 (`src/library/ai/pricing.ts`, `pricing.test.ts`) on `feature/ai-chat-pricing`; commit/PR only after approval.
+2. Then propose **Task 3.6.2** (Redis emergency switch in both scripts, missing = disabled, generic 503; `fakeUpstash.ts` key-count refactor; stale-comment fixes) for review. Do not implement before approval.
 
 ## Maintaining this document
 
