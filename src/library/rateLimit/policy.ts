@@ -121,8 +121,10 @@ export const CHAT_GLOBAL_POLICY = {
  * = 100 the budget binds first for large authenticated requests. One authenticated visitor's
  * full daily quota (30 × 4,900,000) reserves at most 59 % of it. A changed budget applies from
  * the next reservation (the ledger records money spent, not money left). Changing PRICES or token
- * caps mid-day is different: the ledger's plausibility bounds would no longer match and the day
- * fails closed — deploy those at the start of a UTC day (ARCHITECTURE.md, spending rollout).
+ * caps mid-day is different: they also set the ledger's plausibility bounds, so today's existing
+ * ledger CAN fall outside the new bounds and fail the rest of the day closed (whether it does
+ * depends on what was reserved so far) — deploy those at the start of a UTC day (ARCHITECTURE.md,
+ * spending rollout).
  */
 export const CHAT_SPEND_POLICY = {
   dailyBudgetNanoUsd: 250_000_000,

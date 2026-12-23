@@ -46,7 +46,6 @@ const ALLOWED = new Set([
   'time',
   'get',
   'set',
-  'zadd',
   'zcard',
   'zcount',
   'zrange',
@@ -55,6 +54,13 @@ const ALLOWED = new Set([
   'del',
   'exists',
 ]);
+
+/** Test fixture only: ZADD the (score, member) pairs, then EXPIRE if the key has no TTL. */
+const SEED_ZSET_SCRIPT = `
+for i = 2, #ARGV - 1, 2 do redis.call('ZADD', KEYS[1], ARGV[i], ARGV[i + 1]) end
+if redis.call('PTTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+return redis.call('ZCARD', KEYS[1])
+`;
 
 const scope = vi.hoisted(() => ({ current: 'nicode:test' }));
 vi.mock('@/library/rateLimit/keys', async (importOriginal) => {
@@ -196,6 +202,19 @@ async function load() {
   const ledger = (day: number) => rawGet(spend.day(day));
   const seed = { ex: 3_600 }; // seeds expire even if cleanup never ran
   /**
+   * Seeds sorted-set entries WITH a safety expiry in one atomic test-only script (EVAL is
+   * already allowed; the guard validates its one declared key), so an interrupted run cannot
+   * leave a persistent sorted set: there is no second HTTP request to miss. The expiry is set
+   * only if the key has none, so a minute log the script already PEXPIREd keeps its real TTL.
+   * Exact-key cleanup still deletes it. Also used for deliberately wrong-typed keys.
+   */
+  const seedZset = (key: string, entries: { score: number; member: string }[]) =>
+    redis.eval(
+      SEED_ZSET_SCRIPT,
+      [key],
+      [String(seed.ex), ...entries.flatMap(({ score, member }) => [String(score), member])],
+    );
+  /**
    * Seeds a generation day counter WITH its consistent ledger, as the script writes them
    * (default spend: `count` × the smallest reservation, always inside the plausibility bounds).
    * Seeding only the counter is the inconsistent state the script refuses ({15}).
@@ -260,6 +279,7 @@ async function load() {
     bounds,
     anonCost,
     count,
+    seedZset,
     sim,
     simReserve,
     simReserveAll,
@@ -330,9 +350,10 @@ describe('combined generation reservation script (live Upstash)', () => {
     const now = t.sim.noon;
     // Stored, never trimmed: exactly one window old, one window old minus 1 ms, 35 s and 0 s old.
     const scores = [now - W, now - W + 1, now - 35_000, now];
-    for (const [i, score] of scores.entries()) {
-      await t.redis.zadd(t.gen.minute, { score, member: `m${i}` });
-    }
+    await t.seedZset(
+      t.gen.minute,
+      scores.map((score, i) => ({ score, member: `m${i}` })),
+    );
     expect(await t.redis.zcard(t.gen.minute)).toBe(4); // stored
     const active = await t.redis.zcount(t.gen.minute, ...activeWindowBounds(now, W));
     expect(active).toBe(3); // the entry exactly one window old has expired
@@ -452,9 +473,10 @@ describe('combined generation reservation script (live Upstash)', () => {
       const t = await load();
       const subject = anon();
       expect((await t.simReserve(subject, t.sim.noon - 30_000)).outcome).toBe('reserved');
-      for (let i = 0; i < 10; i++) {
-        await t.redis.zadd(t.gen.minute, { score: t.sim.noon - 20_000 + i, member: `s${i}` });
-      }
+      await t.seedZset(
+        t.gen.minute,
+        Array.from({ length: 10 }, (_, i) => ({ score: t.sim.noon - 20_000 + i, member: `s${i}` })),
+      );
       const visitorBefore = await t.visitorState(subject, t.sim.day);
       const genBefore = await t.genState(t.sim.day);
 
@@ -490,9 +512,10 @@ describe('combined generation reservation script (live Upstash)', () => {
       const t = await load();
       const subject = user();
       for (let i = 0; i < 5; i++) await t.simReserve(subject, t.sim.noon + i); // visitor minute full
-      for (let i = 0; i < 10; i++) {
-        await t.redis.zadd(t.gen.minute, { score: t.sim.noon + 10 + i, member: `s${i}` });
-      }
+      await t.seedZset(
+        t.gen.minute,
+        Array.from({ length: 10 }, (_, i) => ({ score: t.sim.noon + 10 + i, member: `s${i}` })),
+      );
       await t.seedGen(t.sim.day, 100); // global day and minute full
       expect(await t.simReserve(subject, t.sim.noon + 100)).toMatchObject({
         outcome: 'visitor-limited',
@@ -549,9 +572,10 @@ describe('combined generation reservation script (live Upstash)', () => {
     it('Retry-After after a lowered limit: the blocking entry, for both minute logs', async () => {
       const t = await load();
       const t0 = t.sim.noon;
-      for (let i = 0; i < 15; i++) {
-        await t.redis.zadd(t.gen.minute, { score: t0 + i * 1_000, member: `g${i}` });
-      }
+      await t.seedZset(
+        t.gen.minute,
+        Array.from({ length: 15 }, (_, i) => ({ score: t0 + i * 1_000, member: `g${i}` })),
+      );
       // 15 live against 10: 6 must leave; the 6th oldest (t0 + 5 s) frees a slot at t0 + 65 s.
       expect(await t.simReserve(anon(), t0 + 15_000)).toMatchObject({
         outcome: 'capacity-limited',
@@ -562,12 +586,10 @@ describe('combined generation reservation script (live Upstash)', () => {
       expect((await t.simReserve(anon(), t0 + 65_000)).outcome).toBe('reserved');
 
       const subject = anon();
-      for (let i = 0; i < 4; i++) {
-        await t.redis.zadd(t.visitorKeys(subject).minute, {
-          score: t0 + 70_000 + i * 10_000,
-          member: `v${i}`,
-        });
-      }
+      await t.seedZset(
+        t.visitorKeys(subject).minute,
+        Array.from({ length: 4 }, (_, i) => ({ score: t0 + 70_000 + i * 10_000, member: `v${i}` })),
+      );
       // 4 live against anonymous 2: the 3rd oldest (t0 + 90 s) frees a slot at t0 + 150 s.
       expect(await t.simReserve(subject, t0 + 100_000)).toMatchObject({
         outcome: 'visitor-limited',
@@ -729,7 +751,7 @@ describe('combined generation reservation script (live Upstash)', () => {
       const t = await load();
       const subject = anon();
       await t.redis.set(t.gen.day(t.sim.day), '1', t.seed);
-      await t.redis.zadd(t.spend.day(t.sim.day), { score: 1, member: 'x' });
+      await t.seedZset(t.spend.day(t.sim.day), [{ score: 1, member: 'x' }]); // wrong type, bounded
       expect(await t.simReserve(subject, t.sim.noon)).toMatchObject({
         outcome: 'unavailable',
         errorKind: 'response',
@@ -744,7 +766,7 @@ describe('combined generation reservation script (live Upstash)', () => {
         const t = await load();
         const subject = anon();
         if (target === 'gen-day') {
-          await t.redis.zadd(t.gen.day(t.sim.day), { score: 1, member: 'x' });
+          await t.seedZset(t.gen.day(t.sim.day), [{ score: 1, member: 'x' }]); // wrong type, bounded
         } else {
           const key = target === 'gen-minute' ? t.gen.minute : t.visitorKeys(subject).minute;
           await t.redis.set(key, 'not-a-zset', t.seed);
@@ -789,7 +811,7 @@ describe('combined generation reservation script (live Upstash)', () => {
       const subject = anon();
       const keys = t.scriptKeys(subject);
       const id = randomUUID();
-      await t.redis.zadd(t.gen.minute, { score: t.sim.noon - 1_000, member: id });
+      await t.seedZset(t.gen.minute, [{ score: t.sim.noon - 1_000, member: id }]);
       expect(await t.redis.exists(t.visitorKeys(subject).minute)).toBe(0); // created by the script
 
       expect(await t.redis.eval(t.RESERVE_SCRIPT, keys, t.scriptArgs(t.sim.noon, id))).toEqual([

@@ -57,9 +57,14 @@ vi.mock('ai', async (importOriginal) => {
   };
 });
 
+// Mutable stand-in for CHAT_TIMEOUT (production values, restored before each test) so the
+// timeout scenario can use a millisecond budget instead of waiting 15 s.
+const PRODUCTION_TIMEOUT = { totalMs: 60_000, firstChunkMs: 15_000, chunkMs: 15_000 };
+const testTimeout = vi.hoisted(() => ({ totalMs: 60_000, firstChunkMs: 15_000, chunkMs: 15_000 }));
+
 vi.mock('@/library/ai/model', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/ai/model')>();
-  return { ...actual, getChatModel: vi.fn() };
+  return { ...actual, CHAT_TIMEOUT: testTimeout, getChatModel: vi.fn() };
 });
 
 const DAY_MS = 86_400_000;
@@ -100,6 +105,27 @@ function countingModel() {
   });
 }
 
+/**
+ * A provider that sends `chunks` and then never sends another byte or closes, so only a client
+ * disconnect or a configured timeout can end the request (deterministic: no race on timing).
+ * Records the provider abort signal.
+ */
+function stallingModel(chunks: unknown[], onSignal: (signal: AbortSignal | undefined) => void) {
+  return new MockLanguageModelV4({
+    doStream: async (options) => {
+      providerCalls++;
+      onSignal(options.abortSignal);
+      return {
+        stream: new ReadableStream<never>({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk as never);
+          },
+        }),
+      };
+    },
+  });
+}
+
 type RequestObserver = { closed: Promise<void>; handled: Promise<void> };
 let observeRequest: ((observer: RequestObserver) => void) | undefined;
 let upstash: FakeUpstash;
@@ -125,6 +151,7 @@ async function startServer() {
 }
 
 beforeEach(async () => {
+  Object.assign(testTimeout, PRODUCTION_TIMEOUT);
   resetFakeTokenCount();
   pinClockToWindowMiddle(); // sequential limiter counts must not cross a minute boundary
   vi.stubEnv('NODE_ENV', 'development');
@@ -212,6 +239,7 @@ const admissionLogs = (outcome?: string) =>
   logEntries('[chat] count admission').filter((e) => !outcome || e.outcome === outcome);
 const reservationLogs = (outcome?: string) =>
   logEntries('[chat] generation reservation').filter((e) => !outcome || e.outcome === outcome);
+const completionLogs = () => logEntries('[chat] completion');
 
 const keyBase = (subject: QuotaSubject) => getChatQuotaKeyBase(subject, SECRET) ?? 'missing';
 const todayKey = (subject: QuotaSubject) => dayKey(keyBase(subject), utcDay(redisNow));
@@ -580,6 +608,60 @@ describe('/api/chat spending budget (Task 3.6.3a, at the generation reservation)
     const outcome = await send();
     expect(outcome.body).toContain('"type":"error"');
     expect(ledger()).toBe(`${DEFAULT_ANON_COST}:1`);
+  });
+
+  it('no refund: a client disconnect after the reservation keeps the reserved cost', async () => {
+    let modelSignal: AbortSignal | undefined;
+    getChatModel.mockImplementation(() =>
+      stallingModel(
+        [
+          { type: 'stream-start', warnings: [] },
+          { type: 'text-start', id: 't1' },
+          { type: 'text-delta', id: 't1', delta: 'Hel' },
+        ],
+        (signal) => (modelSignal = signal),
+      ),
+    );
+    const client = new AbortController();
+
+    const res = await postChat({ signal: client.signal });
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    await reader.read(); // streaming: the reservation has succeeded and the provider is running
+    expect(reservationLogs()).toEqual([expect.objectContaining({ outcome: 'reserved' })]);
+    expect(ledger()).toBe(`${DEFAULT_ANON_COST}:1`);
+
+    client.abort();
+    await reader.cancel().catch(() => {});
+    await vi.waitFor(() => expect(completionLogs()).toHaveLength(1));
+
+    expect(completionLogs()[0]).toMatchObject({ outcome: 'aborted' }); // existing behaviour
+    await vi.waitFor(() => expect(modelSignal?.aborted).toBe(true)); // provider request cancelled
+    expect(providerCalls).toBe(1);
+    expect(upstash.quotaCalls()).toHaveLength(1); // one reservation, never a second
+    expect([day(genDay()), ledger(), dailyCount(ANON_A)]).toEqual([
+      1,
+      `${DEFAULT_ANON_COST}:1`, // the exact reserved amount, not refunded or reconciled
+      1,
+    ]);
+  });
+
+  it('no refund: a provider timeout after the reservation keeps the reserved cost', async () => {
+    Object.assign(testTimeout, { totalMs: 10_000, firstChunkMs: 50, chunkMs: 10_000 });
+    let modelSignal: AbortSignal | undefined;
+    getChatModel.mockImplementation(() => stallingModel([], (signal) => (modelSignal = signal)));
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_000, durationMs: 1 });
+
+    const outcome = await send(); // resolves only because the first-chunk timeout ends the stream
+
+    expect(outcome.status).toBe(200);
+    expect(outcome.body).toContain('"type":"error"'); // the generic timeout chunk (existing)
+    expect(completionLogs()).toEqual([expect.objectContaining({ outcome: 'timed-out' })]);
+    expect((modelSignal?.reason as Error | undefined)?.name).toBe('TimeoutError');
+    expect(reservationLogs()).toEqual([expect.objectContaining({ outcome: 'reserved' })]);
+    expect(providerCalls).toBe(1);
+    expect(upstash.quotaCalls()).toHaveLength(1);
+    expect([day(genDay()), ledger(), dailyCount(ANON_A)]).toEqual([1, '2450000:1', 1]);
   });
 
   it('a 413 (over the input budget) never reaches the ledger', async () => {

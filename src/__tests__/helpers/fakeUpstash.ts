@@ -309,7 +309,7 @@ export function installFakeUpstash() {
     quota.days.set(visitorDayKey, used + 1);
     quota.days.set(globalDayKey, gUsed + 1);
     quota.spend.set(spendKey, `${spent + cost}:${gUsed + 1}`);
-    // Per log, as in the script: insert, then trim (and, in Redis, PEXPIRE) before the next.
+    // Per log, as in the script: insert (in Redis, then PEXPIRE), then trim, before the next.
     for (const key of [keys[0], keys[4]]) {
       const log = quota.minutes.get(key) ?? new Map<string, number>();
       if (log.has(reservationId)) return reply([13, nowMs]);

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WRONG_TYPE, installFakeUpstash, spendKeyFor } from '@/__tests__/helpers/fakeUpstash';
 import type { FakeUpstash, RedisCommand } from '@/__tests__/helpers/fakeUpstash';
 import { getKeyNamespace } from '@/library/rateLimit/keys';
+import { ADMIT_SCRIPT } from '@/library/rateLimit/chatAdmission';
 import {
   RESERVE_SCRIPT,
   reservationCostBounds,
@@ -563,4 +564,22 @@ describe('RESERVE_SCRIPT static checks (the Lua runs only against real Redis, li
     expect(block).toContain('accounted ~= gUsed');
     expect(block).not.toContain('counter(globalDayKey)');
   });
+
+  it.each([
+    ['RESERVE_SCRIPT', RESERVE_SCRIPT, 'key'],
+    ['ADMIT_SCRIPT', ADMIT_SCRIPT, 'KEYS[5]'],
+  ])(
+    '%s: a minute-log ZADD is followed directly by its PEXPIRE, then the trim',
+    (_name, script, key) => {
+      const lines = script.split('\n').map((line) => line.trim());
+      const zadd = lines.findIndex((line) => line.includes(`redis.call('ZADD', ${key}, 'NX'`));
+      expect(zadd).toBeGreaterThan(0);
+      // No command between the ZADD and the PEXPIRE (the residual TTL window, see the docs).
+      expect(lines[zadd + 1]).toMatch(
+        new RegExp(`^redis\\.call\\('PEXPIRE', ${key.replace(/[[\]]/g, '\\$&')}, windowMs\\)`),
+      );
+      expect(lines[zadd + 2]).toMatch(/^redis\.call\('ZREMRANGEBYSCORE'/);
+      expect(script.match(/'PEXPIRE'/g)).toHaveLength(1);
+    },
+  );
 });

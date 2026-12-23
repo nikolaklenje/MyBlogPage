@@ -186,16 +186,28 @@ export type GenerationReservation =
  * before any write, and an ordinary rejection writes nothing. Write order, each SET with EXAT
  * (value and expiry in one command):
  *   1. visitor day counter   2. global generation day counter   3. spending ledger
- *   4. visitor minute log (ZADD NX, trim, PEXPIRE)   5. global minute log (same)
- * Why that is safe if the script stops after any write (a duplicate reservation ID at 4 or 5 is
- * the known case; an arbitrary Redis error, e.g. a write refused at the memory limit, cannot be
- * ruled out): every non-{1} reply refuses the generation, so nothing is ever admitted without
- * all writes; a stop after 1 only over-counts the visitor; a stop between 2 and 3 leaves the
- * counter one ahead of the ledger, which every later call detects ({15}, fail closed); a stop
- * after 3 leaves both consistent and over-counted (money reserved for a refused request). The
- * ledger's new total is at most the budget (≤ 10^13), so no unbounded value is ever written.
- * Each minute-log ZADD is followed immediately by that log's trim and PEXPIRE, so every key the
- * script writes has a TTL even when it stops part-way (PR #76 review).
+ *   4. visitor minute log (ZADD NX, PEXPIRE, trim)   5. global minute log (same)
+ * Three different ways a script can stop, and what each leaves behind:
+ * - An ordinary limit/switch/state rejection returns before the first write: nothing written.
+ * - A duplicate reservation ID is the one KNOWN failure after writes: ZADD NX returns 0 at step
+ *   4 or 5 and the script returns {13}. Steps 1–3 (and step 4, if the duplicate is in the
+ *   global log) remain: over-counted, with the counter and ledger consistent.
+ * - An exceptional Redis runtime error between any two commands (e.g. a write refused at the
+ *   memory limit) cannot be ruled out; the script stops there, with no rollback.
+ * Financial accounting under any of them: every non-{1} reply refuses the generation, so nothing
+ * is ever admitted without all writes; a stop after 1 only over-counts the visitor; a stop
+ * between 2 and 3 leaves the counter one ahead of the ledger, which every later call detects
+ * ({15}, fail closed); a stop after 3 leaves both consistent and over-counted (money reserved
+ * for a refused request). The ledger's new total is at most the budget (≤ 10^13).
+ * TTLs: the three day keys get value and expiry in ONE command (SET … EXAT), so they never exist
+ * without a TTL. A minute log needs two commands — Redis has no ZADD with an expiry — so it is
+ * PEXPIREd directly after a ZADD that added a member, before the trim. This leaves no command
+ * between the two, but it is NOT a guarantee: an error raised by the PEXPIRE itself, or an
+ * interruption between the two commands, leaves a log created by that ZADD without a TTL.
+ * Residual effect: one small sorted set per affected key, harmless to the limits (ZCOUNT counts
+ * only active entries) and repaired by the next successful insert into the same key (PEXPIRE
+ * again; the global log on the next reservation, a visitor's log only if that visitor returns).
+ * A duplicate ({13}) adds no member, so it neither creates a log nor changes an existing TTL.
  */
 /** Exported for the live suite (argument validation and partial-failure checks on real Redis). */
 export const RESERVE_SCRIPT = `
@@ -303,10 +315,11 @@ if gBlocking == -1 then return {11, nowMs} end
 if gBlocking then return {4, nowMs, gBlocking} end
 
 -- 4. Reserve everything together (write order and partial-failure analysis above).
+-- PEXPIRE directly after the ZADD (no command in between), then the trim: see the TTL notes.
 local function insert(key)
   if redis.call('ZADD', key, 'NX', nowMs, reservationId) == 0 then return false end
-  redis.call('ZREMRANGEBYSCORE', key, '-inf', windowStart)
   redis.call('PEXPIRE', key, windowMs)
+  redis.call('ZREMRANGEBYSCORE', key, '-inf', windowStart)
   return true
 end
 local expireAt = (day + 1) * 86400
