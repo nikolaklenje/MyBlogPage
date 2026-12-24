@@ -49,7 +49,14 @@ import {
 } from '@/__tests__/helpers/liveNetworkGuard';
 import handler from '@/pages/api/chat';
 import { getChatModel } from '@/library/ai/model';
-import { dayKey, getChatQuotaKeyBase, minuteKey, utcDay } from '@/library/rateLimit/chatQuota';
+import {
+  dayKey,
+  getChatQuotaKeyBase,
+  minuteKey,
+  reservationCostBounds,
+  utcDay,
+} from '@/library/rateLimit/chatQuota';
+import { CHAT_SPEND_POLICY } from '@/library/rateLimit/policy';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { toRateLimitSubject } from '@/library/rateLimit/clientIp';
 import { getKeyNamespace, pseudonymizeSubject, pseudonymizeUserId } from '@/library/rateLimit/keys';
@@ -846,20 +853,29 @@ describe('/api/chat live: limits', () => {
 });
 
 describe('/api/chat live: application-wide capacity (seeded counters)', () => {
+  const minReservation = reservationCostBounds()?.min ?? Number.NaN;
   it.each([
-    ['counting', 'count', 200, false],
-    ['generation', 'gen', 100, true],
+    // [label, counter segment, seeded counter, reaches the reservation, seeded ledger spend]
+    ['counting', 'count', 200, false, undefined],
+    // A generation counter needs its consistent ledger (Task 3.6.3), or the day fails closed.
+    ['generation', 'gen', 100, true, 100 * minReservation],
+    ['spending budget', 'gen', 52, true, CHAT_SPEND_POLICY.dailyBudgetNanoUsd],
   ] as const)(
     'exhausted %s capacity → 503 capacity_exhausted with an exact Retry-After',
-    async (_label, segment, limit, reachesReservation) => {
+    async (_label, segment, limit, reachesReservation, spent) => {
       // Seed today and tomorrow (plain TTL, so a real midnight still finds them exhausted).
       const seededAt = await redisNowMs();
       const base = `${getKeyNamespace()}:quota:chat:global`;
-      const seeded = [utcDay(seededAt), utcDay(seededAt) + 1].map((day) =>
-        dayKey(`${base}:${segment}`, day),
-      );
+      const days = [utcDay(seededAt), utcDay(seededAt) + 1];
       await setup(async () => {
-        for (const key of seeded) await getRedisClient().set(key, limit, { px: 300_000 });
+        for (const day of days) {
+          await getRedisClient().set(dayKey(`${base}:${segment}`, day), limit, { px: 300_000 });
+          if (spent !== undefined) {
+            await getRedisClient().set(dayKey(`${base}:spend`, day), `${spent}:${limit}`, {
+              px: 300_000,
+            });
+          }
+        }
       });
       const ip = randomIp();
 

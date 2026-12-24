@@ -57,9 +57,14 @@ vi.mock('ai', async (importOriginal) => {
   };
 });
 
+// Mutable stand-in for CHAT_TIMEOUT (production values, restored before each test) so the
+// timeout scenario can use a millisecond budget instead of waiting 15 s.
+const PRODUCTION_TIMEOUT = { totalMs: 60_000, firstChunkMs: 15_000, chunkMs: 15_000 };
+const testTimeout = vi.hoisted(() => ({ totalMs: 60_000, firstChunkMs: 15_000, chunkMs: 15_000 }));
+
 vi.mock('@/library/ai/model', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/library/ai/model')>();
-  return { ...actual, getChatModel: vi.fn() };
+  return { ...actual, CHAT_TIMEOUT: testTimeout, getChatModel: vi.fn() };
 });
 
 const DAY_MS = 86_400_000;
@@ -100,6 +105,27 @@ function countingModel() {
   });
 }
 
+/**
+ * A provider that sends `chunks` and then never sends another byte or closes, so only a client
+ * disconnect or a configured timeout can end the request (deterministic: no race on timing).
+ * Records the provider abort signal.
+ */
+function stallingModel(chunks: unknown[], onSignal: (signal: AbortSignal | undefined) => void) {
+  return new MockLanguageModelV4({
+    doStream: async (options) => {
+      providerCalls++;
+      onSignal(options.abortSignal);
+      return {
+        stream: new ReadableStream<never>({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk as never);
+          },
+        }),
+      };
+    },
+  });
+}
+
 type RequestObserver = { closed: Promise<void>; handled: Promise<void> };
 let observeRequest: ((observer: RequestObserver) => void) | undefined;
 let upstash: FakeUpstash;
@@ -125,6 +151,7 @@ async function startServer() {
 }
 
 beforeEach(async () => {
+  Object.assign(testTimeout, PRODUCTION_TIMEOUT);
   resetFakeTokenCount();
   pinClockToWindowMiddle(); // sequential limiter counts must not cross a minute boundary
   vi.stubEnv('NODE_ENV', 'development');
@@ -212,6 +239,7 @@ const admissionLogs = (outcome?: string) =>
   logEntries('[chat] count admission').filter((e) => !outcome || e.outcome === outcome);
 const reservationLogs = (outcome?: string) =>
   logEntries('[chat] generation reservation').filter((e) => !outcome || e.outcome === outcome);
+const completionLogs = () => logEntries('[chat] completion');
 
 const keyBase = (subject: QuotaSubject) => getChatQuotaKeyBase(subject, SECRET) ?? 'missing';
 const todayKey = (subject: QuotaSubject) => dayKey(keyBase(subject), utcDay(redisNow));
@@ -335,7 +363,8 @@ describe('/api/chat global capacity: generation limits (after the input budget)'
   });
 
   it('exhausted generation day → 503 until 00:00 UTC', async () => {
-    upstash.quota.days.set(genDay(), 100);
+    // 100 generations with the consistent ledger the script requires (100 × the minimum cost).
+    upstash.seedGenerationAccounting(genDay(), 100, 125_030_000);
 
     expect503Capacity(await send(), secondsUntilMidnight(NOON));
     expect(day(countDay())).toBe(1);
@@ -508,6 +537,157 @@ describe('/api/chat global capacity: concurrency', () => {
       0,
     );
     expect(userReservations + anonReservations).toBe(10); // each counted once, in one pool
+  });
+});
+
+describe('/api/chat spending budget (Task 3.6.3a, at the generation reservation)', () => {
+  const BUDGET = 250_000_000;
+  const spendDay = () => `${NS}:spend:day:${utcDayLabel(utcDay(redisNow))}`;
+  const ledger = () => upstash.quota.spend.get(spendDay());
+  // The default fake count is 100 tokens: 100 × 300 + 500 × 2,500 (anonymous output cap).
+  const DEFAULT_ANON_COST = 1_280_000;
+
+  it('a reservation adds the cost derived from the provider count and the tier', async () => {
+    expect((await send()).status).toBe(200);
+    expect(ledger()).toBe(`${DEFAULT_ANON_COST}:1`);
+
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_000, durationMs: 1 });
+    expect((await send({ ip: IP_B })).status).toBe(200);
+    expect(ledger()).toBe(`${DEFAULT_ANON_COST + 2_450_000}:2`);
+  });
+
+  it('an exhausted budget → 503 capacity_exhausted until 00:00 UTC; the count stays used', async () => {
+    upstash.seedGenerationAccounting(genDay(), 52, BUDGET);
+
+    expect503Capacity(await send(), secondsUntilMidnight(NOON));
+    expect(fakeTokenCount.calls).toHaveLength(1); // counted, never refunded
+    expect(day(countDay())).toBe(1);
+    expect(upstash.quotaCalls()).toHaveLength(1); // refused at the one reservation call
+    expect(providerCalls).toBe(0);
+    expectVisitorUntouched();
+    expect([day(genDay()), ledger()]).toEqual([52, `${BUDGET}:52`]); // nothing written
+    expect(reservationLogs()).toEqual([
+      {
+        outcome: 'capacity-limited',
+        tier: 'anonymous',
+        limit: 'spend',
+        retryAfterSeconds: secondsUntilMidnight(NOON),
+        clockSkewMs: expect.any(Number),
+        durationMs: expect.any(Number),
+      },
+    ]);
+  });
+
+  it('a larger request can be refused while a smaller one still fits', async () => {
+    upstash.seedGenerationAccounting(genDay(), 52, BUDGET - 2_000_000);
+
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_000, durationMs: 1 });
+    expect((await send()).status).toBe(503); // 2,450,000 does not fit
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 100, durationMs: 1 });
+    expect((await send()).status).toBe(200); // 1,280,000 does
+    expect(ledger()).toBe(`${BUDGET - 2_000_000 + DEFAULT_ANON_COST}:53`);
+  });
+
+  it('inconsistent accounting → the generic 503 (no code, no Retry-After); nothing generated', async () => {
+    upstash.quota.days.set(genDay(), 3); // a counter without its ledger
+
+    const outcome = await send();
+
+    expect(outcome.status).toBe(503);
+    expect(outcome.retryAfter).toBeNull();
+    expect(JSON.parse(outcome.body)).toEqual({ error: 'Service unavailable' });
+    expect(providerCalls).toBe(0);
+    expect([day(genDay()), ledger()]).toEqual([3, undefined]); // never repaired
+    expect(reservationLogs()).toEqual([
+      expect.objectContaining({ outcome: 'unavailable', errorKind: 'invalid-accounting' }),
+    ]);
+  });
+
+  it('no refund: a provider failure keeps the reserved cost', async () => {
+    providerFails = true;
+    const outcome = await send();
+    expect(outcome.body).toContain('"type":"error"');
+    expect(ledger()).toBe(`${DEFAULT_ANON_COST}:1`);
+  });
+
+  it('no refund: a client disconnect after the reservation keeps the reserved cost', async () => {
+    let modelSignal: AbortSignal | undefined;
+    getChatModel.mockImplementation(() =>
+      stallingModel(
+        [
+          { type: 'stream-start', warnings: [] },
+          { type: 'text-start', id: 't1' },
+          { type: 'text-delta', id: 't1', delta: 'Hel' },
+        ],
+        (signal) => (modelSignal = signal),
+      ),
+    );
+    const client = new AbortController();
+
+    const res = await postChat({ signal: client.signal });
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    await reader.read(); // streaming: the reservation has succeeded and the provider is running
+    expect(reservationLogs()).toEqual([expect.objectContaining({ outcome: 'reserved' })]);
+    expect(ledger()).toBe(`${DEFAULT_ANON_COST}:1`);
+
+    client.abort();
+    await reader.cancel().catch(() => {});
+    await vi.waitFor(() => expect(completionLogs()).toHaveLength(1));
+
+    expect(completionLogs()[0]).toMatchObject({ outcome: 'aborted' }); // existing behaviour
+    await vi.waitFor(() => expect(modelSignal?.aborted).toBe(true)); // provider request cancelled
+    expect(providerCalls).toBe(1);
+    expect(upstash.quotaCalls()).toHaveLength(1); // one reservation, never a second
+    expect([day(genDay()), ledger(), dailyCount(ANON_A)]).toEqual([
+      1,
+      `${DEFAULT_ANON_COST}:1`, // the exact reserved amount, not refunded or reconciled
+      1,
+    ]);
+  });
+
+  it('no refund: a provider timeout after the reservation keeps the reserved cost', async () => {
+    Object.assign(testTimeout, { totalMs: 10_000, firstChunkMs: 50, chunkMs: 10_000 });
+    let modelSignal: AbortSignal | undefined;
+    getChatModel.mockImplementation(() => stallingModel([], (signal) => (modelSignal = signal)));
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_000, durationMs: 1 });
+
+    const outcome = await send(); // resolves only because the first-chunk timeout ends the stream
+
+    expect(outcome.status).toBe(200);
+    expect(outcome.body).toContain('"type":"error"'); // the generic timeout chunk (existing)
+    expect(completionLogs()).toEqual([expect.objectContaining({ outcome: 'timed-out' })]);
+    expect((modelSignal?.reason as Error | undefined)?.name).toBe('TimeoutError');
+    expect(reservationLogs()).toEqual([expect.objectContaining({ outcome: 'reserved' })]);
+    expect(providerCalls).toBe(1);
+    expect(upstash.quotaCalls()).toHaveLength(1);
+    expect([day(genDay()), ledger(), dailyCount(ANON_A)]).toEqual([1, '2450000:1', 1]);
+  });
+
+  it('a 413 (over the input budget) never reaches the ledger', async () => {
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_001, durationMs: 1 });
+    expect((await send()).status).toBe(413);
+    expect(ledger()).toBeUndefined();
+  });
+
+  it('never exposes money, the budget, the ledger or its key — in bodies or logs', async () => {
+    upstash.seedGenerationAccounting(genDay(), 52, BUDGET);
+    const spendRefusal = await send();
+    upstash.quota.spend.clear();
+    upstash.quota.days.clear();
+    seedMinute(GEN_MIN, 10, NOON - 30_000);
+    redisNow = NOON + 1; // a different Retry-After is fine; the body shape must be the same
+    const minuteRefusal = await send({ ip: IP_B });
+
+    expect(Object.keys(JSON.parse(spendRefusal.body))).toEqual(
+      Object.keys(JSON.parse(minuteRefusal.body)),
+    );
+    expect(JSON.parse(spendRefusal.body).error).toBe(JSON.parse(minuteRefusal.body).error);
+    const exposed = `${allLogs()}\n${responseBodies.join('\n')}`;
+    for (const secret of [String(BUDGET), ':spend', 'spend:day', `${BUDGET}:52`]) {
+      expect(exposed).not.toContain(secret);
+    }
+    expect(spendRefusal.body).not.toMatch(/spend|budget|cost|usd|\$|nano/i);
   });
 });
 

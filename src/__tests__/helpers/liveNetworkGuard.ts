@@ -153,13 +153,18 @@ export function isControlKey(key: string): boolean {
   return CONTROL_SEGMENT.test(key);
 }
 
+/** True only for one random live-test scope (`nicode:test:<label><12 hex>`), never a bare prefix. */
+export function isRandomLiveTestScope(scope: string): boolean {
+  return TEST_SCOPE_PATTERN.test(scope);
+}
+
 /**
  * The emergency-switch key of ONE random live-test scope (`nicode:test:<label><12 hex>`).
  * Throws for anything else — `nicode:test` itself, a real environment's namespace, a malformed
  * scope — so a suite can never construct (and then write) another environment's switch.
  */
 export function testControlKey(scope: string): string {
-  if (!TEST_SCOPE_PATTERN.test(scope)) throw new Error('not a random live-test scope');
+  if (!isRandomLiveTestScope(scope)) throw new Error('not a random live-test scope');
   return `${scope}:control:chat`;
 }
 

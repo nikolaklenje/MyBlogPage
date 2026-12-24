@@ -7,6 +7,7 @@ import {
   TEST_CONTROL_KEY_TTL_SECONDS,
   testControlKey,
 } from '@/__tests__/helpers/liveNetworkGuard';
+import { seedZsetFixture } from '@/__tests__/helpers/liveFixtures';
 import type { GenerationReservation, QuotaSubject } from '@/library/rateLimit/chatQuota';
 
 /**
@@ -41,6 +42,12 @@ import type { GenerationReservation, QuotaSubject } from '@/library/rateLimit/ch
  * test deletes its own control key in `afterEach`, while its scope is current.
  */
 
+/**
+ * A valid server-side preflight input count for both tiers (≤ every input budget). The
+ * reservation's cost is derived from it inside `reserveGeneration()` (Task 3.6.3).
+ */
+const PREFLIGHT_TOKENS = 1_000;
+
 const DAY_MS = 86_400_000;
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
@@ -54,8 +61,6 @@ const ALLOWED = new Set([
   'set',
   'lpush',
   'expire',
-  'pexpire',
-  'zadd',
   'zcard',
   'zrange',
   'ttl',
@@ -146,11 +151,13 @@ async function load() {
   };
   /** Both clocks at `ms`. */
   const simReserve = (subject: QuotaSubject, ms: number) =>
-    withAppClock(ms, () => reserveGeneration(subject, { scriptTimeMs: ms }));
+    withAppClock(ms, () => reserveGeneration(subject, PREFLIGHT_TOKENS, { scriptTimeMs: ms }));
   const simReserveMany = (subject: QuotaSubject, ms: number, count: number) =>
     withAppClock(ms, () =>
       Promise.all(
-        Array.from({ length: count }, () => reserveGeneration(subject, { scriptTimeMs: ms })),
+        Array.from({ length: count }, () =>
+          reserveGeneration(subject, PREFLIGHT_TOKENS, { scriptTimeMs: ms }),
+        ),
       ),
     );
 
@@ -238,7 +245,7 @@ describe('chat quota script (live Upstash)', () => {
 
       const before = await redisNowMs();
       const decisions = await Promise.all(
-        Array.from({ length: 20 }, () => reserveGeneration(subject)),
+        Array.from({ length: 20 }, () => reserveGeneration(subject, PREFLIGHT_TOKENS)),
       );
       const after = await redisNowMs();
 
@@ -258,7 +265,7 @@ describe('chat quota script (live Upstash)', () => {
 
       const before = await redisNowMs();
       const decisions = await Promise.all(
-        Array.from({ length: 20 }, () => reserveGeneration(subject)),
+        Array.from({ length: 20 }, () => reserveGeneration(subject, PREFLIGHT_TOKENS)),
       );
       const after = await redisNowMs();
 
@@ -392,7 +399,7 @@ describe('chat quota script (live Upstash)', () => {
         const redisTime = redisAt(sim);
 
         const decision = await withAppClock(app(sim), () =>
-          reserveGeneration(subject, { scriptTimeMs: redisTime }),
+          reserveGeneration(subject, PREFLIGHT_TOKENS, { scriptTimeMs: redisTime }),
         );
 
         expect(decision).toMatchObject({ outcome: 'reserved', dailyUsed: 1 });
@@ -411,13 +418,19 @@ describe('chat quota script (live Upstash)', () => {
           const redisDay = utcDay(redisTime);
           // Seed both keys the script would use for Redis's date, with long TTLs it would
           // shorten (PEXPIRE 60 s / EXAT midnight) if it wrote anything.
-          await redis.zadd(keys.minute, { score: redisTime - 1_000, member: 'seed' });
-          await redis.pexpire(keys.minute, 300_000);
+          const seeded = await seedZsetFixture(redis, {
+            scope: scope.current,
+            key: keys.minute,
+            entries: [{ score: redisTime - 1_000, member: 'seed' }],
+            ttlMs: 300_000, // one EVAL: entry and safety expiry together (liveFixtures.ts)
+          });
+          expect(seeded.pttlMs).toBeGreaterThan(250_000); // fresh key: bounded, the full 300 s
+          expect(seeded.pttlMs).toBeLessThanOrEqual(300_000);
           await redis.set(keys.day(redisDay), '1', { px: 300_000 });
           const seededMinute = await redis.zrange(keys.minute, 0, -1, { withScores: true });
 
           const decision = await withAppClock(app(sim), () =>
-            reserveGeneration(subject, { scriptTimeMs: redisTime }),
+            reserveGeneration(subject, PREFLIGHT_TOKENS, { scriptTimeMs: redisTime }),
           );
 
           expect(decision).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
@@ -442,7 +455,9 @@ describe('chat quota script (live Upstash)', () => {
         const keys = keysOf(subject);
 
         const before = await redisNowMs();
-        const decision = await withAppClock(Date.now() + skewMs, () => reserveGeneration(subject));
+        const decision = await withAppClock(Date.now() + skewMs, () =>
+          reserveGeneration(subject, PREFLIGHT_TOKENS),
+        );
         const after = await redisNowMs();
 
         expect(decision).toMatchObject({ outcome: 'reserved', dailyUsed: 1 });
@@ -461,7 +476,7 @@ describe('chat quota script (live Upstash)', () => {
       const redisDay = utcDay(await redisNowMs());
 
       const decision = await withAppClock(Date.now() + 25 * HOUR_MS, () =>
-        reserveGeneration(subject),
+        reserveGeneration(subject, PREFLIGHT_TOKENS),
       );
 
       expect(decision).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
@@ -478,7 +493,7 @@ describe('chat quota script (live Upstash)', () => {
       // Instance A says 23:59:59; instance B says 00:00:01. Redis says 00:00:00.500.
       for (const appNow of [midnight - 1_000, midnight + 1_000]) {
         const decision = await withAppClock(appNow, () =>
-          reserveGeneration(subject, { scriptTimeMs: midnight + 500 }),
+          reserveGeneration(subject, PREFLIGHT_TOKENS, { scriptTimeMs: midnight + 500 }),
         );
         expect(decision.outcome).toBe('reserved');
       }
@@ -495,7 +510,7 @@ describe('chat quota script (live Upstash)', () => {
       const keys = keysOf(subject);
 
       const before = await redisNowMs();
-      expect((await reserveGeneration(subject)).outcome).toBe('reserved');
+      expect((await reserveGeneration(subject, PREFLIGHT_TOKENS)).outcome).toBe('reserved');
       const minutePttl = await redis.pttl(keys.minute);
       const dayTtl = await redis.ttl(keys.day(utcDay(before)));
       const after = await redisNowMs();
@@ -635,10 +650,10 @@ describe('chat quota script (live Upstash)', () => {
 
     // Reserved: the production path (Redis TIME), fresh subjects.
     const fresh = Array.from({ length: 10 }, () => anon());
-    await phase('1st call on this instance', [() => reserveGeneration(fresh[0])]);
+    await phase('1st call on this instance', [() => reserveGeneration(fresh[0], PREFLIGHT_TOKENS)]);
     await phase(
       'reserved, warm (Redis TIME)',
-      fresh.slice(1).map((subject) => () => reserveGeneration(subject)),
+      fresh.slice(1).map((subject) => () => reserveGeneration(subject, PREFLIGHT_TOKENS)),
     );
     // Limited: simulated time, so the setup can cross minutes without waiting.
     const limitedMinute = anon();

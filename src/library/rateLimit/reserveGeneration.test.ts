@@ -18,6 +18,12 @@ import { CHAT_QUOTA_POLICY } from '@/library/rateLimit/policy';
  * script itself is verified on real Redis in `__tests__/live/reserveGeneration.live.test.ts`.
  */
 
+/**
+ * A valid server-side preflight input count for both tiers (≤ every input budget). The
+ * reservation's cost is derived from it inside `reserveGeneration()` (Task 3.6.3).
+ */
+const PREFLIGHT_TOKENS = 1_000;
+
 const IP = '203.0.113.7';
 const USER_ID = '6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b';
 const ANON: QuotaSubject = { tier: 'anonymous', ipSubject: IP };
@@ -26,6 +32,7 @@ const DAY_MS = 86_400_000;
 const NOW = Date.parse('2026-11-29T12:00:00.000Z');
 const GEN = 'nicode:test:quota:chat:global:gen';
 const COUNT = 'nicode:test:quota:chat:global:count';
+const SPEND = 'nicode:test:quota:chat:global:spend';
 const TODAY = '2026-11-29';
 
 async function load() {
@@ -71,7 +78,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
   it('sends one EVALSHA with the visitor and global generation keys, enforcing the global limits', async () => {
     const { reserveGeneration } = await load();
 
-    expect(await reserveGeneration(USER)).toMatchObject({
+    expect(await reserveGeneration(USER, PREFLIGHT_TOKENS)).toMatchObject({
       outcome: 'reserved',
       tier: 'authenticated',
       dailyUsed: 1,
@@ -86,9 +93,14 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
       `${GEN}:day:2026-11-30`,
       // KEYS[9]: the environment's emergency switch (read only).
       'nicode:test:control:chat',
+      // KEYS[10..12]: the spending ledger, same three days.
+      `${SPEND}:day:2026-11-28`,
+      `${SPEND}:day:${TODAY}`,
+      `${SPEND}:day:2026-11-30`,
     ]);
-    expect(keys).toHaveLength(9);
-    // perMinute, perDay, window, appStart, id, timeOverride, maxSkew, gPerMinute, gPerDay
+    expect(keys).toHaveLength(12);
+    // perMinute, perDay, window, appStart, id, timeOverride, maxSkew, gPerMinute, gPerDay,
+    // cost, budget, minReservation, maxReservation
     expect([...args.slice(0, 4), ...args.slice(5)]).toEqual([
       '5',
       '30',
@@ -98,14 +110,19 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
       '86400000',
       '10',
       '100',
+      '2800000',
+      '250000000',
+      '1250300',
+      '4900000',
     ]);
-    expect(args).toHaveLength(9); // no enforcement flag: the global limits always apply
+    // No enforcement flag or optional cost: every limit, the budget included, always applies.
+    expect(args).toHaveLength(13);
   });
 
   it('shares one global generation key set across tiers, separate from the counting keys', async () => {
     const { reserveGeneration, admitTokenCount } = await load();
-    await reserveGeneration(ANON);
-    await reserveGeneration(USER);
+    await reserveGeneration(ANON, PREFLIGHT_TOKENS);
+    await reserveGeneration(USER, PREFLIGHT_TOKENS);
     await admitTokenCount(ANON);
     const [a, u, count] = fake.commands.map((c) => parseScriptCall(c).keys);
     // The global generation counters (KEYS[5..8]) are shared across tiers.
@@ -116,8 +133,13 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     expect(new Set([...a.slice(4, 8), ...count.slice(4, 8)]).size).toBe(8);
     // Both scripts read exactly the same control key, as KEYS[9], in this environment.
     expect(new Set([a[8], u[8], count[8]])).toEqual(new Set(['nicode:test:control:chat']));
+    // The spending ledger is shared across tiers too, and only the reservation reads it.
+    expect(a.slice(9)).toEqual(u.slice(9));
+    expect(a.slice(9).every((key) => key.startsWith(`${SPEND}:day:`))).toBe(true);
+    expect(count.some((key) => key.includes(':spend:'))).toBe(false);
+    for (const keys of [a, u]) expect(keys).toHaveLength(12);
+    expect(count).toHaveLength(9);
     for (const keys of [a, u, count]) {
-      expect(keys).toHaveLength(9);
       expect(keys.filter((key) => key.endsWith(':control:chat'))).toEqual([keys[8]]);
     }
   });
@@ -128,7 +150,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
   ])('maps a %s rejection to capacity-limited', async (_l, result, expected) => {
     const { reserveGeneration } = await load();
     fake.handler = reply(result);
-    expect(await reserveGeneration(ANON)).toMatchObject({
+    expect(await reserveGeneration(ANON, PREFLIGHT_TOKENS)).toMatchObject({
       outcome: 'capacity-limited',
       ...expected,
     });
@@ -138,7 +160,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     const { reserveGeneration } = await load();
     fake.handler = (command) =>
       command[0] === 'evalsha' ? noScriptResponse() : reply([1, NOW, 1])();
-    expect((await reserveGeneration(ANON)).outcome).toBe('reserved');
+    expect((await reserveGeneration(ANON, PREFLIGHT_TOKENS)).outcome).toBe('reserved');
     expect(fake.commands.map((c) => c[0])).toEqual(['evalsha', 'eval']);
   });
 
@@ -153,7 +175,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
   ])('fails closed on %s with one HTTP call (no retry)', async (_l, respond, kind) => {
     const { reserveGeneration } = await load();
     fake.handler = respond;
-    expect(await reserveGeneration(USER)).toMatchObject({
+    expect(await reserveGeneration(USER, PREFLIGHT_TOKENS)).toMatchObject({
       outcome: 'unavailable',
       errorKind: kind,
     });
@@ -164,7 +186,7 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: NOW });
     const { reserveGeneration } = await load();
     fake.handler = (_command, signal) => hangUntilAborted(signal);
-    const state = track(reserveGeneration(ANON));
+    const state = track(reserveGeneration(ANON, PREFLIGHT_TOKENS));
     await vi.advanceTimersByTimeAsync(CHAT_QUOTA_POLICY.operationTimeoutMs - 1);
     expect(state.settled).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
@@ -175,12 +197,14 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     const { reserveGeneration } = await load();
     for (const env of ['development', 'production']) {
       vi.stubEnv('NODE_ENV', env);
-      expect(await reserveGeneration(ANON, { scriptTimeMs: NOW })).toMatchObject({
+      expect(await reserveGeneration(ANON, PREFLIGHT_TOKENS, { scriptTimeMs: NOW })).toMatchObject({
         errorKind: 'configuration',
       });
     }
     vi.stubEnv('NODE_ENV', 'test');
-    expect(await reserveGeneration({ tier: 'authenticated', userId: 'admin' })).toMatchObject({
+    expect(
+      await reserveGeneration({ tier: 'authenticated', userId: 'admin' }, PREFLIGHT_TOKENS),
+    ).toMatchObject({
       errorKind: 'invalid-subject',
     });
     expect(fake.commands).toHaveLength(0);
@@ -195,8 +219,11 @@ describe('compatibility path removed (Task 3.5.4)', () => {
     }
     expect(typeof quota.reserveGeneration).toBe('function');
     const script = String(quota.RESERVE_SCRIPT);
-    expect(script).not.toMatch(/enforceGlobal|ARGV\[10\]/);
+    expect(script).not.toMatch(/enforceGlobal|enforceSpend/);
     expect(script).not.toMatch(/if global/);
+    // Exactly ARGV[1..13] (ARGV[10..13] = cost, budget, reservation bounds; all mandatory).
+    expect(script).toMatch(/ARGV\[13\]/);
+    expect(script).not.toMatch(/ARGV\[14\]/);
   });
 });
 
@@ -270,7 +297,8 @@ describe('fake Upstash reservation model (contract)', () => {
   it('reserves both together; the 11th distinct visitor in a minute is capacity-limited', async () => {
     const { reserveGeneration } = await load();
     const outcomes = [];
-    for (let i = 0; i < 11; i++) outcomes.push((await reserveGeneration(visitor(i))).outcome);
+    for (let i = 0; i < 11; i++)
+      outcomes.push((await reserveGeneration(visitor(i), PREFLIGHT_TOKENS)).outcome);
     expect(outcomes.filter((o) => o === 'reserved')).toHaveLength(10);
     expect(outcomes[10]).toBe('capacity-limited');
     expect(day(`${GEN}:day:${TODAY}`)).toBe(10);
@@ -287,9 +315,9 @@ describe('fake Upstash reservation model (contract)', () => {
 
   it('a visitor rejection leaves the global state unchanged', async () => {
     const { reserveGeneration } = await load();
-    await reserveGeneration(ANON);
-    await reserveGeneration(ANON);
-    expect(await reserveGeneration(ANON)).toMatchObject({
+    await reserveGeneration(ANON, PREFLIGHT_TOKENS);
+    await reserveGeneration(ANON, PREFLIGHT_TOKENS);
+    expect(await reserveGeneration(ANON, PREFLIGHT_TOKENS)).toMatchObject({
       outcome: 'visitor-limited',
       limit: 'minute',
     });
@@ -300,7 +328,7 @@ describe('fake Upstash reservation model (contract)', () => {
   it('keeps counting and generation capacity independent, and routes each script by its keys', async () => {
     const { reserveGeneration, admitTokenCount } = await load();
     fake.quota.days.set(`${COUNT}:day:${TODAY}`, 200); // counting exhausted
-    expect((await reserveGeneration(ANON)).outcome).toBe('reserved');
+    expect((await reserveGeneration(ANON, PREFLIGHT_TOKENS)).outcome).toBe('reserved');
     fake.quota.days.set(`${GEN}:day:${TODAY}`, 100); // generation exhausted
     expect((await admitTokenCount(USER)).outcome).toBe('capacity-limited');
     fake.quota.days.set(`${COUNT}:day:${TODAY}`, 0);
@@ -315,16 +343,16 @@ describe('fake Upstash reservation model (contract)', () => {
       new Map(Array.from({ length: n }, (_, i) => [`s${i}`, NOW - n * step + i * step]));
     fake.quota.minutes.set(`${GEN}:min`, log(15, 1_000)); // 15 live against 10
     // 6 must expire: the 6th oldest is NOW − 10 s → 50 s.
-    expect(await reserveGeneration(USER)).toMatchObject({
+    expect(await reserveGeneration(USER, PREFLIGHT_TOKENS)).toMatchObject({
       outcome: 'capacity-limited',
       limit: 'minute',
       retryAfterSeconds: 50,
     });
-    await reserveGeneration(ANON); // creates the visitor log key name
+    await reserveGeneration(ANON, PREFLIGHT_TOKENS); // creates the visitor log key name
     const visitorMin = fake.quotaCalls()[1].keys[0];
     fake.quota.minutes.set(visitorMin, log(4, 10_000)); // 4 live against anonymous 2
     // 3 must expire: the 3rd oldest is NOW − 20 s → 40 s.
-    expect(await reserveGeneration(ANON)).toMatchObject({
+    expect(await reserveGeneration(ANON, PREFLIGHT_TOKENS)).toMatchObject({
       outcome: 'visitor-limited',
       limit: 'minute',
       retryAfterSeconds: 40,

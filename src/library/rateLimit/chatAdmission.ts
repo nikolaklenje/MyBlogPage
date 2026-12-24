@@ -124,8 +124,12 @@ export type CountAdmissionDecision =
  *
  * A Lua runtime error does NOT roll back earlier writes, so every read and validation comes
  * before the first write; GET/ZCOUNT/ZRANGEBYSCORE raise WRONGTYPE before any write. An ordinary
- * rejection writes nothing. The first write is the global day counter (SET with EXAT), so a
- * later failure can only over-count global usage, never under-count.
+ * rejection writes nothing. The first write is the global day counter (SET with EXAT: value and
+ * expiry in one command), so a later failure can only over-count global usage, never
+ * under-count. The minute log is PEXPIREd directly after a ZADD that added a member, then
+ * trimmed; an error raised by that PEXPIRE, or an interruption between the two commands, can
+ * still leave a newly created log without a TTL (not guaranteed; same residual risk and repair
+ * by the next successful admission as in `chatQuota.ts`). A duplicate ID ({13}) adds no member.
  */
 /** Exported for the live suite (argument validation and duplicate-ID checks on real Redis). */
 export const ADMIT_SCRIPT = `
@@ -205,8 +209,8 @@ if gBlocking then return {4, nowMs, gBlocking} end
 -- 3. Reserve one global counting attempt.
 redis.call('SET', globalDayKey, gUsed + 1, 'EXAT', (day + 1) * 86400)
 if redis.call('ZADD', KEYS[5], 'NX', nowMs, reservationId) == 0 then return {13, nowMs} end
+redis.call('PEXPIRE', KEYS[5], windowMs) -- directly after the ZADD, before the trim
 redis.call('ZREMRANGEBYSCORE', KEYS[5], '-inf', windowStart)
-redis.call('PEXPIRE', KEYS[5], windowMs)
 return {1, nowMs, gUsed + 1}
 `;
 

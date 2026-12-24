@@ -14,6 +14,7 @@ import {
   type LiveNetworkRefusal,
 } from '@/__tests__/helpers/liveNetworkGuard';
 import { installFakeUpstash, noScriptResponse } from '@/__tests__/helpers/fakeUpstash';
+import { SEED_ZSET_SCRIPT } from '@/__tests__/helpers/liveFixtures';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 
 // The live suites mock the key namespace the same way; here it selects a scope per check.
@@ -228,12 +229,15 @@ describe('createLiveTestScope: separate executions never share global quota keys
     namespace.current = scope;
     vi.resetModules();
     const { getGlobalCountKeyBase } = await import('@/library/rateLimit/chatAdmission');
-    const { getGlobalGenerationKeyBase, minuteKey, dayKey } =
+    const { getGlobalGenerationKeyBase, getGlobalSpendKeyBase, minuteKey, dayKey } =
       await import('@/library/rateLimit/chatQuota');
-    return [getGlobalCountKeyBase(), getGlobalGenerationKeyBase()].flatMap((base) => [
-      minuteKey(base),
-      dayKey(base, 20_000),
-    ]);
+    return [
+      ...[getGlobalCountKeyBase(), getGlobalGenerationKeyBase()].flatMap((base) => [
+        minuteKey(base),
+        dayKey(base, 20_000),
+      ]),
+      dayKey(getGlobalSpendKeyBase(), 20_000), // the spending ledger (Task 3.6.3)
+    ];
   }
 
   const guardFor = (scope: string) => {
@@ -266,6 +270,7 @@ describe('createLiveTestScope: separate executions never share global quota keys
     const b = await globalKeys(createLiveTestScope('gem'));
     expect(a.some((key) => key.includes(':quota:chat:global:count:'))).toBe(true);
     expect(a.some((key) => key.includes(':quota:chat:global:gen:'))).toBe(true);
+    expect(a.some((key) => key.includes(':quota:chat:global:spend:'))).toBe(true);
     expect(a.filter((key) => b.includes(key))).toEqual([]);
   });
 
@@ -735,4 +740,62 @@ describe('@upstash/redis GET deserialization of switch values (PR #81 review)', 
       });
     },
   );
+});
+
+describe('bounded sorted-set fixtures (PR #82 review): the guard layer under the shared fixture', () => {
+  // The real fixture script; the helper's own stricter checks are in `liveFixtures.test.ts`.
+  const SCOPE = 'nicode:test:gen0123456789ab';
+  const FIXTURE = SEED_ZSET_SCRIPT;
+  const RULES = { namespace: NS, allowedCommands: ALLOWED, controlScope: () => SCOPE };
+  function mocked() {
+    const forward = vi.fn<typeof fetch>(async () => new Response('{"result":1}'));
+    const guard = createUpstashLiveFetch({ restUrl: REST, forward, ...RULES });
+    return { forward, guard, send: (body: unknown) => guard.send(REST, command(body)) };
+  }
+
+  it.each([
+    ['spending ledger (wrong type)', `${SCOPE}:quota:chat:global:spend:day:2026-12-25`],
+    ['generation day (wrong type)', `${SCOPE}:quota:chat:global:gen:day:2026-12-25`],
+    ['generation minute log', `${SCOPE}:quota:chat:global:gen:min`],
+  ])('%s in the own scope: forwarded, exactly one key recorded', async (_l, key) => {
+    const { send, forward, guard } = mocked();
+    // A member that looks like a real key is an argument, never a key.
+    await send(['eval', FIXTURE, 1, key, '3600000', '1', 'nicode:production:control:chat']);
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect([...guard.keys]).toEqual([key]);
+  });
+
+  it.each([
+    [
+      'production ledger',
+      'nicode:production:quota:chat:global:spend:day:2026-12-25',
+      'key-outside-namespace',
+    ],
+    [
+      'development minute log',
+      'nicode:development:quota:chat:global:gen:min',
+      'key-outside-namespace',
+    ],
+    ['bare test control key', 'nicode:test:control:chat', 'control-key-outside-scope'],
+    [
+      "another scope's control key",
+      'nicode:test:gen0123456789ac:control:chat',
+      'control-key-outside-scope',
+    ],
+  ])('%s: refused before sending; nothing forwarded or recorded', async (_l, key, expected) => {
+    const { send, forward, guard } = mocked();
+    expect(await refusal(() => send(['eval', FIXTURE, 1, key, '3600000', '1', 'x']))).toBe(
+      expected,
+    );
+    expect(forward).not.toHaveBeenCalled();
+    expect(guard.keys.size).toBe(0);
+  });
+
+  it('a plain ZADD is refused by an allowlist without it (no live suite allows one now)', async () => {
+    const { send, forward } = mocked();
+    expect(await refusal(() => send(['zadd', `${SCOPE}:quota:chat:global:gen:min`, 1, 'x']))).toBe(
+      'command-not-allowed',
+    );
+    expect(forward).not.toHaveBeenCalled();
+  });
 });
