@@ -43,7 +43,9 @@ import type {
   ModelMessage,
   UIMessageChunk,
 } from 'ai';
-import { CHAT_CALL_SETTINGS, CHAT_TIMEOUT, getChatModel } from '@/library/ai/model';
+import { CHAT_CALL_SETTINGS, CHAT_MODEL_ID, CHAT_TIMEOUT, getChatModel } from '@/library/ai/model';
+import { CHAT_MODEL_PRICING } from '@/library/ai/pricing';
+import { observeGenerationCost } from '@/library/ai/costObservation';
 import { CHAT_INSTRUCTIONS } from '@/library/ai/prompts';
 import { parseChatRequest } from '@/library/ai/validation';
 import { classifyAiError, logAiError } from '@/library/ai/errors';
@@ -155,12 +157,19 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
   }
   if (clientLeft(abortController.signal, 'before count admission')) return;
 
+  // One random ID per request from here on, to correlate this request's admission, token-count,
+  // reservation and completion logs (Task 3.6.4). Server-generated only: never read from the
+  // request, never derived from the visitor, never stored in Redis or sent to the browser.
+  const requestId = newRequestId();
+
   // One global counting attempt, and ADVISORY read-only checks of the visitor's own quota and of
   // today's spending (a visitor already limited, or a budget that cannot fit even the tier's
   // smallest reservation, costs no `countTokens` call). The final decision is the generation
   // reservation below: concurrent requests can all pass this pre-check.
   const admission = await admitTokenCount(quotaSubject);
-  if (!handleQuotaStage('count admission', admission, abortController.signal, res)) return;
+  if (!handleQuotaStage('count admission', admission, abortController.signal, res, requestId)) {
+    return;
+  }
 
   // Exactly one provider-calculated preflight count of the request generation will send
   // (instructions + every converted message). The route's signal cancels it on disconnect.
@@ -172,6 +181,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     tokenLimits,
     abortController.signal,
     res,
+    requestId,
   );
   if (preflight === undefined) return;
 
@@ -180,20 +190,38 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
   // computed inside from this provider count and the verified tier (never from the request).
   // Only `reserved` reaches streamText.
   const reservation = await reserveGeneration(quotaSubject, preflight.inputTokens);
-  if (!handleQuotaStage('generation reservation', reservation, abortController.signal, res)) {
-    return;
-  }
+  const proceed = handleQuotaStage(
+    'generation reservation',
+    reservation,
+    abortController.signal,
+    res,
+    requestId,
+  );
+  // Only a confirmed reservation gets a completion event (a timeout or an uncertain reply is
+  // `unavailable`, never `reserved`).
+  if (reservation.outcome !== 'reserved') return;
 
-  // The streamText callbacks record what happened; the UI stream's onEnd (which fires exactly
-  // once per request) writes the single completion log from this state.
+  // The streamText callbacks record what happened; exactly one terminal path (the UI stream's
+  // onEnd, the catch below, or the not-started path) writes the completion log from this state.
   const generation: GenerationState = {
+    requestId,
     startedAt: Date.now(),
     hasError: false,
     aborted: false,
     identity: tier,
     preflightInputTokens: preflight.inputTokens,
     maxOutputTokens: tokenLimits.maxOutputTokens,
+    reservedCostNanoUsd: reservation.reservedCostNanoUsd,
+    completionAttempted: false,
   };
+
+  // Reserved, but the client left while the reservation was pending (`handleQuotaStage` has
+  // logged the disconnect). The reservation and its estimated cost stay used (no refunds);
+  // nothing is generated.
+  if (!proceed) {
+    logCompletionOnce(generation, () => 'not-started');
+    return;
+  }
 
   try {
     const result = streamText({
@@ -233,7 +261,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
       sendSources: false,
       // Errors are logged by `streamText`'s onError above; this only shapes the client message.
       onError: () => CHAT_STREAM_ERROR_MESSAGE,
-      onEnd: ({ isCancelled }) => logCompletion(generation, isCancelled === true),
+      onEnd: ({ isCancelled }) =>
+        logCompletionOnce(generation, () => resolveOutcome(generation, isCancelled === true)),
     });
 
     await pipeUIMessageStreamToResponse({
@@ -242,6 +271,13 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     });
   } catch (error) {
     logAiError('chat', error);
+    // A synchronous streamText or piping failure: the terminal event, unless onEnd already wrote
+    // it (the guard makes this a no-op then).
+    if (!generation.hasError) {
+      generation.hasError = true;
+      generation.error = error;
+    }
+    logCompletionOnce(generation, () => 'failed');
     // Once streaming has started, the status is already sent; just close the connection.
     if (res.headersSent) {
       if (!res.writableEnded) res.end();
@@ -309,10 +345,11 @@ function handleQuotaStage(
   decision: CountAdmissionDecision | GenerationReservation,
   signal: AbortSignal,
   res: NextApiResponse<ErrorResponse>,
+  requestId: string | undefined,
 ): boolean {
-  logQuotaDecision(stage, decision);
+  logSafely('quota', requestId, () => logQuotaDecision(stage, decision, requestId));
   const passed = decision.outcome === 'admitted' || decision.outcome === 'reserved';
-  if (clientLeft(signal, `after ${stage}`)) return false;
+  if (clientLeft(signal, `after ${stage}`, requestId)) return false;
   if (passed) return true;
 
   switch (decision.outcome) {
@@ -344,12 +381,15 @@ function handleQuotaStage(
 function logQuotaDecision(
   stage: QuotaStage,
   decision: CountAdmissionDecision | GenerationReservation,
+  requestId: string | undefined,
 ) {
   const label = `[chat] ${stage}`;
   const { outcome, tier, durationMs } = decision;
+  const id = requestId === undefined ? {} : { requestId };
   switch (decision.outcome) {
     case 'admitted':
       console.info(label, {
+        ...id,
         outcome,
         tier,
         globalUsedToday: decision.globalUsedToday,
@@ -358,13 +398,22 @@ function logQuotaDecision(
       });
       return;
     case 'reserved':
-      console.info(label, { outcome, tier, clockSkewMs: decision.clockSkewMs, durationMs });
+      // The estimate this request reserved — never the budget, what is left of it, or the ledger.
+      console.info(label, {
+        ...id,
+        outcome,
+        tier,
+        reservedCostNanoUsd: decision.reservedCostNanoUsd,
+        clockSkewMs: decision.clockSkewMs,
+        durationMs,
+      });
       return;
     case 'visitor-limited':
     case 'capacity-limited':
       // Shared capacity running out affects every visitor: worth a warning, unlike one
       // visitor reaching their own limit.
       (outcome === 'capacity-limited' ? console.warn : console.info)(label, {
+        ...id,
         outcome,
         tier,
         limit: decision.limit,
@@ -377,6 +426,7 @@ function logQuotaDecision(
       // An operator's shutdown is expected (warn); a missing switch needs an operator (error).
       // Never the key or the stored value.
       (decision.reason === 'switch-off' ? console.warn : console.error)(label, {
+        ...id,
         outcome,
         tier,
         reason: decision.reason,
@@ -384,7 +434,7 @@ function logQuotaDecision(
       });
       return;
     case 'unavailable':
-      console.error(label, { outcome, tier, errorKind: decision.errorKind, durationMs });
+      console.error(label, { ...id, outcome, tier, errorKind: decision.errorKind, durationMs });
       return;
   }
 }
@@ -412,25 +462,33 @@ async function enforceInputBudget(
   limits: ChatTokenLimits,
   signal: AbortSignal,
   res: NextApiResponse<ErrorResponse>,
+  requestId: string | undefined,
 ): Promise<{ inputTokens: number } | undefined> {
   const { maxInputTokens } = limits;
   const count = await countChatTokens(messages, { signal });
+  const id = requestId === undefined ? {} : { requestId };
 
   if (count.outcome === 'aborted') {
-    console.info('[chat] client disconnected during token count', {
-      tier,
-      durationMs: count.durationMs,
-    });
+    logSafely('token-count', requestId, () =>
+      console.info('[chat] client disconnected during token count', {
+        ...id,
+        tier,
+        durationMs: count.durationMs,
+      }),
+    );
     return undefined;
   }
 
   if (count.outcome === 'unavailable') {
-    console.error('[chat] token count unavailable', {
-      tier,
-      errorKind: count.errorKind,
-      ...(count.httpStatus !== undefined && { httpStatus: count.httpStatus }),
-      durationMs: count.durationMs,
-    });
+    logSafely('token-count', requestId, () =>
+      console.error('[chat] token count unavailable', {
+        ...id,
+        tier,
+        errorKind: count.errorKind,
+        ...(count.httpStatus !== undefined && { httpStatus: count.httpStatus }),
+        durationMs: count.durationMs,
+      }),
+    );
     // The client may have left meanwhile; then there is nobody to answer.
     if (signal.aborted) return undefined;
     const status = TOKEN_COUNT_FAILURE_STATUS[count.errorKind];
@@ -441,13 +499,16 @@ async function enforceInputBudget(
   const { inputTokens } = count;
   // Exactly the budget is allowed; one token more is not.
   const withinBudget = inputTokens <= maxInputTokens;
-  console.info(withinBudget ? '[chat] token count' : '[chat] input budget exceeded', {
-    tier,
-    inputTokens,
-    maxInputTokens,
-    durationMs: count.durationMs,
-  });
-  if (clientLeft(signal, 'after token count')) return undefined;
+  logSafely('token-count', requestId, () =>
+    console.info(withinBudget ? '[chat] token count' : '[chat] input budget exceeded', {
+      ...id,
+      tier,
+      inputTokens,
+      maxInputTokens,
+      durationMs: count.durationMs,
+    }),
+  );
+  if (clientLeft(signal, 'after token count', requestId)) return undefined;
   if (!withinBudget) {
     // The budget only — never the count, the provider reply or any submitted content.
     res.status(413).json({
@@ -506,8 +567,17 @@ function clientLeft(
     | 'before count admission'
     | 'after token count'
     | `after ${QuotaStage}`,
+  requestId?: string,
 ) {
-  if (signal.aborted) console.info(`[chat] client disconnected ${stage}`);
+  if (signal.aborted) {
+    // The ID only from count admission on; earlier stages have none (and log nothing new).
+    logSafely('disconnect', requestId, () =>
+      console.info(
+        `[chat] client disconnected ${stage}`,
+        ...(requestId === undefined ? [] : [{ requestId }]),
+      ),
+    );
+  }
   return signal.aborted;
 }
 
@@ -548,15 +618,22 @@ function sendErrorResponse(res: NextApiResponse<ErrorResponse>, error: unknown) 
   return res.status(500).json({ error: 'Internal server error' });
 }
 
-export type GenerationOutcome = 'completed' | 'failed' | 'timed-out' | 'aborted';
+export type GenerationOutcome = 'completed' | 'failed' | 'timed-out' | 'aborted' | 'not-started';
 
+/** Request-local: one per confirmed reservation, never shared between requests. */
 type GenerationState = {
+  /** Correlates this request's logs; absent only if ID generation failed. */
+  requestId: string | undefined;
   startedAt: number;
   /** The verified tier, logged as the kind only — never the user ID. */
   identity: ChatQuotaTier;
   /** Gemini's preflight count of this request, to compare with reported usage later. */
   preflightInputTokens: number;
   maxOutputTokens: number;
+  /** Exactly what the reservation added to the spending ledger (`reserveGeneration`). */
+  reservedCostNanoUsd: number;
+  /** Set before the first (and only) completion attempt by any terminal path. */
+  completionAttempted: boolean;
   hasError: boolean;
   error?: unknown;
   aborted: boolean;
@@ -620,24 +697,134 @@ function withoutProviderMetadata(chunk: UIMessageChunk): UIMessageChunk {
   return rest as UIMessageChunk;
 }
 
-/** Metadata only — never message content. Cost/quota tracking builds on this in Phase 3. */
-function logCompletion(state: GenerationState, isCancelled: boolean) {
-  const outcome = resolveOutcome(state, isCancelled);
-  const { end } = state;
-  const write = outcome === 'failed' || outcome === 'timed-out' ? console.warn : console.info;
+/**
+ * The single terminal event of a confirmed reservation, whichever path ends the request first:
+ * the UI stream's onEnd (completed / failed / aborted / timed-out), the route's catch (failed),
+ * or the post-reservation disconnect (not-started). The guard is set BEFORE anything that could
+ * throw, so a failing observation or logger can never lead to a second attempt. Never throws:
+ * a failure here must not change the stream, the response or any reservation.
+ */
+function logCompletionOnce(state: GenerationState, resolve: () => GenerationOutcome) {
+  if (state.completionAttempted) return;
+  state.completionAttempted = true;
+  logSafely('completion', state.requestId, () => writeCompletion(state, resolve()));
+}
 
-  write('[chat] completion', {
+/**
+ * Metadata only, built field by field from validated primitives (ADR-17; Task 3.6.4): never
+ * message content, provider objects, raw usage, provider strings or error messages. Token counts
+ * only when the usage was validated (`reported`, or `unpriced` — complete but with an unpriced
+ * cache write): otherwise they may be the provider's placeholder zeros or malformed, and
+ * `usageStatus` says why they are absent. Usage-based costs only when `reported`. Estimates, not
+ * Google's bill.
+ */
+function writeCompletion(state: GenerationState, outcome: GenerationOutcome) {
+  const { end } = state;
+  const usage = end?.usage;
+  const observation = observeGenerationCost(state.reservedCostNanoUsd, usage);
+  const validUsage =
+    usage !== undefined &&
+    (observation.usageStatus === 'reported' || observation.usageStatus === 'unpriced');
+  const reported = observation.usageStatus === 'reported' ? observation : undefined;
+  const finishReason = end !== undefined ? allowlistedFinishReason(end.finishReason) : undefined;
+  const warnings = end?.warnings?.map((warning) => allowlistedWarningType(warning?.type));
+
+  const entry = {
+    ...(state.requestId !== undefined && { requestId: state.requestId }),
     outcome,
     identity: state.identity,
+    model: CHAT_MODEL_ID,
+    pricingVerifiedOn: CHAT_MODEL_PRICING.verifiedOn,
     ...(outcome === 'failed' && state.hasError && { errorKind: classifyAiError(state.error) }),
-    finishReason: end?.finishReason,
+    ...(finishReason !== undefined && { finishReason }),
     durationMs: Date.now() - state.startedAt,
     preflightInputTokens: state.preflightInputTokens,
     maxOutputTokens: state.maxOutputTokens,
-    // Absent for aborted/timed-out streams: the provider never sent final usage (Phase 3 item).
-    inputTokens: end?.usage.inputTokens,
-    outputTokens: end?.usage.outputTokens, // includes reasoning tokens
-    reasoningTokens: end?.usage.outputTokenDetails.reasoningTokens,
-    warnings: end?.warnings?.map((warning) => warning.type),
-  });
+    ...(validUsage && {
+      inputTokens: tokenCount(usage.inputTokens),
+      cachedInputTokens: tokenCount(usage.inputTokenDetails?.cacheReadTokens),
+      outputTokens: tokenCount(usage.outputTokens), // includes reasoning tokens
+      reasoningTokens: tokenCount(usage.outputTokenDetails?.reasoningTokens),
+    }),
+    usageStatus: observation.usageStatus,
+    ...('reservedCostNanoUsd' in observation && {
+      reservedCostNanoUsd: observation.reservedCostNanoUsd,
+    }),
+    ...(reported && {
+      usageCostNanoUsd: reported.usageCostNanoUsd,
+      usageMinusReservedNanoUsd: reported.usageMinusReservedNanoUsd,
+      exceedsReservation: reported.exceedsReservation,
+    }),
+    ...(warnings !== undefined && warnings.length > 0 && { warnings }),
+  };
+
+  // An estimated overrun is worth a warning; it changes nothing about the request or spending.
+  const warn = outcome === 'failed' || outcome === 'timed-out' || reported?.exceedsReservation;
+  (warn ? console.warn : console.info)('[chat] completion', entry);
+}
+
+/** A count already validated by `observeGenerationCost`; anything else is dropped (defensive). */
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+const FINISH_REASONS: ReadonlySet<string> = new Set<FinishReason>([
+  'stop',
+  'length',
+  'content-filter',
+  'tool-calls',
+  'error',
+  'interrupted',
+  'other',
+]);
+
+/** The SDK's unified finish reason only — never a provider's raw string. */
+function allowlistedFinishReason(value: unknown): FinishReason | undefined {
+  return typeof value === 'string' && FINISH_REASONS.has(value)
+    ? (value as FinishReason)
+    : undefined;
+}
+
+const WARNING_TYPES: ReadonlySet<string> = new Set([
+  'unsupported',
+  'compatibility',
+  'deprecated',
+  'other',
+]);
+
+/** A warning's type when it is one of the SDK's known kinds; never its message or details. */
+function allowlistedWarningType(value: unknown): string {
+  return typeof value === 'string' && WARNING_TYPES.has(value) ? value : 'unrecognized';
+}
+
+/** Random, unrelated to the visitor; `undefined` (and no ID logged) if generation fails. */
+function newRequestId(): string | undefined {
+  try {
+    return globalThis.crypto.randomUUID();
+  } catch {
+    return undefined;
+  }
+}
+
+type ObservabilityStep = 'quota' | 'token-count' | 'disconnect' | 'completion';
+
+/**
+ * Runs one observability step (a log line, or the cost observation and its log) so that its
+ * failure can never affect the request. Only wraps logging: Redis, provider and application
+ * errors are handled where they occur and never reach this. The fallback is a fixed message
+ * (the step and the request ID, nothing from the failure); if even that fails, nothing escapes.
+ */
+function logSafely(step: ObservabilityStep, requestId: string | undefined, write: () => void) {
+  try {
+    write();
+  } catch {
+    try {
+      console.error('[chat] observability log failed', {
+        step,
+        ...(requestId !== undefined && { requestId }),
+      });
+    } catch {
+      // Nothing further: logging is unavailable and the request must not be affected.
+    }
+  }
 }

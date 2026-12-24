@@ -38,6 +38,11 @@ vi.mock('@/library/ai/tokenCount', async (importOriginal) => ({
   countChatTokens: (await import('@/__tests__/helpers/fakeTokenCount')).fakeCountChatTokens,
 }));
 
+// Every log from count admission on carries the request's random correlation ID (Task 3.6.4).
+const REQUEST_ID = expect.stringMatching(
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+);
+
 // The real conversion, optionally held open (`conversion.gate`) or failing (`conversion.fail`).
 const conversion = vi.hoisted(() => ({
   gate: undefined as Promise<void> | undefined,
@@ -89,6 +94,7 @@ function recordingModel() {
               usage: {
                 inputTokens: { total: 7, noCache: 7, cacheRead: 0, cacheWrite: undefined },
                 outputTokens: { total: 2, text: 2, reasoning: 0 },
+                raw: { promptTokenCount: 7, candidatesTokenCount: 2, totalTokenCount: 9 },
               },
             },
           ],
@@ -366,14 +372,14 @@ describe('/api/chat token budget: tier policy', () => {
       expect(quotaScriptCalls()).toHaveLength(0);
       expect(providerCalls()).toHaveLength(0);
       expect(logEntries('[chat] input budget exceeded')).toEqual([
-        { tier, inputTokens, maxInputTokens, durationMs: 3 },
+        { requestId: REQUEST_ID, tier, inputTokens, maxInputTokens, durationMs: 3 },
       ]);
     } else {
       expect(quotaScriptCalls()).toHaveLength(1);
       expect(providerCalls()).toHaveLength(1);
       expect(providerCalls()[0].maxOutputTokens).toBe(tier === 'authenticated' ? 1_000 : 500);
       expect(logEntries('[chat] token count')).toEqual([
-        { tier, inputTokens, maxInputTokens, durationMs: 3 },
+        { requestId: REQUEST_ID, tier, inputTokens, maxInputTokens, durationMs: 3 },
       ]);
     }
   });
@@ -445,7 +451,13 @@ describe('/api/chat token budget: counting failures fail closed', () => {
       expect(outcome.retryAfter).toBeNull();
       expectNothingReserved();
       expect(logEntries('[chat] token count unavailable')).toEqual([
-        { tier: 'anonymous', errorKind, ...(httpStatus && { httpStatus }), durationMs: 9 },
+        {
+          requestId: REQUEST_ID,
+          tier: 'anonymous',
+          errorKind,
+          ...(httpStatus && { httpStatus }),
+          durationMs: 9,
+        },
       ]);
     },
   );
@@ -492,7 +504,7 @@ describe('/api/chat token budget: cancellation', () => {
     expect(fakeTokenCount.calls[0].signal?.aborted).toBe(true);
     expectNothingReserved();
     expect(logEntries('[chat] client disconnected during token count')).toEqual([
-      { tier: 'anonymous', durationMs: 5 },
+      { requestId: REQUEST_ID, tier: 'anonymous', durationMs: 5 },
     ]);
   });
 

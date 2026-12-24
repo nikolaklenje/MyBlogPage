@@ -67,6 +67,11 @@ vi.mock('@/library/ai/model', async (importOriginal) => {
 
 const DAY_MS = 86_400_000;
 const SECRET = Buffer.from(FAKE_HMAC_SECRET, 'base64');
+
+// Every log from count admission on carries the request's random correlation ID (Task 3.6.4).
+const REQUEST_ID = expect.stringMatching(
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+);
 const IP_A = '203.0.113.10';
 const IP_B = '198.51.100.20';
 
@@ -237,6 +242,7 @@ describe('/api/chat tier quotas: identity and reservation', () => {
       `nicode:preview:quota:chat:anon:${pseudonymizeSubject(IP_A, SECRET)}:min`,
     );
     expect(calls[0].args.slice(0, 3)).toEqual(['2', '5', '60000']);
+    expect(calls[0].args[9]).toBe('1280000'); // 100 × 300 + 500 × 2,500
     expect(dailyCount(ANON_A)).toBe(1);
     // The admission read the same visitor keys, with the same tier limits.
     expect(upstash.admissionCalls()).toHaveLength(1);
@@ -244,6 +250,7 @@ describe('/api/chat tier quotas: identity and reservation', () => {
     expect(upstash.admissionCalls()[0].args.slice(0, 2)).toEqual(['2', '5']);
     expect(admissionLogs()).toEqual([
       {
+        requestId: REQUEST_ID,
         outcome: 'admitted',
         tier: 'anonymous',
         globalUsedToday: 1,
@@ -253,8 +260,10 @@ describe('/api/chat tier quotas: identity and reservation', () => {
     ]);
     expect(reservationLogs()).toEqual([
       {
+        requestId: admissionLogs()[0].requestId, // the same request, the same ID
         outcome: 'reserved',
         tier: 'anonymous',
+        reservedCostNanoUsd: Number(calls[0].args[9]), // exactly the script's cost argument
         clockSkewMs: expect.any(Number),
         durationMs: expect.any(Number),
       },
@@ -339,6 +348,7 @@ describe('/api/chat tier quotas: limits and 429 responses', () => {
     expect(upstash.quotaCalls()).toHaveLength(2);
     expect(admissionLogs('visitor-limited')).toEqual([
       {
+        requestId: REQUEST_ID,
         outcome: 'visitor-limited',
         tier: 'anonymous',
         limit: 'minute',
@@ -481,9 +491,16 @@ describe('/api/chat tier quotas: failures fail closed', () => {
     expect(JSON.parse(outcome.body)).toEqual(unavailable);
     expect(providerCalls).toBe(0);
     expect(reservationLogs()).toEqual([
-      { outcome: 'unavailable', tier: 'anonymous', errorKind, durationMs: expect.any(Number) },
+      {
+        requestId: REQUEST_ID,
+        outcome: 'unavailable',
+        tier: 'anonymous',
+        errorKind,
+        durationMs: expect.any(Number),
+      },
     ]);
     expect(allLogs()).not.toContain('ERR internal quota detail');
+    expect(logEntries('[chat] completion')).toEqual([]); // no confirmed reservation
   });
 
   it('returns 503 within ~1 s when the quota store hangs', async () => {
@@ -619,7 +636,17 @@ describe('/api/chat tier quotas: client disconnects', () => {
     expect(getChatModel).toHaveBeenCalledTimes(1); // resolved before reserving, never streamed
     expect(dailyCount(ANON_A)).toBe(1); // no refund
     expect(allLogs()).toContain('[chat] client disconnected after generation reservation');
-    expect(allLogs()).not.toContain('[chat] completion');
+    // The reservation stands, so it gets exactly one terminal event: not-started, with the
+    // reserved estimate and no usage (Task 3.6.4).
+    expect(logEntries('[chat] completion')).toEqual([
+      expect.objectContaining({
+        requestId: REQUEST_ID,
+        outcome: 'not-started',
+        usageStatus: 'missing',
+        reservedCostNanoUsd: 1_280_000,
+      }),
+    ]);
+    expect(logEntries('[chat] completion')[0]).not.toHaveProperty('usageCostNanoUsd');
   });
 });
 

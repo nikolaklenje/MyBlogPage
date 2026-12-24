@@ -333,6 +333,7 @@ describe('toGenerationReservation', () => {
     appStartMs: appNow,
     appMidpointMs: appNow,
     durationMs: 7,
+    reservedCostNanoUsd: 1_280_000,
   });
 
   it('maps a reservation, with the approximate clock skew', () => {
@@ -343,6 +344,7 @@ describe('toGenerationReservation', () => {
       dailyLimit: 5,
       clockSkewMs: 25,
       durationMs: 7,
+      reservedCostNanoUsd: 1_280_000, // exactly the cost the reservation was sent with
     });
     expect(toGenerationReservation([1, NOW, 30], context('authenticated'))).toMatchObject({
       dailyUsed: 30,

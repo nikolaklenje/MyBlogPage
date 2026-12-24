@@ -235,6 +235,7 @@ describe('toGenerationReservation', () => {
     appStartMs: NOW,
     appMidpointMs: NOW,
     durationMs: 4,
+    reservedCostNanoUsd: 2_530_000,
   });
 
   it('maps every reply code', () => {
@@ -245,6 +246,7 @@ describe('toGenerationReservation', () => {
       dailyLimit: 5,
       clockSkewMs: 10,
       durationMs: 4,
+      reservedCostNanoUsd: 2_530_000,
     });
     expect(toGenerationReservation([2, NOW, NOW - 30_000], context())).toMatchObject({
       outcome: 'visitor-limited',

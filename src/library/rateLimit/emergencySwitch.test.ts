@@ -51,7 +51,13 @@ async function load() {
   };
 }
 
-const context = { tier: 'anonymous' as const, appStartMs: NOW, appMidpointMs: NOW, durationMs: 3 };
+const context = {
+  tier: 'anonymous' as const,
+  appStartMs: NOW,
+  appMidpointMs: NOW,
+  durationMs: 3,
+  reservedCostNanoUsd: 1_280_000,
+};
 
 let fake: FakeUpstash;
 

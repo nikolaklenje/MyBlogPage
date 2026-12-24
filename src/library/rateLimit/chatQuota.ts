@@ -79,6 +79,12 @@ export type GenerationReservation =
       /** Redis clock − app clock (midpoint of the call), for observability. Approximate. */
       clockSkewMs: number;
       durationMs: number;
+      /**
+       * The estimated cost this reservation added to today's spending ledger: exactly the
+       * `costNanoUsd` sent to the script (Task 3.6.4, observability only). Present only on a
+       * confirmed reservation; never derived from the script reply.
+       */
+      reservedCostNanoUsd: number;
     }
   | {
       /** The visitor's own limit (daily takes precedence over minute). Nothing was written. */
@@ -560,6 +566,7 @@ export async function reserveGeneration(
       appStartMs,
       appMidpointMs,
       durationMs: elapsed(),
+      reservedCostNanoUsd: costNanoUsd,
     });
   } catch (error) {
     return unavailable(
@@ -579,6 +586,8 @@ type DecisionContext = {
   /** Midpoint of the call: only for the reported (approximate) `clockSkewMs`. */
   appMidpointMs: number;
   durationMs: number;
+  /** The cost argument sent to the script; returned only on a confirmed reservation. */
+  reservedCostNanoUsd: number;
 };
 
 const SCRIPT_ERRORS: Record<number, QuotaUnavailableKind> = {
@@ -613,7 +622,7 @@ export function toGenerationReservation(
   result: unknown,
   context: DecisionContext,
 ): GenerationReservation {
-  const { tier, appStartMs, appMidpointMs, durationMs } = context;
+  const { tier, appStartMs, appMidpointMs, durationMs, reservedCostNanoUsd } = context;
   const unavailable = (errorKind: QuotaUnavailableKind): GenerationReservation => ({
     outcome: 'unavailable',
     tier,
@@ -666,7 +675,15 @@ export function toGenerationReservation(
   switch (code) {
     case 1:
       if (value < 1 || value > dailyLimit) return unavailable('invalid-result');
-      return { outcome: 'reserved', tier, dailyUsed: value, dailyLimit, clockSkewMs, durationMs };
+      return {
+        outcome: 'reserved',
+        tier,
+        dailyUsed: value,
+        dailyLimit,
+        clockSkewMs,
+        durationMs,
+        reservedCostNanoUsd,
+      };
     case 2:
       return limited('visitor-limited', 'minute', minuteRetryAfterSeconds(value, nowMs));
     case 3:

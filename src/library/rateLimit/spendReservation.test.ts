@@ -136,6 +136,7 @@ describe('A. reservation cost and policy', () => {
       appStartMs: NOW,
       appMidpointMs: NOW,
       durationMs: 1,
+      reservedCostNanoUsd: 1_280_000,
     };
     expect(toGenerationReservation([6, NOW], context)).toEqual({
       outcome: 'capacity-limited',
