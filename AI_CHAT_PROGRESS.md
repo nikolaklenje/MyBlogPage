@@ -15,10 +15,10 @@ The working document for AI chat sessions: where the project stands, what is ope
 
 - **Phase:** 3 — Security, Rate Limiting, and Cost Control (in progress). Phases 1 and 2 are complete.
 - **Done in Phase 3:** Tasks 3.1–3.5. **Task 3.5 (global abuse protection) is complete**, merged through PR #78.
-- **In progress:** 3.6 — application-level spend limit and emergency disable switch. Approach approved for incremental delivery (Session 39); 3.6.1 (pricing) merged as **PR #80**; 3.6.2 (Redis emergency switch) merged as **PR #81** (`dev` at `0221dc1`). 3.6.3a (atomic spending reservation, $0.25/day) merged as **PR #82** (`dev` at `db9212f`) and **complete**: live-verified on real Upstash after the merge (Session 46). **3.6.3b (advisory spending check in count admission): implemented in PR #83** (branch `feature/ai-chat-spend-admission`, Session 47), uncommitted on top of `4edc175`; pending independent review and live Redis verification. Not complete.
+- **In progress:** 3.6 — application-level spend limit and emergency disable switch. Approach approved for incremental delivery (Session 39); 3.6.1 (pricing) merged as **PR #80**; 3.6.2 (Redis emergency switch) merged as **PR #81** (`dev` at `0221dc1`). 3.6.3a (atomic spending reservation, $0.25/day) merged as **PR #82** (`dev` at `db9212f`) and **complete**: live-verified on real Upstash after the merge (Session 46). **3.6.3b (advisory spending check in count admission): PR #83 open** (branch `feature/ai-chat-spend-admission`); implementation committed as `850df05` (Session 47) and approved in independent review; test-only review follow-ups in Session 48. **Pending Redis-only live verification**; not complete.
 - **Local chat now needs the development switch:** `/api/chat` answers 503 until `nicode:development:control:chat` is set to `enabled` ([runbook](docs/ai-chat/ARCHITECTURE.md#emergency-switch-operator-runbook)).
 - **`/api/chat` is development-only** (404 outside `NODE_ENV=development`) until Task 3.6 and the launch checklist below are done.
-- **Latest validation:** live (Session 46, `db9212f`) the three Redis script suites 135/135, Gemini and Supabase not contacted; offline (Session 47) `yarn test` 1292/1292, `tsc` clean, `yarn build` passes. Last full `yarn test:live` (Session 36, PR #78): 119 passed, 9 skipped; the one authorized live Gemini run (Session 35) passed within its budget. Details in the [Phase 3 archive](docs/ai-chat/archive/phase-3.md).
+- **Latest validation:** live (Session 46, `db9212f`) the three Redis script suites 135/135, Gemini and Supabase not contacted; offline (Session 48) `yarn test` 1292/1292, `tsc` clean (build last run in Session 47; no production code changed since). Last full `yarn test:live` (Session 36, PR #78): 119 passed, 9 skipped; the one authorized live Gemini run (Session 35) passed within its budget. Details in the [Phase 3 archive](docs/ai-chat/archive/phase-3.md).
 
 ## Completed milestones
 
@@ -120,7 +120,7 @@ To evaluate in later sub-tasks (not implemented):
 
 ## Recent sessions
 
-Full reports for Sessions 1–36 are in the archives; Sessions 37–47 live here in full.
+Full reports for Sessions 1–36 are in the archives; Sessions 37–48 live here in full.
 
 - **Session 33 (2026-12-17, Task 3.5.4, PR #77):** both global protections integrated into `/api/chat`; 503 `capacity_exhausted`; compatibility path removed. [Report](docs/ai-chat/archive/phase-3.md#2026-12-17--session-33-task-354-global-abuse-protection-integrated-into-apichat)
 - **Session 34 (2026-12-18, PR #77 follow-ups):** per-execution Redis scope for the Gemini live suite; NOSCRIPT-tolerant stage assertions. [Report](docs/ai-chat/archive/phase-3.md#2026-12-18--session-34-pr-77-review-follow-ups)
@@ -251,11 +251,20 @@ Implemented on PR #83 (`feature/ai-chat-spend-admission`, reviewed base `4edc175
 - **Not verified:** no Lua runtime locally, so the new admission Lua has run only as static text; real-Redis verification needs an approved live run. Session 46's `1550000:1` correction stands.
 - **Validation:** `yarn test` 36 files, 1292/1292; `npx tsc --noEmit` clean; Prettier on changed files; `git diff --check` clean; `NEXT_TELEMETRY_DISABLED=1 yarn build` passes. `yarn lint` fails as before (Next 16 / ESLint 8). No live Redis, Gemini or Supabase requests.
 
+### 2026-12-24 — Session 48 (PR #83 review follow-ups, test-only)
+
+Independent review of PR #83 at `850df05` (Session 47's implementation, committed and pushed by the user) **approved the production implementation**: thresholds and exact fit, accounting validation, switch and visitor precedence, midnight handling, the reservation staying authoritative, no extra normal-path round trips, and `RESERVE_SCRIPT` byte-identical to `db9212f` and to the stored fixture. **The reviewer** also extracted and ran the actual Lua scripts with a local Lua runtime and **simulated** Redis commands: 38 admission checks passed (both tiers' boundaries, invalid accounting, precedence, midnight); ten admissions with one minimum reservation left were all admitted, and ten subsequent sequential reservations gave exactly one acceptance and nine spending refusals (final ledger `250000000:61`). That is offline execution; it does not establish real Redis behaviour or concurrency.
+
+- **Finding 1 — accounting TTL protection (`chatAdmission.live`):** the successful-admission test checked only the ledger, with `PTTL ≤ before`, which would accept −1 (persistent) or −2 (missing). Now both the generation counter and the ledger are checked: before admission each PTTL is > 0 and ≤ the 1 h fixture expiry; afterwards each is still > 0 and ≤ its own value before. Exact values are still asserted. A new spending-refusal test applies the same checks (values unchanged, nothing counted). No sleeps or timing windows.
+- **Finding 2 — counting-limit precedence (`chatAdmission.live`):** the single test seeded only the daily counter. Replaced by three independent scenarios: spending exhausted + counting daily exhausted → `spend`, Retry-After to 00:00 UTC; spending exhausted + counting minute full (20 entries through `seedZset`, daily 5 of 200) → `spend`, the log's PTTL still > 0 and not extended; invalid accounting (counter without ledger) + counting daily and minute exhausted → `invalid-accounting`, never repaired. Each asserts counting state (raw day counter, minute log with scores) and accounting state unchanged; fixtures assert bounded positive expiries.
+- **Scope:** test and documentation only. Production files unchanged from `850df05`; no network-guard, policy or dependency change. Live suites edited, **not run**.
+- **Validation:** `yarn test` 36 files, 1292/1292; `npx tsc --noEmit` clean (includes the live sources); Prettier on changed files; `git diff --check` clean. No live Redis, Gemini or Supabase requests.
+
 ---
 
 ## Next session — exact starting point
 
-1. **Review the Task 3.6.3b implementation** (PR #83, Session 47; uncommitted until approved). Do not merge without approval.
+1. **Review the Session 48 test follow-ups** on PR #83 (pushed). Do not merge without approval.
 2. With separate approval, a **Redis-only live run** of `chatAdmission.live` (plus `reserveGeneration.live` and `chatQuota.live` for regression): the first real-Redis execution of the new admission Lua. No Gemini, no Supabase, no `chatRoute.live`.
 3. Mark 3.6.3b complete only after review and live verification; then Task 3.6.4 (cost observability), proposal first.
 

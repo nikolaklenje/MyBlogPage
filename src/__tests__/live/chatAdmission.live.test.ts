@@ -797,6 +797,32 @@ describe('pre-count admission script (live Upstash)', () => {
       expect(await t.accounting(t.sim.day)).toEqual(before);
     }
 
+    /**
+     * PTTL of both accounting keys of `day` (generation counter, ledger). Each must be a real,
+     * bounded expiry: > 0 (not −1 persistent, not −2 missing) and ≤ `maxMs`.
+     */
+    async function accountingTtls(t: Awaited<ReturnType<typeof load>>, day: number, maxMs: number) {
+      const ttls = {
+        gen: await t.redis.pttl(t.gen.day(day)),
+        spend: await t.redis.pttl(t.spend.day(day)),
+      };
+      for (const ttl of Object.values(ttls)) {
+        expect(ttl).toBeGreaterThan(0);
+        expect(ttl).toBeLessThanOrEqual(maxMs);
+      }
+      return ttls;
+    }
+    /** Admission must not persist, delete or extend either key: still > 0, never above before. */
+    async function expectTtlsNotExtended(
+      t: Awaited<ReturnType<typeof load>>,
+      day: number,
+      before: { gen: number; spend: number },
+    ) {
+      const after = await accountingTtls(t, day, Math.max(before.gen, before.spend));
+      expect(after.gen).toBeLessThanOrEqual(before.gen);
+      expect(after.spend).toBeLessThanOrEqual(before.spend);
+    }
+
     it.each(['anonymous', 'authenticated'] as const)(
       '%s: exact fit admitted; one nano-USD less room refused until 00:00 UTC, nothing written',
       async (tier) => {
@@ -877,14 +903,24 @@ describe('pre-count admission script (live Upstash)', () => {
       },
     );
 
-    it('a successful admission only reads accounting: values unchanged, TTL never extended', async () => {
+    it('a successful admission only reads accounting: values unchanged, both TTLs bounded and never extended', async () => {
       const t = await load();
       await t.seedGen(t.sim.day, 60, 100_000_000);
-      const ttlBefore = await t.redis.pttl(t.spend.day(t.sim.day));
+      const before = await accountingTtls(t, t.sim.day, t.seedSeconds.ex * 1_000);
       expect((await t.simAdmit(anon(), t.sim.noon)).outcome).toBe('admitted');
       expect(await t.accounting(t.sim.day)).toEqual({ gen: '60', spend: '100000000:60' });
-      expect(await t.redis.pttl(t.spend.day(t.sim.day))).toBeLessThanOrEqual(ttlBefore);
+      await expectTtlsNotExtended(t, t.sim.day, before);
       expect(await t.globalState(t.sim.day)).toEqual({ day: 1, minute: 1 }); // counting only
+    });
+
+    it('a spending refusal only reads accounting: values unchanged, both TTLs bounded and never extended', async () => {
+      const t = await load();
+      await t.seedGen(t.sim.day, 52, t.budget);
+      const before = await accountingTtls(t, t.sim.day, t.seedSeconds.ex * 1_000);
+      expect(await t.simAdmit(anon(), t.sim.noon)).toMatchObject({ limit: 'spend' });
+      expect(await t.accounting(t.sim.day)).toEqual({ gen: '52', spend: `${t.budget}:52` });
+      await expectTtlsNotExtended(t, t.sim.day, before);
+      expect(await t.globalState(t.sim.day)).toEqual({ day: 0, minute: 0 }); // nothing counted
     });
 
     it('a fresh day: both accounting keys absent → admitted, and still absent afterwards', async () => {
@@ -942,18 +978,65 @@ describe('pre-count admission script (live Upstash)', () => {
       await t.setSwitch('enabled');
     });
 
-    it('precedence: spending before the counting limits (minute and daily full)', async () => {
+    /** The full counting minute log (20 active entries) through the shared expiring fixture. */
+    const fillCountingMinute = (t: Awaited<ReturnType<typeof load>>) =>
+      t.seedZset(
+        t.global.minute,
+        Array.from({ length: 20 }, (_, i) => ({ score: t.sim.noon - 30_000 + i, member: `c${i}` })),
+      );
+    /** Counting state exactly as stored: the day counter (raw) and the minute log with scores. */
+    const countingState = async (t: Awaited<ReturnType<typeof load>>) => ({
+      day: await t.rawGet(t.global.day(t.sim.day)),
+      minute: await t.redis.zrange(t.global.minute, 0, -1, { withScores: true }),
+    });
+
+    it('precedence: spending exhausted + counting daily exhausted → spend (until 00:00 UTC)', async () => {
       const t = await load();
       await t.seedGen(t.sim.day, 52, t.budget);
       await t.redis.set(t.global.day(t.sim.day), '200', t.seedSeconds);
+      const [counting, accounting] = [await countingState(t), await t.accounting(t.sim.day)];
       expect(await t.simAdmit(anon(), t.sim.noon)).toMatchObject({
+        outcome: 'capacity-limited',
         limit: 'spend',
         retryAfterSeconds: UNTIL_MIDNIGHT,
       });
-      await t.redis.set(t.gen.day(t.sim.day), '3', t.seedSeconds); // now inconsistent
-      expect(await t.simAdmit(anon(), t.sim.noon + 1)).toMatchObject({
+      expect(await countingState(t)).toEqual(counting);
+      expect(await t.accounting(t.sim.day)).toEqual(accounting);
+    });
+
+    it('precedence: spending exhausted + counting minute exhausted (daily below its limit) → spend', async () => {
+      const t = await load();
+      await t.seedGen(t.sim.day, 52, t.budget);
+      await t.redis.set(t.global.day(t.sim.day), '5', t.seedSeconds); // 5 of 200
+      await fillCountingMinute(t); // asserts a bounded positive fixture expiry
+      const minuteTtl = await t.redis.pttl(t.global.minute);
+      const [counting, accounting] = [await countingState(t), await t.accounting(t.sim.day)];
+      // Without the spending refusal this log would answer the counting minute limit.
+      expect(await t.simAdmit(anon(), t.sim.noon)).toMatchObject({
+        outcome: 'capacity-limited',
+        limit: 'spend',
+        retryAfterSeconds: UNTIL_MIDNIGHT,
+      });
+      expect(await countingState(t)).toEqual(counting);
+      expect(await t.accounting(t.sim.day)).toEqual(accounting);
+      const after = await t.redis.pttl(t.global.minute);
+      expect(after).toBeGreaterThan(0);
+      expect(after).toBeLessThanOrEqual(minuteTtl); // not re-expired: nothing was written
+    });
+
+    it('precedence: invalid accounting wins over exhausted counting capacity (daily and minute)', async () => {
+      const t = await load();
+      await t.redis.set(t.gen.day(t.sim.day), '3', t.seedSeconds); // a counter without its ledger
+      await t.redis.set(t.global.day(t.sim.day), '200', t.seedSeconds);
+      await fillCountingMinute(t);
+      const [counting, accounting] = [await countingState(t), await t.accounting(t.sim.day)];
+      expect(accounting).toEqual({ gen: '3', spend: null });
+      expect(await t.simAdmit(anon(), t.sim.noon)).toMatchObject({
+        outcome: 'unavailable',
         errorKind: 'invalid-accounting',
       });
+      expect(await countingState(t)).toEqual(counting);
+      expect(await t.accounting(t.sim.day)).toEqual(accounting); // never repaired
     });
   });
 
