@@ -66,6 +66,7 @@ const RESERVED: GenerationReservation = {
   dailyLimit: 5,
   clockSkewMs: 0,
   durationMs: 0,
+  reservedCostNanoUsd: 1_280_000,
 };
 const quotaLimited = (
   limit: 'minute' | 'daily',

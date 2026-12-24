@@ -69,6 +69,11 @@ vi.mock('@/library/ai/model', async (importOriginal) => {
 
 const DAY_MS = 86_400_000;
 const SECRET = Buffer.from(FAKE_HMAC_SECRET, 'base64');
+
+// Every log from count admission on carries the request's random correlation ID (Task 3.6.4).
+const REQUEST_ID = expect.stringMatching(
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+);
 const IP_A = '203.0.113.10';
 const IP_B = '198.51.100.20';
 
@@ -315,6 +320,7 @@ describe('/api/chat global capacity: counting limits (before countTokens)', () =
     expectVisitorUntouched();
     expect(admissionLogs()).toEqual([
       {
+        requestId: REQUEST_ID,
         outcome: 'capacity-limited',
         tier: 'anonymous',
         limit: 'minute',
@@ -428,7 +434,13 @@ describe('/api/chat global capacity: store failures fail closed', () => {
     expect(upstash.quotaCalls()).toHaveLength(0);
     expect(providerCalls).toBe(0);
     expect(admissionLogs()).toEqual([
-      { outcome: 'unavailable', tier: 'anonymous', errorKind, durationMs: expect.any(Number) },
+      {
+        requestId: REQUEST_ID,
+        outcome: 'unavailable',
+        tier: 'anonymous',
+        errorKind,
+        durationMs: expect.any(Number),
+      },
     ]);
     expect(allLogs()).not.toContain('ERR internal admission detail');
   });
@@ -570,6 +582,7 @@ describe('/api/chat spending budget (3.6.3a reservation; 3.6.3b advisory admissi
     expect([day(genDay()), ledger()]).toEqual([52, `${BUDGET}:52`]); // nothing written
     expect(admissionLogs()).toEqual([
       {
+        requestId: REQUEST_ID,
         outcome: 'capacity-limited',
         tier: 'anonymous',
         limit: 'spend',

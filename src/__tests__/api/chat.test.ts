@@ -58,6 +58,7 @@ const RESERVED: GenerationReservation = {
   dailyLimit: 5,
   clockSkewMs: 0,
   durationMs: 0,
+  reservedCostNanoUsd: 1_280_000,
 };
 const quota = vi.hoisted(() => ({
   admission: undefined as CountAdmissionDecision | undefined,
@@ -79,12 +80,20 @@ type StreamPart = Parameters<typeof simulateReadableStream>[0]['chunks'][number]
 
 const SECRET = 'SECRET-PROVIDER-DETAIL-123';
 
+// Every log from count admission on carries the request's random correlation ID (Task 3.6.4).
+const REQUEST_ID = expect.stringMatching(
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+);
+
 const finishPart = {
   type: 'finish',
   finishReason: { unified: 'stop', raw: 'STOP' },
   usage: {
     inputTokens: { total: 12, noCache: 12, cacheRead: 0, cacheWrite: undefined },
     outputTokens: { total: 7, text: 7, reasoning: 0 },
+    // Gemini's raw usageMetadata, as @ai-sdk/google passes it through: without it, usage is
+    // `partial` and the completion log omits token counts (costObservation.ts).
+    raw: { promptTokenCount: 12, candidatesTokenCount: 7, totalTokenCount: 19 },
   },
 } as const;
 
@@ -792,7 +801,15 @@ describe('/api/chat quota decisions (both stages)', () => {
           stage === 'admission' ? '[chat] count admission' : '[chat] generation reservation';
         expect(
           spies[level].mock.calls.filter(([first]) => first === label).map(([, e]) => e),
-        ).toEqual([{ outcome: 'disabled', tier: 'authenticated', reason, durationMs: 2 }]);
+        ).toEqual([
+          {
+            requestId: REQUEST_ID,
+            outcome: 'disabled',
+            tier: 'authenticated',
+            reason,
+            durationMs: 2,
+          },
+        ]);
       },
     );
   });
@@ -811,13 +828,26 @@ describe('/api/chat quota decisions (both stages)', () => {
         .flatMap((spy) => spy.mock.calls)
         .filter(([first]) => first === label)
         .map(([, e]) => e);
-    expect(entries('[chat] count admission')).toEqual([
-      { outcome: 'admitted', tier: 'anonymous', globalUsedToday: 1, clockSkewMs: 0, durationMs: 0 },
-      { outcome: 'admitted', tier: 'anonymous', globalUsedToday: 1, clockSkewMs: 0, durationMs: 0 },
-    ]);
+    const admitted = {
+      requestId: REQUEST_ID,
+      outcome: 'admitted',
+      tier: 'anonymous',
+      globalUsedToday: 1,
+      clockSkewMs: 0,
+      durationMs: 0,
+    };
+    expect(entries('[chat] count admission')).toEqual([admitted, admitted]);
     expect(entries('[chat] generation reservation')).toEqual([
-      { outcome: 'reserved', tier: 'anonymous', clockSkewMs: 0, durationMs: 0 },
       {
+        requestId: REQUEST_ID,
+        outcome: 'reserved',
+        tier: 'anonymous',
+        reservedCostNanoUsd: 1_280_000,
+        clockSkewMs: 0,
+        durationMs: 0,
+      },
+      {
+        requestId: REQUEST_ID,
         outcome: 'capacity-limited',
         tier: 'anonymous',
         limit: 'minute',
