@@ -209,6 +209,53 @@ export type GenerationReservation =
  * again; the global log on the next reservation, a visitor's log only if that visitor returns).
  * A duplicate ({13}) adds no member, so it neither creates a log nor changes an existing TTL.
  */
+/**
+ * Shared Lua (Task 3.6.3b): the spending-accounting validation of ADR-20, spliced VERBATIM into
+ * both quota scripts so the generation reservation and the advisory admission check apply
+ * exactly the same rules. Text fragments, not functions: `RESERVE_SCRIPT` must stay
+ * byte-identical to its live-verified version (`db9212f`, pinned by `spendAdmission.test.ts`).
+ *
+ * `CANONICAL_INT_LUA` defines `canonical(value)`. Requires, defined before it: `int(value)`.
+ */
+export const CANONICAL_INT_LUA = `-- A stored integer in canonical form only (no sign, spaces, exponent or leading zeros).
+local function canonical(value)
+  if type(value) ~= 'string' or not string.match(value, '^%d+$') then return nil end
+  local n = int(value)
+  if n == nil or string.format('%.0f', n) ~= value then return nil end
+  return n
+end
+`;
+
+/**
+ * `GENERATION_ACCOUNTING_LUA` reads the GLOBAL GENERATION day counter and the spending ledger
+ * (never the counting counter) and validates them together, read-only:
+ * - both absent → `gUsed, spent = 0, 0` (a fresh day);
+ * - exactly one present → `return {15, nowMs}`; a non-canonical counter → `return {11, nowMs}`;
+ * - a non-canonical, mismatched, above-10^13 or implausible ledger (outside
+ *   [accounted × minCost, accounted × maxCost]) or present zeros → `return {15, nowMs}`;
+ * - a key of another type raises WRONGTYPE at its GET (a Redis error, fails closed).
+ * Requires these locals, in scope before it: `globalDayKey` (the generation day key of Redis's
+ * day), `spendKey` (the ledger of the same day and environment), `minCost`, `maxCost`,
+ * `MAX_COST`, `nowMs` and `canonical` (`CANONICAL_INT_LUA`). Defines `gUsed` and `spent` as
+ * locals of the enclosing block. Two GETs; it never writes.
+ */
+export const GENERATION_ACCOUNTING_LUA = `local gRaw = redis.call('GET', globalDayKey)
+local sRaw = redis.call('GET', spendKey)
+local gUsed, spent = 0, 0
+if gRaw or sRaw then
+  if not gRaw or not sRaw then return {15, nowMs} end
+  gUsed = canonical(gRaw)
+  if not gUsed then return {11, nowMs} end
+  local sText, aText = string.match(sRaw, '^(%d+):(%d+)$')
+  local accounted = canonical(aText)
+  spent = canonical(sText)
+  if gUsed < 1 or not spent or not accounted or accounted ~= gUsed or spent > MAX_COST
+    or accounted * minCost > spent or spent > accounted * maxCost then
+    return {15, nowMs}
+  end
+end
+`;
+
 /** Exported for the live suite (argument validation and partial-failure checks on real Redis). */
 export const RESERVE_SCRIPT = `
 local MAX_SAFE, MAX_COST = 9007199254740991, 10000000000000
@@ -219,14 +266,7 @@ local function int(value)
   return n
 end
 
--- A stored integer in canonical form only (no sign, spaces, exponent or leading zeros).
-local function canonical(value)
-  if type(value) ~= 'string' or not string.match(value, '^%d+$') then return nil end
-  local n = int(value)
-  if n == nil or string.format('%.0f', n) ~= value then return nil end
-  return n
-end
-
+${CANONICAL_INT_LUA}
 local perMinute, perDay, windowMs = int(ARGV[1]), int(ARGV[2]), int(ARGV[3])
 local appStartMs, reservationId, maxSkewMs = int(ARGV[4]), ARGV[5], int(ARGV[7])
 local gPerMinute, gPerDay = int(ARGV[8]), int(ARGV[9])
@@ -291,22 +331,7 @@ if vBlocking then return {2, nowMs, vBlocking} end
 -- 2. Application-wide accounting: the generation day counter and the spending ledger, read by
 -- presence first (absent is never treated as 0 before both are known), then checked together.
 local globalDayKey, spendKey = KEYS[7 + offset], KEYS[11 + offset]
-local gRaw = redis.call('GET', globalDayKey)
-local sRaw = redis.call('GET', spendKey)
-local gUsed, spent = 0, 0
-if gRaw or sRaw then
-  if not gRaw or not sRaw then return {15, nowMs} end
-  gUsed = canonical(gRaw)
-  if not gUsed then return {11, nowMs} end
-  local sText, aText = string.match(sRaw, '^(%d+):(%d+)$')
-  local accounted = canonical(aText)
-  spent = canonical(sText)
-  if gUsed < 1 or not spent or not accounted or accounted ~= gUsed or spent > MAX_COST
-    or accounted * minCost > spent or spent > accounted * maxCost then
-    return {15, nowMs}
-  end
-end
-
+${GENERATION_ACCOUNTING_LUA}
 -- 3. Application-wide generation capacity and the spending budget.
 if gUsed >= gPerDay then return {5, nowMs, gUsed} end
 if spent + cost > budget then return {6, nowMs} end

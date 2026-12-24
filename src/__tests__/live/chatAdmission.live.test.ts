@@ -11,6 +11,7 @@ import {
 import { seedZsetFixture, type ZsetFixtureEntry } from '@/__tests__/helpers/liveFixtures';
 import type { CountAdmissionDecision } from '@/library/rateLimit/chatAdmission';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
+import { CHAT_SPEND_POLICY } from '@/library/rateLimit/policy';
 
 /**
  * Live checks of the pre-count admission Lua script (`chatAdmission.ts`, Task 3.5.2) against the
@@ -32,6 +33,9 @@ import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
  *   test-only script time on SIM_DAY (two UTC days after Redis's date), so they never depend on
  *   when the suite runs. Concurrency, skew and TTL tests also run on the production path (Redis
  *   TIME) and handle a straddled 00:00 UTC explicitly.
+ * Advisory spending (Task 3.6.3b, ADR-21): the generation counter and the ledger are seeded
+ *   consistently with plain SETs WITH a safety expiry (`seedGen`), wrong-typed ones through the
+ *   shared scope-checked sorted-set fixture; every check asserts they are only ever READ.
  * Output: counts and timings only — never keys, subjects or credentials.
  */
 
@@ -159,6 +163,15 @@ async function load() {
   });
   const rawGet = (key: string): Promise<unknown> => rawRedis.get(key);
   const global = { minute: minuteKey(globalBase), day: (day: number) => dayKey(globalBase, day) };
+  // Task 3.6.3b: the GENERATION day counter and the ledger the admission reads (never writes).
+  const genBase = quota.getGlobalGenerationKeyBase();
+  const spendBase = quota.getGlobalSpendKeyBase();
+  const gen = { day: (day: number) => dayKey(genBase, day) };
+  const spend = { day: (day: number) => dayKey(spendBase, day) };
+  const bounds = quota.reservationCostBounds() ?? { min: Number.NaN, max: Number.NaN };
+  const tierMin = (tier: QuotaSubject['tier']) =>
+    quota.reservationCostNanoUsd(tier, 1) ?? Number.NaN;
+  const budget = CHAT_SPEND_POLICY.dailyBudgetNanoUsd;
 
   const simDay = utcDay(await redisNowMs()) + 2;
   const sim = { day: simDay, noon: simDay * DAY_MS + 12 * HOUR_MS, start: simDay * DAY_MS };
@@ -193,6 +206,46 @@ async function load() {
     expect(pttlMs).toBeGreaterThan(0); // bounded: an interrupted run cannot leave it persistent
     expect(pttlMs).toBeLessThanOrEqual(ttlMs);
   };
+  /** A consistent generation counter and ledger, as the reservation writes them (expiring). */
+  const seedGen = async (day: number, count: number, spent: number) => {
+    await redis.set(gen.day(day), String(count), seedSeconds);
+    await redis.set(spend.day(day), `${spent}:${count}`, seedSeconds);
+  };
+  /** Both accounting keys exactly as stored (raw reader), for read-only assertions. */
+  const accounting = async (day: number) => ({
+    gen: await rawGet(gen.day(day)),
+    spend: await rawGet(spend.day(day)),
+  });
+  /** The admission script's declared keys for a direct EVAL: KEYS[1..15], SIM_DAY ± 1. */
+  const admitKeys = (subject: QuotaSubject) => {
+    const v = visitorKeys(subject);
+    const days = [sim.day - 1, sim.day, sim.day + 1];
+    return [
+      v.minute,
+      ...days.map(v.day),
+      global.minute,
+      ...days.map(global.day),
+      controlKey,
+      ...days.map(gen.day),
+      ...days.map(spend.day),
+    ];
+  };
+  /** Valid ARGV[1..13] for an anonymous visitor at `ms` (both clocks). */
+  const admitArgs = (ms: number, id: string = randomUUID()) => [
+    '2',
+    '5',
+    '20',
+    '200',
+    '60000',
+    String(ms),
+    id,
+    String(ms),
+    '86400000',
+    String(tierMin('anonymous')),
+    String(budget),
+    String(bounds.min),
+    String(bounds.max),
+  ];
 
   return {
     ...admission,
@@ -211,6 +264,15 @@ async function load() {
     globalState,
     seedSeconds,
     seedZset,
+    gen,
+    spend,
+    bounds,
+    tierMin,
+    budget,
+    seedGen,
+    accounting,
+    admitKeys,
+    admitArgs,
   };
 }
 
@@ -656,47 +718,38 @@ describe('pre-count admission script (live Upstash)', () => {
       ['a 65-character reservation ID', 6, 'x'.repeat(65)],
       ['a skew cutoff above 24 h', 8, '86400001'],
       ['a non-numeric time override', 7, 'noon'],
+      // Task 3.6.3b: ARGV[10..13] (tier minimum, budget, lower and upper reservation bound).
+      ['a tier minimum below the lower bound', 9, '1'],
+      ['a fractional tier minimum', 9, '1250300.5'],
+      ['a zero budget', 10, '0'],
+      ['a budget above 10^13', 10, '10000000000001'],
+      ['a zero lower bound', 11, '0'],
+      ['an upper bound below the lower bound', 12, '1250299'],
+      ['an upper bound above 10^13', 12, '10000000000001'],
     ])('rejects %s ({10}) and writes nothing', async (_l, index, bad) => {
       const t = await load();
-      const v = t.visitorKeys(anon());
-      const days = [t.sim.day - 1, t.sim.day, t.sim.day + 1];
-      const counters = [v.minute, ...days.map(v.day), t.global.minute, ...days.map(t.global.day)];
-      const keys = [...counters, t.controlKey]; // KEYS[9]: the switch
-      const args = [
-        '2',
-        '5',
-        '20',
-        '200',
-        '60000',
-        String(t.sim.noon),
-        randomUUID(),
-        String(t.sim.noon),
-        '86400000',
-      ];
+      const keys = t.admitKeys(anon()); // KEYS[9] the switch; KEYS[10..15] accounting
+      const counters = keys.filter((key) => key !== t.controlKey);
+      // The unmodified arguments are valid: each case fails for its own reason only.
+      const args = t.admitArgs(t.sim.noon);
       args[index] = bad;
       expect(await t.redis.eval(t.ADMIT_SCRIPT, keys, args)).toEqual([10]);
-      expect(await t.redis.exists(...counters)).toBe(0); // no quota counter written
+      expect(await t.redis.exists(...counters)).toBe(0); // no quota or accounting key written
       expect(await t.redis.get(t.controlKey)).toBe('enabled'); // the switch is untouched
+    });
+
+    it('the same keys and arguments, unmodified, are admitted (the {10} cases are not vacuous)', async () => {
+      const t = await load();
+      expect(
+        await t.redis.eval(t.ADMIT_SCRIPT, t.admitKeys(anon()), t.admitArgs(t.sim.noon)),
+      ).toEqual([1, t.sim.noon, 1]);
     });
 
     it('a duplicate reservation ID fails closed ({13}); the global day over-counts by one', async () => {
       const t = await load();
-      const v = t.visitorKeys(anon());
-      const days = [t.sim.day - 1, t.sim.day, t.sim.day + 1];
-      const counters = [v.minute, ...days.map(v.day), t.global.minute, ...days.map(t.global.day)];
-      const keys = [...counters, t.controlKey]; // KEYS[9]: the switch
+      const keys = t.admitKeys(anon());
       const id = randomUUID();
-      const args = (ms: number) => [
-        '2',
-        '5',
-        '20',
-        '200',
-        '60000',
-        String(ms),
-        id,
-        String(ms),
-        '86400000',
-      ];
+      const args = (ms: number) => t.admitArgs(ms, id);
       expect(await t.redis.eval(t.ADMIT_SCRIPT, keys, args(t.sim.noon))).toEqual([
         1,
         t.sim.noon,
@@ -732,6 +785,175 @@ describe('pre-count admission script (live Upstash)', () => {
       const decision = await withAppClock(now + 25 * HOUR_MS, () => t.admitTokenCount(anon()));
       expect(decision).toMatchObject({ outcome: 'unavailable', errorKind: 'clock-skew' });
       expect(await t.redis.exists(t.global.minute)).toBe(0);
+    });
+  });
+
+  describe('advisory spending check (Task 3.6.3b): read only, before counting', () => {
+    const UNTIL_MIDNIGHT = 43_200; // from SIM_DAY 12:00 UTC
+
+    /** Nothing counted, and both accounting keys exactly as seeded. */
+    async function expectNothingWritten(t: Awaited<ReturnType<typeof load>>, before: unknown) {
+      expect(await t.globalState(t.sim.day)).toEqual({ day: 0, minute: 0 });
+      expect(await t.accounting(t.sim.day)).toEqual(before);
+    }
+
+    it.each(['anonymous', 'authenticated'] as const)(
+      '%s: exact fit admitted; one nano-USD less room refused until 00:00 UTC, nothing written',
+      async (tier) => {
+        const t = await load();
+        const subject = () => (tier === 'anonymous' ? anon() : user());
+        const min = t.tierMin(tier);
+        await t.seedGen(t.sim.day, 60, t.budget - min);
+        expect((await t.simAdmit(subject(), t.sim.noon)).outcome).toBe('admitted');
+        expect(await t.accounting(t.sim.day)).toEqual({
+          gen: '60',
+          spend: `${t.budget - min}:60`,
+        }); // admission reserves no money
+
+        await t.redis.del(t.global.day(t.sim.day), t.global.minute);
+        await t.seedGen(t.sim.day, 60, t.budget - min + 1);
+        const before = await t.accounting(t.sim.day);
+        expect(await t.simAdmit(subject(), t.sim.noon + 1)).toMatchObject({
+          outcome: 'capacity-limited',
+          tier,
+          limit: 'spend',
+          retryAfterSeconds: UNTIL_MIDNIGHT,
+        });
+        await expectNothingWritten(t, before);
+      },
+    );
+
+    it('the same remaining budget (2,000,000): anonymous admitted, authenticated refused', async () => {
+      const t = await load();
+      await t.seedGen(t.sim.day, 60, t.budget - 2_000_000);
+      expect((await t.simAdmit(user(), t.sim.noon)).outcome).toBe('capacity-limited');
+      expect((await t.simAdmit(anon(), t.sim.noon + 1)).outcome).toBe('admitted');
+    });
+
+    it('a budget lowered below valid existing spending is exhaustion, not corruption', async () => {
+      const t = await load();
+      await t.seedGen(t.sim.day, 60, 260_000_000);
+      expect(await t.simAdmit(anon(), t.sim.noon)).toMatchObject({ limit: 'spend' });
+    });
+
+    it.each([
+      ['counter present, ledger missing', '5', undefined, 'invalid-accounting'],
+      ['ledger present, counter missing', undefined, '6251500:5', 'invalid-accounting'],
+      ['accounted ≠ counter', '5', '7000000:6', 'invalid-accounting'],
+      ['existing zero state', '0', '0:0', 'invalid-accounting'],
+      ['spend below the smallest reservation', '1', '1250299:1', 'invalid-accounting'],
+      ['spend above the largest reservation', '1', '4900001:1', 'invalid-accounting'],
+      ['a non-canonical ledger (leading zero)', '1', '01250300:1', 'invalid-accounting'],
+      ['a malformed ledger', '1', 'abc', 'invalid-accounting'],
+      ['a non-canonical counter (leading zero)', '01', '1250300:1', 'invalid-state'],
+    ] as const)('%s → %s, nothing written or repaired', async (_l, counter, stored, kind) => {
+      const t = await load();
+      if (counter !== undefined) await t.redis.set(t.gen.day(t.sim.day), counter, t.seedSeconds);
+      if (stored !== undefined) await t.redis.set(t.spend.day(t.sim.day), stored, t.seedSeconds);
+      const before = await t.accounting(t.sim.day);
+      expect(await t.simAdmit(anon(), t.sim.noon)).toMatchObject({
+        outcome: 'unavailable',
+        errorKind: kind,
+      });
+      await expectNothingWritten(t, before);
+    });
+
+    it.each(['generation counter', 'ledger'] as const)(
+      'a %s of the wrong type → Redis error before any write',
+      async (target) => {
+        const t = await load();
+        if (target === 'ledger') {
+          await t.redis.set(t.gen.day(t.sim.day), '1', t.seedSeconds);
+          await t.seedZset(t.spend.day(t.sim.day), [{ score: 1, member: 'x' }]); // wrong type
+        } else {
+          await t.seedZset(t.gen.day(t.sim.day), [{ score: 1, member: 'x' }]); // wrong type
+          await t.redis.set(t.spend.day(t.sim.day), '1250300:1', t.seedSeconds);
+        }
+        expect(await t.simAdmit(anon(), t.sim.noon)).toMatchObject({
+          outcome: 'unavailable',
+          errorKind: 'response',
+        });
+        expect(await t.globalState(t.sim.day)).toEqual({ day: 0, minute: 0 });
+      },
+    );
+
+    it('a successful admission only reads accounting: values unchanged, TTL never extended', async () => {
+      const t = await load();
+      await t.seedGen(t.sim.day, 60, 100_000_000);
+      const ttlBefore = await t.redis.pttl(t.spend.day(t.sim.day));
+      expect((await t.simAdmit(anon(), t.sim.noon)).outcome).toBe('admitted');
+      expect(await t.accounting(t.sim.day)).toEqual({ gen: '60', spend: '100000000:60' });
+      expect(await t.redis.pttl(t.spend.day(t.sim.day))).toBeLessThanOrEqual(ttlBefore);
+      expect(await t.globalState(t.sim.day)).toEqual({ day: 1, minute: 1 }); // counting only
+    });
+
+    it('a fresh day: both accounting keys absent → admitted, and still absent afterwards', async () => {
+      const t = await load();
+      expect((await t.simAdmit(user(), t.sim.noon)).outcome).toBe('admitted');
+      expect(await t.accounting(t.sim.day)).toEqual({ gen: null, spend: null });
+    });
+
+    it('10 concurrent admissions at the threshold all pass; no money moves; 10 counted', async () => {
+      const t = await load();
+      await t.seedGen(t.sim.day, 60, t.budget - t.tierMin('anonymous'));
+      const decisions = await withAppClock(t.sim.noon, () =>
+        Promise.all(
+          Array.from({ length: 10 }, (_, i) =>
+            t.admitTokenCount(anon(), { scriptTimeMs: t.sim.noon + i }),
+          ),
+        ),
+      );
+      expect(tally(decisions)).toEqual({ admitted: 10 });
+      expect(await t.accounting(t.sim.day)).toEqual({
+        gen: '60',
+        spend: `${t.budget - t.tierMin('anonymous')}:60`,
+      });
+      expect(await t.globalState(t.sim.day)).toEqual({ day: 10, minute: 10 });
+    });
+
+    it('UTC midnight: refused at the last ms of a spent day, admitted on the next (fresh) day', async () => {
+      const t = await load();
+      await t.seedGen(t.sim.day, 52, t.budget);
+      const last = (t.sim.day + 1) * DAY_MS - 1;
+      expect(await t.simAdmit(anon(), last)).toMatchObject({
+        limit: 'spend',
+        retryAfterSeconds: 1,
+      });
+      // Redis has crossed midnight, the app clock has not: Redis's day selects the keys.
+      const next = await withAppClock(last, () =>
+        t.admitTokenCount(anon(), { scriptTimeMs: last + 1 }),
+      );
+      expect(next.outcome).toBe('admitted');
+      expect(await t.accounting(t.sim.day)).toEqual({ gen: '52', spend: `${t.budget}:52` });
+      expect(await t.accounting(t.sim.day + 1)).toEqual({ gen: null, spend: null });
+    });
+
+    it('precedence: a disabled switch, then the visitor 429, win over a spent budget', async () => {
+      const t = await load();
+      const subject = anon();
+      await t.seedGen(t.sim.day, 52, t.budget);
+      await t.redis.set(t.visitorKeys(subject).day(t.sim.day), '5', t.seedSeconds);
+      expect(await t.simAdmit(subject, t.sim.noon)).toMatchObject({
+        outcome: 'visitor-limited',
+        limit: 'daily',
+      });
+      await t.setSwitch('disabled');
+      expect(await t.simAdmit(subject, t.sim.noon + 1)).toMatchObject({ outcome: 'disabled' });
+      await t.setSwitch('enabled');
+    });
+
+    it('precedence: spending before the counting limits (minute and daily full)', async () => {
+      const t = await load();
+      await t.seedGen(t.sim.day, 52, t.budget);
+      await t.redis.set(t.global.day(t.sim.day), '200', t.seedSeconds);
+      expect(await t.simAdmit(anon(), t.sim.noon)).toMatchObject({
+        limit: 'spend',
+        retryAfterSeconds: UNTIL_MIDNIGHT,
+      });
+      await t.redis.set(t.gen.day(t.sim.day), '3', t.seedSeconds); // now inconsistent
+      expect(await t.simAdmit(anon(), t.sim.noon + 1)).toMatchObject({
+        errorKind: 'invalid-accounting',
+      });
     });
   });
 
