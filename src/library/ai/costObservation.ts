@@ -26,6 +26,12 @@ import { MAX_COST_NANO_USD, estimateUsageCostNanoUsd } from '@/library/ai/pricin
  * complete. Thinking, cache and tool-use counts are optional — Gemini omits them when there are
  * none, and the provider maps absence to 0 — but when supplied they must be valid and agree.
  * For our single-step request the SDK keeps the step's `raw` in the end usage.
+ *
+ * Gemini's `UsageMetadata` reference (https://ai.google.dev/api/generate-content, now served at
+ * aistudio.google.com/api-reference/generate-content; read 2026-12-24) documents
+ * `promptTokenCount` as including cached content (`cachedContentTokenCount` is the cached part
+ * of the prompt; tool-use prompt tokens are separate) and `totalTokenCount` as "prompt + tool-use
+ * prompt + thoughts + response candidates". The consistency checks below follow that.
  */
 
 export type UsageStatus = 'reported' | 'missing' | 'partial' | 'invalid' | 'unpriced';
@@ -48,7 +54,9 @@ export type CostObservation =
 
 /**
  * Classifies the reported usage and, only when it is complete and consistent, estimates its cost
- * with the existing pricing (`estimateUsageCostNanoUsd`). Never throws for any input.
+ * with the existing pricing (`estimateUsageCostNanoUsd`). Never throws: usage that cannot be read
+ * (a throwing getter or proxy trap) is classified `invalid`. Every read happens inside one small
+ * try/catch boundary; route-level failure isolation (Task 3.6.4b) is still required around it.
  *
  * Precedence — the first matching rule decides:
  *  1. `reservedCostNanoUsd` not a safe integer in [1, MAX_COST_NANO_USD] → `{ usageStatus:
@@ -56,8 +64,9 @@ export type CostObservation =
  *     so this is a defect, and usage is not examined).
  *  2. usage `undefined`/`null` → `missing`; any other non-object → `invalid`.
  *  3. A supplied value that is malformed — a count that is not a non-negative safe integer
- *     (wrong type, negative, fractional, NaN, ±Infinity, unsafe), a details object or `raw` that
- *     is not a plain object → `invalid`. `null` in `raw` means omitted (the provider's schema
+ *     (wrong type, negative, fractional, NaN, ±Infinity, unsafe), a usage, details or `raw` value
+ *     that is not a plain object (prototype `Object.prototype` or `null`: not a Date, Map, array
+ *     or class instance), or a value that cannot be read → `invalid`. `null` in `raw` means omitted (the provider's schema
  *     allows it); in the normalized usage it is malformed. Malformed beats missing: something
  *     was supplied.
  *  4. Nothing supplied at all (no normalized count, no raw count) → `missing`.
@@ -74,6 +83,19 @@ export function observeGenerationCost(
   usage: LanguageModelUsage | undefined,
 ): CostObservation {
   if (!isCost(reservedCostNanoUsd)) return { usageStatus: 'invalid' };
+  try {
+    return classify(reservedCostNanoUsd, usage);
+  } catch {
+    // Only reachable for unreadable input (getters, proxies): nothing about it is reported.
+    return { usageStatus: 'invalid', reservedCostNanoUsd };
+  }
+}
+
+/** Rules 2–9 of `observeGenerationCost`, for a valid reserved value. May throw on unreadable usage. */
+function classify(
+  reservedCostNanoUsd: number,
+  usage: LanguageModelUsage | undefined,
+): CostObservation {
   const other = (usageStatus: Exclude<UsageStatus, 'reported'>): CostObservation => ({
     usageStatus,
     reservedCostNanoUsd,
@@ -182,32 +204,41 @@ function readCounts(
 
 /**
  * True if supplied values cannot all be right. Each check runs only when its values are present
- * (an omitted optional value is not a contradiction). Normalized usage on its own:
- *  - cacheRead ≤ input; noCache + cacheRead = input; reasoning ≤ output; text + reasoning =
- *    output; total = input + output.
+ * (an omitted optional value is not a contradiction; an absent count is never taken as 0 except
+ * where the provider mapping itself does so). Normalized usage on its own:
+ *  - each component ≤ its total, on its own: noCache, cacheRead ≤ input; text, reasoning ≤
+ *    output;
+ *  - exact sums when both components are present: noCache + cacheRead = input, text +
+ *    reasoning = output;
+ *  - total ≥ the known totals (input, output), and = input + output when both are present.
  * Against `raw`, per the provider mapping above (optional raw counts count as 0, as it does):
- *  - cached ≤ prompt + toolUse;
- *  - input = prompt + toolUse; cacheRead = cached; text = candidates; reasoning = thoughts;
- *    output = candidates + thoughts — each when the raw side it needs is present;
+ *  - cached ≤ prompt (cached content is part of the prompt; tool-use tokens are separate);
+ *  - input = prompt + toolUse; noCache = prompt + toolUse − cached; cacheRead = cached; text =
+ *    candidates; reasoning = thoughts; output = candidates + thoughts — each when the raw side
+ *    it needs is present;
  *  - a raw count present but the normalized value it maps to absent (the provider always fills
  *    it from raw);
- *  - raw `totalTokenCount`, when supplied with prompt and candidates, = prompt + candidates +
- *    thoughts + toolUse (cached is part of prompt and never added again).
+ *  - raw `totalTokenCount` ≥ the sum of the known parts among prompt, candidates, thoughts and
+ *    toolUse (cached never added: it is inside prompt), and = their sum once prompt and
+ *    candidates are both known.
  */
 function contradicts(n: NormalizedCounts, raw: RawCounts | undefined): boolean {
   const differs = (a: Count, b: number) => a !== undefined && a !== b;
+  const exceeds = (part: Count, whole: number) => part !== undefined && part > whole;
   if (n.input !== undefined) {
-    if (n.cacheRead !== undefined && n.cacheRead > n.input) return true;
+    if (exceeds(n.noCache, n.input) || exceeds(n.cacheRead, n.input)) return true;
     if (n.noCache !== undefined && n.cacheRead !== undefined && n.noCache + n.cacheRead !== n.input)
       return true;
   }
   if (n.output !== undefined) {
-    if (n.reasoning !== undefined && n.reasoning > n.output) return true;
+    if (exceeds(n.text, n.output) || exceeds(n.reasoning, n.output)) return true;
     if (n.text !== undefined && n.reasoning !== undefined && n.text + n.reasoning !== n.output)
       return true;
   }
-  if (n.total !== undefined && n.input !== undefined && n.output !== undefined) {
-    if (n.total !== n.input + n.output) return true;
+  if (n.total !== undefined) {
+    if (n.total < (n.input ?? 0) + (n.output ?? 0)) return true;
+    if (n.input !== undefined && n.output !== undefined && n.total !== n.input + n.output)
+      return true;
   }
 
   if (raw === undefined) return false;
@@ -216,9 +247,10 @@ function contradicts(n: NormalizedCounts, raw: RawCounts | undefined): boolean {
   const cached = raw.cached ?? 0;
 
   if (raw.prompt !== undefined) {
+    if (cached > raw.prompt) return true;
     const rawInput = raw.prompt + toolUse;
-    if (cached > rawInput) return true;
     if (n.input === undefined || differs(n.input, rawInput)) return true;
+    if (differs(n.noCache, rawInput - cached)) return true;
   }
   if (raw.cached !== undefined && n.cacheRead === undefined) return true;
   if (differs(n.cacheRead, cached)) return true;
@@ -233,8 +265,11 @@ function contradicts(n: NormalizedCounts, raw: RawCounts | undefined): boolean {
     if (differs(n.output, raw.candidates + thoughts)) return true;
   }
 
-  if (raw.total !== undefined && raw.prompt !== undefined && raw.candidates !== undefined) {
-    if (raw.total !== raw.prompt + raw.candidates + thoughts + toolUse) return true;
+  if (raw.total !== undefined) {
+    const knownParts = (raw.prompt ?? 0) + (raw.candidates ?? 0) + thoughts + toolUse;
+    if (raw.total < knownParts) return true;
+    if (raw.prompt !== undefined && raw.candidates !== undefined && raw.total !== knownParts)
+      return true;
   }
   return false;
 }
@@ -247,6 +282,9 @@ function isCost(value: unknown): value is number {
   return isCount(value) && value >= 1 && value <= MAX_COST_NANO_USD;
 }
 
+/** A plain data object: prototype `Object.prototype` or `null` (rejects arrays, Date, Map, …). */
 function isPlainObject(value: unknown): value is object {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }

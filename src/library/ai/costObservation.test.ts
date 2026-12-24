@@ -226,7 +226,7 @@ describe('statuses for real provider end usage', () => {
     expect(status(await geminiEndUsage({ ...cached, totalTokenCount: 1_062 }))).toBe('invalid');
   });
 
-  it('cached > prompt (+ tool use) → invalid', async () => {
+  it('cached > prompt → invalid', async () => {
     const u = await geminiEndUsage({
       promptTokenCount: 10,
       cachedContentTokenCount: 11,
@@ -329,7 +329,16 @@ describe('invalid: malformed values', () => {
   ];
 
   it.each(bad)('a normalized count that is %s', (_label, value) => {
-    for (const field of ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning', 'total']) {
+    for (const field of [
+      'input',
+      'noCache',
+      'cacheRead',
+      'cacheWrite',
+      'output',
+      'text',
+      'reasoning',
+      'total',
+    ]) {
       expect(status(mapped(full, { [field]: value }))).toBe('invalid');
     }
   });
@@ -526,5 +535,174 @@ describe('privacy: only the approved primitive fields', () => {
       two,
     );
     expectKeys(observeGenerationCost(0, undefined), ['usageStatus']);
+  });
+});
+
+// --- Review findings (PR #84): each case was reported before the fix -------------------------
+
+describe('finding 1: cached tokens are part of the prompt count, not of tool-use tokens', () => {
+  it('the reproduced case: prompt 10, tool use 5, cached 11 → invalid, no estimate', async () => {
+    const u = await geminiEndUsage({
+      promptTokenCount: 10,
+      toolUsePromptTokenCount: 5,
+      cachedContentTokenCount: 11,
+      candidatesTokenCount: 4,
+      totalTokenCount: 19,
+    });
+    expect(observe(u)).toEqual({ usageStatus: 'invalid', reservedCostNanoUsd: RESERVED });
+  });
+
+  it('cached = prompt is valid, with and without tool use; tool-use input stays priced', async () => {
+    // 10 cached × 30 + 0 uncached prompt + 5 tool use × 300 + 4 × 2,500 = 300 + 1,500 + 10,000
+    const withTool = await geminiEndUsage({
+      promptTokenCount: 10,
+      toolUsePromptTokenCount: 5,
+      cachedContentTokenCount: 10,
+      candidatesTokenCount: 4,
+      totalTokenCount: 19,
+    });
+    expect(observe(withTool)).toMatchObject({ usageStatus: 'reported', usageCostNanoUsd: 11_800 });
+    const without = await geminiEndUsage({
+      promptTokenCount: 10,
+      cachedContentTokenCount: 10,
+      candidatesTokenCount: 4,
+      totalTokenCount: 14,
+    });
+    expect(observe(without)).toMatchObject({ usageStatus: 'reported', usageCostNanoUsd: 10_300 });
+  });
+
+  it('cached > prompt without tool use → invalid', () => {
+    const raw = { promptTokenCount: 10, cachedContentTokenCount: 11, candidatesTokenCount: 4 };
+    expect(status(mapped(raw))).toBe('invalid');
+  });
+});
+
+describe('finding 2: each normalized component is bounded by its total on its own', () => {
+  const raw = { promptTokenCount: 10, candidatesTokenCount: 4, totalTokenCount: 14 };
+
+  it('the reproduced case: noCache 11 > input 10, cache read absent → invalid', () => {
+    const u = usage({ input: 10, noCache: 11, cacheRead: undefined, output: 4, raw });
+    expect(observe(u)).toEqual({ usageStatus: 'invalid', reservedCostNanoUsd: RESERVED });
+  });
+
+  it.each([
+    ['noCache > input, cacheRead absent', { input: 10, noCache: 11, output: 4 }],
+    ['cacheRead > input, noCache absent', { input: 10, cacheRead: 11, output: 4 }],
+    ['text > output, reasoning absent', { input: 10, output: 4, text: 5 }],
+    ['reasoning > output, text absent', { input: 10, output: 4, reasoning: 5 }],
+  ])('%s → invalid (with or without raw evidence)', (_label, fields) => {
+    expect(status(usage(fields))).toBe('invalid');
+    expect(status(usage({ ...fields, raw }))).toBe('invalid');
+  });
+
+  it('components equal to their totals are valid; absent optional components are fine', () => {
+    expect(status(usage({ input: 10, noCache: 10, output: 4, text: 4, raw }))).toBe('reported');
+    expect(status(usage({ input: 10, output: 4, raw }))).toBe('reported');
+  });
+
+  it('noCache must equal prompt + tool use − cached when raw establishes it', () => {
+    const r = {
+      promptTokenCount: 10,
+      toolUsePromptTokenCount: 5,
+      cachedContentTokenCount: 4,
+      candidatesTokenCount: 4,
+    };
+    expect(status(mapped(r))).toBe('reported'); // noCache 11
+    expect(status(mapped(r, { noCache: 10 }))).toBe('invalid'); // within input, but not 11
+    expect(status(mapped(r, { noCache: 15, cacheRead: undefined }))).toBe('invalid');
+    // Only the mapping rule can see this: within input, no cache read to sum with, and raw
+    // reports no cached count — so noCache must be the whole input (15), not 11.
+    const noCached = { promptTokenCount: 10, toolUsePromptTokenCount: 5, candidatesTokenCount: 4 };
+    expect(status(mapped(noCached))).toBe('reported');
+    expect(status(mapped(noCached, { noCache: 11, cacheRead: undefined }))).toBe('invalid');
+  });
+});
+
+describe('finding 3: a total below the sum of known parts contradicts, even when partial', () => {
+  it.each([
+    ['prompt 10, total 9', { promptTokenCount: 10, totalTokenCount: 9 }, 'invalid'],
+    [
+      'prompt 10, total 10, candidates missing',
+      { promptTokenCount: 10, totalTokenCount: 10 },
+      'partial',
+    ],
+    [
+      'prompt 10, total 15, candidates missing',
+      { promptTokenCount: 10, totalTokenCount: 15 },
+      'partial',
+    ],
+    [
+      'candidates 10, thoughts 5, total 12, prompt missing',
+      { candidatesTokenCount: 10, thoughtsTokenCount: 5, totalTokenCount: 12 },
+      'invalid',
+    ],
+    [
+      'candidates 10, thoughts 5, total 15, prompt missing',
+      { candidatesTokenCount: 10, thoughtsTokenCount: 5, totalTokenCount: 15 },
+      'partial',
+    ],
+    [
+      'tool use counts toward the lower bound',
+      { promptTokenCount: 10, toolUsePromptTokenCount: 5, totalTokenCount: 14 },
+      'invalid',
+    ],
+    [
+      'cached is never added to the lower bound',
+      { promptTokenCount: 10, cachedContentTokenCount: 10, totalTokenCount: 10 },
+      'partial',
+    ],
+  ])('%s → %s', (_label, raw, expected) => {
+    expect(status(mapped(raw))).toBe(expected);
+  });
+
+  it('normalized: total below input + output → invalid; with one side absent → partial', () => {
+    expect(status(usage({ input: 10, output: 4, total: 13 }))).toBe('invalid');
+    expect(status(usage({ input: 10, total: 9 }))).toBe('invalid');
+    expect(status(usage({ output: 4, total: 3 }))).toBe('invalid');
+    expect(status(usage({ input: 10, total: 14 }))).toBe('partial');
+  });
+});
+
+describe('defensive hardening', () => {
+  const raw = { promptTokenCount: 10, candidatesTokenCount: 4 };
+
+  it.each([
+    ['a Date', new Date(0)],
+    ['a Map', new Map([['promptTokenCount', 10]])],
+    ['a class instance', new (class Usage {})()],
+  ])('raw that is %s → invalid', (_label, value) => {
+    expect(status(mapped(raw, { raw: value }))).toBe('invalid');
+  });
+
+  it('usage or details that are not plain objects → invalid', () => {
+    expect(status(new Map() as unknown as LanguageModelUsage)).toBe('invalid');
+    const u = { ...mapped(raw), inputTokenDetails: new Date(0) } as unknown as LanguageModelUsage;
+    expect(status(u)).toBe('invalid');
+  });
+
+  it('a null-prototype raw object (plain data) is accepted', () => {
+    const r = Object.assign(Object.create(null) as RawUsage, raw);
+    expect(status(mapped(raw, { raw: r }))).toBe('reported');
+  });
+
+  it('a throwing getter → invalid, never an exception', () => {
+    const u = mapped(raw);
+    Object.defineProperty(u, 'outputTokens', {
+      get() {
+        throw new Error('unreadable');
+      },
+    });
+    expect(() => observe(u)).not.toThrow();
+    expect(observe(u)).toEqual({ usageStatus: 'invalid', reservedCostNanoUsd: RESERVED });
+    const r = Object.defineProperty({ ...raw }, 'totalTokenCount', {
+      enumerable: true,
+      get() {
+        throw new Error('unreadable');
+      },
+    });
+    expect(observe(mapped(raw, { raw: r }))).toEqual({
+      usageStatus: 'invalid',
+      reservedCostNanoUsd: RESERVED,
+    });
   });
 });
