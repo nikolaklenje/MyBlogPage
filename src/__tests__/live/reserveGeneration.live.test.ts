@@ -8,6 +8,7 @@ import {
   TEST_CONTROL_KEY_TTL_SECONDS,
   testControlKey,
 } from '@/__tests__/helpers/liveNetworkGuard';
+import { seedZsetFixture, type ZsetFixtureEntry } from '@/__tests__/helpers/liveFixtures';
 import { activeWindowBounds, countActive } from '@/__tests__/helpers/liveLifecycle';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 import { CHAT_QUOTA_POLICY, CHAT_SPEND_POLICY } from '@/library/rateLimit/policy';
@@ -54,13 +55,6 @@ const ALLOWED = new Set([
   'del',
   'exists',
 ]);
-
-/** Test fixture only: ZADD the (score, member) pairs, then EXPIRE if the key has no TTL. */
-const SEED_ZSET_SCRIPT = `
-for i = 2, #ARGV - 1, 2 do redis.call('ZADD', KEYS[1], ARGV[i], ARGV[i + 1]) end
-if redis.call('PTTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
-return redis.call('ZCARD', KEYS[1])
-`;
 
 const scope = vi.hoisted(() => ({ current: 'nicode:test' }));
 vi.mock('@/library/rateLimit/keys', async (importOriginal) => {
@@ -202,18 +196,16 @@ async function load() {
   const ledger = (day: number) => rawGet(spend.day(day));
   const seed = { ex: 3_600 }; // seeds expire even if cleanup never ran
   /**
-   * Seeds sorted-set entries WITH a safety expiry in one atomic test-only script (EVAL is
-   * already allowed; the guard validates its one declared key), so an interrupted run cannot
-   * leave a persistent sorted set: there is no second HTTP request to miss. The expiry is set
-   * only if the key has none, so a minute log the script already PEXPIREd keeps its real TTL.
-   * Exact-key cleanup still deletes it. Also used for deliberately wrong-typed keys.
+   * Seeds sorted-set entries WITH a safety expiry through the shared, scope-checked fixture
+   * (`liveFixtures.ts`: one atomic EVAL; refuses other scopes and every control key before
+   * sending). Also used for deliberately wrong-typed keys. Exact-key cleanup still deletes it.
    */
-  const seedZset = (key: string, entries: { score: number; member: string }[]) =>
-    redis.eval(
-      SEED_ZSET_SCRIPT,
-      [key],
-      [String(seed.ex), ...entries.flatMap(({ score, member }) => [String(score), member])],
-    );
+  const seedZset = async (key: string, entries: ZsetFixtureEntry[]) => {
+    const ttlMs = seed.ex * 1_000;
+    const { pttlMs } = await seedZsetFixture(redis, { scope: scope.current, key, entries, ttlMs });
+    expect(pttlMs).toBeGreaterThan(0); // bounded: an interrupted run cannot leave it persistent
+    expect(pttlMs).toBeLessThanOrEqual(ttlMs);
+  };
   /**
    * Seeds a generation day counter WITH its consistent ledger, as the script writes them
    * (default spend: `count` × the smallest reservation, always inside the plausibility bounds).

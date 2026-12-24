@@ -8,6 +8,7 @@ import {
   TEST_CONTROL_KEY_TTL_SECONDS,
   testControlKey,
 } from '@/__tests__/helpers/liveNetworkGuard';
+import { seedZsetFixture, type ZsetFixtureEntry } from '@/__tests__/helpers/liveFixtures';
 import type { CountAdmissionDecision } from '@/library/rateLimit/chatAdmission';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 
@@ -49,7 +50,6 @@ const ALLOWED = new Set([
   'time',
   'get',
   'set',
-  'zadd',
   'zcard',
   'zrange',
   'ttl',
@@ -182,6 +182,17 @@ async function load() {
     minute: await redis.zcard(global.minute),
   });
   const seedSeconds = { ex: 3_600 }; // seeds expire even if cleanup never ran
+  /**
+   * Seeds sorted-set entries WITH a safety expiry through the shared, scope-checked fixture
+   * (`liveFixtures.ts`: one atomic EVAL; refuses other scopes and every control key before
+   * sending). Also used for the deliberately wrong-typed day key.
+   */
+  const seedZset = async (key: string, entries: ZsetFixtureEntry[]) => {
+    const ttlMs = seedSeconds.ex * 1_000;
+    const { pttlMs } = await seedZsetFixture(redis, { scope: scope.current, key, entries, ttlMs });
+    expect(pttlMs).toBeGreaterThan(0); // bounded: an interrupted run cannot leave it persistent
+    expect(pttlMs).toBeLessThanOrEqual(ttlMs);
+  };
 
   return {
     ...admission,
@@ -199,6 +210,7 @@ async function load() {
     visitorState,
     globalState,
     seedSeconds,
+    seedZset,
   };
 }
 
@@ -432,9 +444,10 @@ describe('pre-count admission script (live Upstash)', () => {
       });
 
       // A fresh visitor sees the global limits: daily before minute.
-      for (let i = 0; i < 20; i++) {
-        await t.redis.zadd(t.global.minute, { score: t.sim.noon + i, member: `seed-${i}` });
-      }
+      await t.seedZset(
+        t.global.minute,
+        Array.from({ length: 20 }, (_, i) => ({ score: t.sim.noon + i, member: `seed-${i}` })),
+      );
       expect(await t.simAdmit(anon(), t.sim.noon + 20)).toMatchObject({
         outcome: 'capacity-limited',
         limit: 'daily',
@@ -475,9 +488,10 @@ describe('pre-count admission script (live Upstash)', () => {
       const t0 = t.sim.noon;
       // 25 live entries, 1 s apart, against today's limit of 20 (as after lowering 25 → 20):
       // 6 must leave the window before one more fits, so the 6th oldest (t0 + 5 s) decides.
-      for (let i = 0; i < 25; i++) {
-        await t.redis.zadd(t.global.minute, { score: t0 + i * 1_000, member: `seed-${i}` });
-      }
+      await t.seedZset(
+        t.global.minute,
+        Array.from({ length: 25 }, (_, i) => ({ score: t0 + i * 1_000, member: `seed-${i}` })),
+      );
       const now = t0 + 25_000;
       expect(await t.simAdmit(anon(), now)).toMatchObject({
         outcome: 'capacity-limited',
@@ -492,12 +506,10 @@ describe('pre-count admission script (live Upstash)', () => {
       const t = await load();
       const subject = anon();
       const t0 = t.sim.noon;
-      for (let i = 0; i < 4; i++) {
-        await t.redis.zadd(t.visitorKeys(subject).minute, {
-          score: t0 + i * 10_000,
-          member: `s${i}`,
-        });
-      }
+      await t.seedZset(
+        t.visitorKeys(subject).minute,
+        Array.from({ length: 4 }, (_, i) => ({ score: t0 + i * 10_000, member: `s${i}` })),
+      );
       // 3 must leave: the 3rd oldest (t0 + 20 s) frees a slot at t0 + 80 s.
       expect(await t.simAdmit(subject, t0 + 30_000)).toMatchObject({
         outcome: 'visitor-limited',
@@ -609,7 +621,7 @@ describe('pre-count admission script (live Upstash)', () => {
       const t = await load();
       const subject = anon();
       if (target === 'global-day') {
-        await t.redis.zadd(t.global.day(t.sim.day), { score: 1, member: 'x' });
+        await t.seedZset(t.global.day(t.sim.day), [{ score: 1, member: 'x' }]); // wrong type
       } else {
         const key = target === 'global-minute' ? t.global.minute : t.visitorKeys(subject).minute;
         await t.redis.set(key, 'not-a-zset', t.seedSeconds);

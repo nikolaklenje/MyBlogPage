@@ -7,6 +7,7 @@ import {
   TEST_CONTROL_KEY_TTL_SECONDS,
   testControlKey,
 } from '@/__tests__/helpers/liveNetworkGuard';
+import { seedZsetFixture } from '@/__tests__/helpers/liveFixtures';
 import type { GenerationReservation, QuotaSubject } from '@/library/rateLimit/chatQuota';
 
 /**
@@ -60,8 +61,6 @@ const ALLOWED = new Set([
   'set',
   'lpush',
   'expire',
-  'pexpire',
-  'zadd',
   'zcard',
   'zrange',
   'ttl',
@@ -419,8 +418,14 @@ describe('chat quota script (live Upstash)', () => {
           const redisDay = utcDay(redisTime);
           // Seed both keys the script would use for Redis's date, with long TTLs it would
           // shorten (PEXPIRE 60 s / EXAT midnight) if it wrote anything.
-          await redis.zadd(keys.minute, { score: redisTime - 1_000, member: 'seed' });
-          await redis.pexpire(keys.minute, 300_000);
+          const seeded = await seedZsetFixture(redis, {
+            scope: scope.current,
+            key: keys.minute,
+            entries: [{ score: redisTime - 1_000, member: 'seed' }],
+            ttlMs: 300_000, // one EVAL: entry and safety expiry together (liveFixtures.ts)
+          });
+          expect(seeded.pttlMs).toBeGreaterThan(250_000); // fresh key: bounded, the full 300 s
+          expect(seeded.pttlMs).toBeLessThanOrEqual(300_000);
           await redis.set(keys.day(redisDay), '1', { px: 300_000 });
           const seededMinute = await redis.zrange(keys.minute, 0, -1, { withScores: true });
 

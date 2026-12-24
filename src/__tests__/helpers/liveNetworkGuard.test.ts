@@ -14,6 +14,7 @@ import {
   type LiveNetworkRefusal,
 } from '@/__tests__/helpers/liveNetworkGuard';
 import { installFakeUpstash, noScriptResponse } from '@/__tests__/helpers/fakeUpstash';
+import { SEED_ZSET_SCRIPT } from '@/__tests__/helpers/liveFixtures';
 import type { QuotaSubject } from '@/library/rateLimit/chatQuota';
 
 // The live suites mock the key namespace the same way; here it selects a scope per check.
@@ -741,11 +742,10 @@ describe('@upstash/redis GET deserialization of switch values (PR #81 review)', 
   );
 });
 
-describe('bounded sorted-set fixtures (PR #82 review): one EVAL per fixture, guarded like any script', () => {
+describe('bounded sorted-set fixtures (PR #82 review): the guard layer under the shared fixture', () => {
+  // The real fixture script; the helper's own stricter checks are in `liveFixtures.test.ts`.
   const SCOPE = 'nicode:test:gen0123456789ab';
-  /** The reservation suite's fixture: ARGV = ttl, then (score, member) pairs. */
-  const FIXTURE =
-    "for i = 2, #ARGV - 1, 2 do redis.call('ZADD', KEYS[1], ARGV[i], ARGV[i + 1]) end";
+  const FIXTURE = SEED_ZSET_SCRIPT;
   const RULES = { namespace: NS, allowedCommands: ALLOWED, controlScope: () => SCOPE };
   function mocked() {
     const forward = vi.fn<typeof fetch>(async () => new Response('{"result":1}'));
@@ -760,7 +760,7 @@ describe('bounded sorted-set fixtures (PR #82 review): one EVAL per fixture, gua
   ])('%s in the own scope: forwarded, exactly one key recorded', async (_l, key) => {
     const { send, forward, guard } = mocked();
     // A member that looks like a real key is an argument, never a key.
-    await send(['eval', FIXTURE, 1, key, '3600', '1', 'nicode:production:control:chat']);
+    await send(['eval', FIXTURE, 1, key, '3600000', '1', 'nicode:production:control:chat']);
     expect(forward).toHaveBeenCalledTimes(1);
     expect([...guard.keys]).toEqual([key]);
   });
@@ -784,12 +784,14 @@ describe('bounded sorted-set fixtures (PR #82 review): one EVAL per fixture, gua
     ],
   ])('%s: refused before sending; nothing forwarded or recorded', async (_l, key, expected) => {
     const { send, forward, guard } = mocked();
-    expect(await refusal(() => send(['eval', FIXTURE, 1, key, '3600', '1', 'x']))).toBe(expected);
+    expect(await refusal(() => send(['eval', FIXTURE, 1, key, '3600000', '1', 'x']))).toBe(
+      expected,
+    );
     expect(forward).not.toHaveBeenCalled();
     expect(guard.keys.size).toBe(0);
   });
 
-  it('a plain ZADD is refused by an allowlist without it (the reservation suite no longer needs one)', async () => {
+  it('a plain ZADD is refused by an allowlist without it (no live suite allows one now)', async () => {
     const { send, forward } = mocked();
     expect(await refusal(() => send(['zadd', `${SCOPE}:quota:chat:global:gen:min`, 1, 'x']))).toBe(
       'command-not-allowed',
