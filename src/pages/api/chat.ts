@@ -20,9 +20,11 @@
  * generation reservation still streams (no active cancellation).
  *
  * Quota rejections at both stages: the visitor's own limit → 429 (`rate_limited` /
- * `daily_quota_exceeded`); application-wide capacity, including the spending budget at the
- * reservation (Task 3.6.3) → 503 `capacity_exhausted`. Inconsistent spending accounting fails
- * closed with the generic 503. Neither stage refunds: a counting attempt stays used after a
+ * `daily_quota_exceeded`); application-wide capacity, including the spending budget (an
+ * advisory check at count admission, Task 3.6.3b, and the authoritative one at the reservation,
+ * Task 3.6.3a) → 503 `capacity_exhausted`. Inconsistent spending accounting fails closed with
+ * the generic 503 at either stage. An admission refusal comes before the token count, so an
+ * over-budget input is then answered 503 rather than 413. Neither stage refunds: a counting attempt stays used after a
  * count failure, a 413, a later rejection or a disconnect; a generation attempt and its
  * reserved estimated cost stay used after a provider failure, a timeout or a disconnect.
  */
@@ -153,9 +155,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
   }
   if (clientLeft(abortController.signal, 'before count admission')) return;
 
-  // One global counting attempt, and an ADVISORY read-only check of the visitor's own quota
-  // (a visitor already limited costs no `countTokens` call). The final decision is the
-  // generation reservation below: concurrent requests can all pass this pre-check.
+  // One global counting attempt, and ADVISORY read-only checks of the visitor's own quota and of
+  // today's spending (a visitor already limited, or a budget that cannot fit even the tier's
+  // smallest reservation, costs no `countTokens` call). The final decision is the generation
+  // reservation below: concurrent requests can all pass this pre-check.
   const admission = await admitTokenCount(quotaSubject);
   if (!handleQuotaStage('count admission', admission, abortController.signal, res)) return;
 

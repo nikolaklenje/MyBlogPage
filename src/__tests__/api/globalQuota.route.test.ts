@@ -540,7 +540,7 @@ describe('/api/chat global capacity: concurrency', () => {
   });
 });
 
-describe('/api/chat spending budget (Task 3.6.3a, at the generation reservation)', () => {
+describe('/api/chat spending budget (3.6.3a reservation; 3.6.3b advisory admission check)', () => {
   const BUDGET = 250_000_000;
   const spendDay = () => `${NS}:spend:day:${utcDayLabel(utcDay(redisNow))}`;
   const ledger = () => upstash.quota.spend.get(spendDay());
@@ -556,17 +556,19 @@ describe('/api/chat spending budget (Task 3.6.3a, at the generation reservation)
     expect(ledger()).toBe(`${DEFAULT_ANON_COST + 2_450_000}:2`);
   });
 
-  it('an exhausted budget → 503 capacity_exhausted until 00:00 UTC; the count stays used', async () => {
+  it('an exhausted budget → 503 capacity_exhausted at admission: nothing counted or reserved (3.6.3b)', async () => {
     upstash.seedGenerationAccounting(genDay(), 52, BUDGET);
 
     expect503Capacity(await send(), secondsUntilMidnight(NOON));
-    expect(fakeTokenCount.calls).toHaveLength(1); // counted, never refunded
-    expect(day(countDay())).toBe(1);
-    expect(upstash.quotaCalls()).toHaveLength(1); // refused at the one reservation call
+    expect(fakeTokenCount.calls).toHaveLength(0); // no countTokens call
+    expect(day(countDay())).toBe(0); // no counting attempt consumed
+    expect(minuteSize(COUNT_MIN)).toBe(0);
+    expect(upstash.admissionCalls()).toHaveLength(1);
+    expect(upstash.quotaCalls()).toHaveLength(0); // the reservation is never reached
     expect(providerCalls).toBe(0);
     expectVisitorUntouched();
     expect([day(genDay()), ledger()]).toEqual([52, `${BUDGET}:52`]); // nothing written
-    expect(reservationLogs()).toEqual([
+    expect(admissionLogs()).toEqual([
       {
         outcome: 'capacity-limited',
         tier: 'anonymous',
@@ -576,6 +578,79 @@ describe('/api/chat spending budget (Task 3.6.3a, at the generation reservation)
         durationMs: expect.any(Number),
       },
     ]);
+    expect(reservationLogs()).toEqual([]);
+  });
+
+  it('an early spending refusal precedes the input budget: an over-budget input gets the 503, not 413', async () => {
+    upstash.seedGenerationAccounting(genDay(), 52, BUDGET);
+    fakeTokenCount.handler = () => ({ outcome: 'counted', inputTokens: 4_001, durationMs: 1 });
+    expect503Capacity(await send(), secondsUntilMidnight(NOON));
+    expect(fakeTokenCount.calls).toHaveLength(0);
+  });
+
+  it('the same remaining budget admits an anonymous visitor and refuses an authenticated one', async () => {
+    // 2,000,000 left: ≥ the anonymous minimum (1,250,300), < the authenticated one (2,500,300).
+    upstash.seedGenerationAccounting(genDay(), 52, BUDGET - 2_000_000);
+    const user = auth.issue();
+
+    expect503Capacity(await send({ token: user.token }), secondsUntilMidnight(NOON));
+    expect(fakeTokenCount.calls).toHaveLength(0);
+    expect((await send()).status).toBe(200);
+    expect(fakeTokenCount.calls).toHaveLength(1);
+    expect(ledger()).toBe(`${BUDGET - 2_000_000 + DEFAULT_ANON_COST}:53`);
+  });
+
+  describe('the reservation stays authoritative (admission passed; counting attempt kept)', () => {
+    /** Refused at the reservation for spending, after one count; nothing reserved. */
+    function expectReservationSpendRefusal(outcome: Outcome) {
+      expect503Capacity(outcome, secondsUntilMidnight(NOON));
+      expect(admissionLogs()).toEqual([expect.objectContaining({ outcome: 'admitted' })]);
+      expect(fakeTokenCount.calls).toHaveLength(1);
+      expect(day(countDay())).toBe(1); // the counting attempt stays used (no refunds)
+      expect(upstash.quotaCalls()).toHaveLength(1);
+      expect(reservationLogs()).toEqual([
+        expect.objectContaining({ outcome: 'capacity-limited', limit: 'spend' }),
+      ]);
+      expect(providerCalls).toBe(0);
+      expectVisitorUntouched();
+    }
+
+    it('remaining = the theoretical minimum exactly, but the real input costs more', async () => {
+      upstash.seedGenerationAccounting(genDay(), 52, BUDGET - 1_250_300); // exact fit at admission
+      expectReservationSpendRefusal(await send()); // the 100-token request reserves 1,280,000
+      expect(ledger()).toBe(`${BUDGET - 1_250_300}:52`); // unchanged
+    });
+
+    it('another request consumes the remaining budget during counting', async () => {
+      upstash.seedGenerationAccounting(genDay(), 52, BUDGET - 2_000_000);
+      fakeTokenCount.handler = () => {
+        upstash.seedGenerationAccounting(genDay(), 53, BUDGET - 100_000); // someone else's reservation
+        return { outcome: 'counted', inputTokens: 100, durationMs: 1 };
+      };
+      expectReservationSpendRefusal(await send());
+      expect([day(genDay()), ledger()]).toEqual([53, `${BUDGET - 100_000}:53`]);
+    });
+
+    it('accounting becomes inconsistent during counting → the generic 503 at the reservation', async () => {
+      upstash.seedGenerationAccounting(genDay(), 3, 3 * 1_280_000);
+      fakeTokenCount.handler = () => {
+        upstash.quota.spend.delete(`${NS}:spend:day:${utcDayLabel(utcDay(redisNow))}`);
+        return { outcome: 'counted', inputTokens: 100, durationMs: 1 };
+      };
+
+      const outcome = await send();
+
+      expect(outcome.status).toBe(503);
+      expect(outcome.retryAfter).toBeNull();
+      expect(JSON.parse(outcome.body)).toEqual({ error: 'Service unavailable' });
+      expect(day(countDay())).toBe(1); // counted, never refunded
+      expect(fakeTokenCount.calls).toHaveLength(1);
+      expect(reservationLogs()).toEqual([
+        expect.objectContaining({ outcome: 'unavailable', errorKind: 'invalid-accounting' }),
+      ]);
+      expect([day(genDay()), ledger()]).toEqual([3, undefined]); // never repaired
+      expect(providerCalls).toBe(0);
+    });
   });
 
   it('a larger request can be refused while a smaller one still fits', async () => {
@@ -588,7 +663,7 @@ describe('/api/chat spending budget (Task 3.6.3a, at the generation reservation)
     expect(ledger()).toBe(`${BUDGET - 2_000_000 + DEFAULT_ANON_COST}:53`);
   });
 
-  it('inconsistent accounting → the generic 503 (no code, no Retry-After); nothing generated', async () => {
+  it('inconsistent accounting → the generic 503 at admission (no code, no Retry-After); nothing counted', async () => {
     upstash.quota.days.set(genDay(), 3); // a counter without its ledger
 
     const outcome = await send();
@@ -596,11 +671,15 @@ describe('/api/chat spending budget (Task 3.6.3a, at the generation reservation)
     expect(outcome.status).toBe(503);
     expect(outcome.retryAfter).toBeNull();
     expect(JSON.parse(outcome.body)).toEqual({ error: 'Service unavailable' });
+    expect(fakeTokenCount.calls).toHaveLength(0);
+    expect(day(countDay())).toBe(0);
+    expect(upstash.quotaCalls()).toHaveLength(0);
     expect(providerCalls).toBe(0);
     expect([day(genDay()), ledger()]).toEqual([3, undefined]); // never repaired
-    expect(reservationLogs()).toEqual([
+    expect(admissionLogs()).toEqual([
       expect.objectContaining({ outcome: 'unavailable', errorKind: 'invalid-accounting' }),
     ]);
+    expect(reservationLogs()).toEqual([]);
   });
 
   it('no refund: a provider failure keeps the reserved cost', async () => {

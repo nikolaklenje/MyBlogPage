@@ -75,7 +75,7 @@ afterEach(() => {
 });
 
 describe('admitTokenCount (real SDK, fake Upstash)', () => {
-  it('runs one EVALSHA with the visitor keys (read only) and the global counting keys', async () => {
+  it('runs one EVALSHA with the visitor keys (read only), the global counting keys and the accounting keys (read only)', async () => {
     const { admitTokenCount } = await load();
 
     expect(await admitTokenCount(ANON)).toMatchObject({
@@ -97,8 +97,16 @@ describe('admitTokenCount (real SDK, fake Upstash)', () => {
       `${GLOBAL_BASE}:day:2026-11-30`,
       // KEYS[9]: the environment's emergency switch (read only).
       'nicode:test:control:chat',
+      // KEYS[10..15] (Task 3.6.3b, read only): the GENERATION day counter and the spending
+      // ledger for the same three days — never the counting counter above.
+      'nicode:test:quota:chat:global:gen:day:2026-11-28',
+      'nicode:test:quota:chat:global:gen:day:2026-11-29',
+      'nicode:test:quota:chat:global:gen:day:2026-11-30',
+      'nicode:test:quota:chat:global:spend:day:2026-11-28',
+      'nicode:test:quota:chat:global:spend:day:2026-11-29',
+      'nicode:test:quota:chat:global:spend:day:2026-11-30',
     ]);
-    expect(fake.commands[0][2]).toBe(9);
+    expect(fake.commands[0][2]).toBe(15);
   });
 
   it('uses exactly the visitor keys that reserveGeneration reserves', async () => {

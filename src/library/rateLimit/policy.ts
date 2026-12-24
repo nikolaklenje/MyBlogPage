@@ -114,7 +114,9 @@ export const CHAT_GLOBAL_POLICY = {
  *
  * This is an internal limit on ESTIMATED cost, not a provider billing cap: Google bills by how a
  * request ends and the app never sees the actual charge (ARCHITECTURE.md, "Cost and billing").
- * `countTokens` calls are outside it (bounded by `CHAT_GLOBAL_POLICY.counting`).
+ * `countTokens` calls are outside it (bounded by `CHAT_GLOBAL_POLICY.counting`). Count admission
+ * (Task 3.6.3b, ADR-21) reads the same ledger and refuses earlier, without counting, when not even
+ * the tier's smallest reservation still fits; it reserves nothing.
  *
  * At this budget: at most 51 maximum-size authenticated generations (4,900,000 each) or 102
  * maximum-size anonymous ones (2,450,000 each) per day, so with `generation.requestsPerDay`

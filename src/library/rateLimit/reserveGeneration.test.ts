@@ -133,12 +133,14 @@ describe('reserveGeneration (real SDK, fake Upstash)', () => {
     expect(new Set([...a.slice(4, 8), ...count.slice(4, 8)]).size).toBe(8);
     // Both scripts read exactly the same control key, as KEYS[9], in this environment.
     expect(new Set([a[8], u[8], count[8]])).toEqual(new Set(['nicode:test:control:chat']));
-    // The spending ledger is shared across tiers too, and only the reservation reads it.
+    // The spending ledger is shared across tiers too. Since Task 3.6.3b the admission reads
+    // (never writes) the SAME generation day keys and ledger keys, as KEYS[10..15].
     expect(a.slice(9)).toEqual(u.slice(9));
     expect(a.slice(9).every((key) => key.startsWith(`${SPEND}:day:`))).toBe(true);
-    expect(count.some((key) => key.includes(':spend:'))).toBe(false);
+    expect(count.slice(9, 12)).toEqual(a.slice(5, 8));
+    expect(count.slice(12, 15)).toEqual(a.slice(9, 12));
     for (const keys of [a, u]) expect(keys).toHaveLength(12);
-    expect(count).toHaveLength(9);
+    expect(count).toHaveLength(15);
     for (const keys of [a, u, count]) {
       expect(keys.filter((key) => key.endsWith(':control:chat'))).toEqual([keys[8]]);
     }
@@ -329,8 +331,13 @@ describe('fake Upstash reservation model (contract)', () => {
     const { reserveGeneration, admitTokenCount } = await load();
     fake.quota.days.set(`${COUNT}:day:${TODAY}`, 200); // counting exhausted
     expect((await reserveGeneration(ANON, PREFLIGHT_TOKENS)).outcome).toBe('reserved');
-    fake.quota.days.set(`${GEN}:day:${TODAY}`, 100); // generation exhausted
-    expect((await admitTokenCount(USER)).outcome).toBe('capacity-limited');
+    // Generation exhausted, with its consistent ledger (Task 3.6.3b: admission validates it).
+    fake.seedGenerationAccounting(`${GEN}:day:${TODAY}`, 100, 125_030_000);
+    // Counting is refused for its own (counting) daily limit, never the generation one.
+    expect(await admitTokenCount(USER)).toMatchObject({
+      outcome: 'capacity-limited',
+      limit: 'daily',
+    });
     fake.quota.days.set(`${COUNT}:day:${TODAY}`, 0);
     expect((await admitTokenCount(USER)).outcome).toBe('admitted');
     expect(fake.quotaCalls()).toHaveLength(1);

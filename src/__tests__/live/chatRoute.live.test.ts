@@ -855,14 +855,18 @@ describe('/api/chat live: limits', () => {
 describe('/api/chat live: application-wide capacity (seeded counters)', () => {
   const minReservation = reservationCostBounds()?.min ?? Number.NaN;
   it.each([
-    // [label, counter segment, seeded counter, reaches the reservation, seeded ledger spend]
-    ['counting', 'count', 200, false, undefined],
+    // [label, counter segment, seeded counter, reaches the reservation, seeded ledger spend,
+    //  counting attempts afterwards (today's counting counter; undefined = not asserted)]
+    ['counting', 'count', 200, false, undefined, 200],
     // A generation counter needs its consistent ledger (Task 3.6.3), or the day fails closed.
-    ['generation', 'gen', 100, true, 100 * minReservation],
-    ['spending budget', 'gen', 52, true, CHAT_SPEND_POLICY.dailyBudgetNanoUsd],
+    // Generation exhaustion is decided at the reservation: one counting attempt, never refunded.
+    ['generation', 'gen', 100, true, 100 * minReservation, 1],
+    // Task 3.6.3b: a spent budget is refused by the advisory check at count admission, before
+    // counting: no counting attempt, no countTokens call, no reservation.
+    ['spending budget', 'gen', 52, false, CHAT_SPEND_POLICY.dailyBudgetNanoUsd, 0],
   ] as const)(
     'exhausted %s capacity → 503 capacity_exhausted with an exact Retry-After',
-    async (_label, segment, limit, reachesReservation, spent) => {
+    async (_label, segment, limit, reachesReservation, spent, counted) => {
       // Seed today and tomorrow (plain TTL, so a real midnight still finds them exhausted).
       const seededAt = await redisNowMs();
       const base = `${getKeyNamespace()}:quota:chat:global`;
@@ -902,8 +906,9 @@ describe('/api/chat live: application-wide capacity (seeded counters)', () => {
         ]),
       );
       expect(visitorDay).toBeNull(); // the visitor's message quota was never used
-      if (segment === 'gen' && utcDay(before) === utcDay(after)) {
-        expect(Number(countingDay)).toBe(1); // counted once; never refunded
+      if (utcDay(before) === utcDay(after)) {
+        // generation: counted once, never refunded; spending: never counted (null = 0).
+        expect(Number(countingDay ?? 0)).toBe(counted);
       }
     },
   );

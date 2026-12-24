@@ -132,7 +132,7 @@ describe('switch replies (shared by both scripts)', () => {
     });
   });
 
-  it('code 6 is the spending refusal: reservation only, exactly {6, nowMs}', () => {
+  it('code 6 is the spending refusal at both stages, exactly {6, nowMs}', () => {
     expect(toGenerationReservation([6, NOW], context)).toMatchObject({
       outcome: 'capacity-limited',
       limit: 'spend',
@@ -140,13 +140,15 @@ describe('switch replies (shared by both scripts)', () => {
     expect(toGenerationReservation([6, NOW, 1], context)).toMatchObject({
       errorKind: 'invalid-result',
     });
-    // The admission script never checks money (Task 3.6.3b is not implemented).
+    // Task 3.6.3b: the admission's advisory spending refusal, the same shape.
     expect(toAdmissionDecision([6, NOW], context)).toMatchObject({
-      errorKind: 'invalid-result',
+      outcome: 'capacity-limited',
+      limit: 'spend',
     });
     expect(toAdmissionDecision([6, NOW, 1], context)).toMatchObject({
       errorKind: 'invalid-result',
     });
+    expect(toAdmissionDecision([6], context)).toMatchObject({ errorKind: 'invalid-result' });
   });
 });
 
@@ -311,9 +313,9 @@ describe('both scripts against the fake models (real SDK)', () => {
       expect(await fns[stage](ANON)).toMatchObject({ outcome: 'disabled', reason: 'switch-off' });
       expect(fake.commands.map((c) => c[0])).toEqual(['evalsha', 'eval']);
       const [evalsha, evalCall] = fake.commands;
-      // The same key count, keys and arguments (admission 9 keys, reservation 12).
+      // The same key count, keys and arguments (admission 15 keys since Task 3.6.3b, reservation 12).
       expect(evalCall.slice(2)).toEqual(evalsha.slice(2));
-      expect(evalsha[2]).toBe(stage === 'admitTokenCount' ? 9 : 12);
+      expect(evalsha[2]).toBe(stage === 'admitTokenCount' ? 15 : 12);
       expect(evalsha[11]).toBe(CONTROL_KEY);
     },
   );
@@ -358,9 +360,12 @@ describe('the Lua scripts (static checks; the Lua runs against real Redis only l
     });
   });
 
-  it('only the reservation script returns {6} (spending): the admission script never reads money', () => {
-    expect(ADMIT_SCRIPT).not.toMatch(/return \{6\b/);
-    expect(ADMIT_SCRIPT).not.toMatch(/KEYS\[1[0-2]|spend/i);
+  it('each script returns {6} (spending) exactly once; the admission only ever reads money', () => {
+    expect(ADMIT_SCRIPT.match(/return \{6\b/g)).toHaveLength(1);
     expect(RESERVE_SCRIPT.match(/return \{6\b/g)).toHaveLength(1);
+    // Task 3.6.3b: the admission's one SET is the counting day counter (detailed checks in
+    // `spendAdmission.test.ts`).
+    expect(ADMIT_SCRIPT.match(/redis\.call\('SET'/g)).toHaveLength(1);
+    expect(ADMIT_SCRIPT).toContain("redis.call('SET', countDayKey,");
   });
 });
